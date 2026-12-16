@@ -690,6 +690,7 @@ impl ModelerApp {
                 self.ui_state.status_message =
                     "3D box · click a surface to place the box, then drag its handles".into();
             }
+            KeyCode::KeyM if !self.ui_state.modal_open() => self.ui_state.compose_comment(),
             KeyCode::KeyI => {
                 let mut any = false;
                 for obj in &mut self.scene.objects {

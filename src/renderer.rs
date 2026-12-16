@@ -131,6 +131,7 @@ pub struct Renderer3D {
     pub global_bind_group: wgpu::BindGroup,
     pub object_bind_group_layout: wgpu::BindGroupLayout,
     pub identity_line_bind_group: wgpu::BindGroup,
+    grid_bind_group: wgpu::BindGroup,
     pub depth_texture_view: wgpu::TextureView,
     msaa_view: wgpu::TextureView,
     surface_format: wgpu::TextureFormat,
@@ -301,19 +302,28 @@ impl Renderer3D {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let identity_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Identity Line Object Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[identity_u]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let identity_line_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Identity Line Bind Group"),
-            layout: &object_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: identity_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&blank_layers) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&layer_sampler) },
-            ],
+        // The ground grid fades near its perimeter. Hover and selection lines stay opaque.
+        const GRID_HALF_EXTENT: i32 = 12;
+        let line_group = |label, identity_u: ObjectUniforms| {
+            let identity_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Identity Line Object Uniform Buffer"),
+                contents: bytemuck::cast_slice(&[identity_u]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &object_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: identity_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&blank_layers) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&layer_sampler) },
+                ],
+            })
+        };
+        let identity_line_bind_group = line_group("Identity Line Bind Group", identity_u);
+        let grid_bind_group = line_group("Grid Bind Group", ObjectUniforms {
+            params: [0.0, 0.0, 3.0, GRID_HALF_EXTENT as f32],
+            ..identity_u
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -649,7 +659,7 @@ impl Renderer3D {
         let h = height.max(1);
         let depth_texture_view = Self::create_depth_view(device, w, h);
         let msaa_view = Self::create_msaa_view(device, surface_format, w, h);
-        let grid_verts = Self::build_grid_vertices(12, 1.0);
+        let grid_verts = Self::build_grid_vertices(GRID_HALF_EXTENT, 1.0);
         let grid_vertex_count = grid_verts.len() as u32;
         let grid_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Grid Vertex Buffer"),
@@ -671,6 +681,7 @@ impl Renderer3D {
             global_bind_group,
             object_bind_group_layout,
             identity_line_bind_group,
+            grid_bind_group,
             depth_texture_view,
             msaa_view,
             surface_format,
@@ -1513,12 +1524,13 @@ impl Renderer3D {
         if (self.show_grid && self.grid_vertex_count > 0) || draw_hover {
             rpass.set_pipeline(&self.line_depth_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            rpass.set_bind_group(1, &self.identity_line_bind_group, &[]);
             if self.show_grid && self.grid_vertex_count > 0 {
+                rpass.set_bind_group(1, &self.grid_bind_group, &[]);
                 rpass.set_vertex_buffer(0, self.grid_vertex_buffer.slice(..));
                 rpass.draw(0..self.grid_vertex_count, 0..1);
             }
             if draw_hover {
+                rpass.set_bind_group(1, &self.identity_line_bind_group, &[]);
                 if let Some((_, vb, count)) = &self.hover_lines {
                     rpass.set_vertex_buffer(0, vb.slice(..));
                     rpass.draw(0..*count, 0..1);

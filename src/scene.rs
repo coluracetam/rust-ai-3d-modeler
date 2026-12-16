@@ -669,9 +669,18 @@ impl Scene {
 
     /// Release all draft comments to the agent as one batch. Returns how many were sent.
     pub fn send_drafts(&mut self) -> usize {
+        self.publish_drafts(None)
+    }
+
+    /// Publish just one comment without exposing any other unfinished feedback.
+    pub fn send_draft(&mut self, id: u64) -> bool {
+        self.publish_drafts(Some(id)) == 1
+    }
+
+    fn publish_drafts(&mut self, only: Option<u64>) -> usize {
         let mut sent = 0;
         for c in &mut self.comments {
-            if c.draft {
+            if c.draft && !c.resolved && only.is_none_or(|id| id == c.id) {
                 c.draft = false;
                 sent += 1;
             }
@@ -1519,6 +1528,7 @@ impl Scene {
             return Some(volume.center);
         }
         self.restore_targets(&comment.targets).ok()?;
+        self.selection_volume = None;
         let anchor = self.current_comment_anchor(&comment);
         self.active_comment_id = Some(comment_id);
         if let Some(first) = comment.targets.first() {
