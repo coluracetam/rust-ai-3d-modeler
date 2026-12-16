@@ -7,7 +7,7 @@ struct GlobalUniforms {
 struct ObjectUniforms {
     model: mat4x4<f32>,
     normal_mat: mat4x4<f32>,
-    // x = roughness, y = metallic, z = shading_mode (0 = Studio Lit, 1 = Sculpt Clay, 2 = Unlit Line), w = pattern_id
+    // x = roughness, y = metallic, z = shading_mode (0 = Studio Lit, 1 = Sculpt Clay, 2 = Unlit Line, 3 = Grid), w = pattern_id or grid radius
     params: vec4<f32>,
     // xyz = secondary_color, w = texture_scale
     tex_params: vec4<f32>,
@@ -235,6 +235,11 @@ fn evaluate_procedural_pattern(
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (dot(global.clip_plane.xyz, in.world_pos) + global.clip_plane.w < 0.0) { discard; }
     let mode = i32(round(object.params.z));
+    if (mode == 3) {
+        let distance_from_origin = length(in.local_pos.xz) / object.params.w;
+        let opacity = 0.33 * (1.0 - smoothstep(0.42, 1.0, distance_from_origin));
+        return vec4<f32>(in.color, opacity);
+    }
     if (mode == 2) {
         return vec4<f32>(in.color, 1.0);
     }
@@ -339,14 +344,15 @@ fn vs_backdrop(@builtin(vertex_index) i: u32) -> BackdropOut {
 // Studio backdrop: lifted horizon glow fading to a deep top, with a soft vignette.
 @fragment
 fn fs_backdrop(in: BackdropOut) -> @location(0) vec4<f32> {
-    let top = vec3<f32>(0.040, 0.050, 0.070);
-    let horizon = vec3<f32>(0.135, 0.155, 0.195);
-    let floor_col = vec3<f32>(0.075, 0.085, 0.108);
+    let top = vec3<f32>(0.013, 0.014, 0.030);
+    let horizon = vec3<f32>(0.039, 0.044, 0.083);
+    let floor_col = vec3<f32>(0.015, 0.017, 0.033);
     let y = in.uv.y;
-    var col = mix(floor_col, horizon, smoothstep(0.0, 0.42, y));
-    col = mix(col, top, smoothstep(0.42, 1.0, y));
-    let d = distance(in.uv, vec2<f32>(0.5, 0.45));
-    col *= 1.0 - smoothstep(0.45, 1.05, d) * 0.45;
+    var col = mix(floor_col, horizon, smoothstep(0.0, 0.45, y));
+    col = mix(col, top, smoothstep(0.45, 1.0, y));
+    let offset = (in.uv - vec2<f32>(0.50, 0.50)) * vec2<f32>(1.0, 1.12);
+    let light = 1.0 - smoothstep(0.03, 0.65, length(offset));
+    col += vec3<f32>(0.043, 0.046, 0.082) * light;
     return vec4<f32>(col, 1.0);
 }
 

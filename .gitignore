@@ -16,3 +16,6 @@
 
 # One-off helper for the local tree-editing session.
 /scripts/generate_review_oak.py
+
+# Python bytecode from helper scripts.
+__pycache__/

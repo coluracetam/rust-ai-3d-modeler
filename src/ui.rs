@@ -43,11 +43,7 @@ impl SmartSelectMode {
     }
 }
 
-/// Feedback list filters shown as chips above the comment list.
-pub const FILTER_ACTIVE: usize = 0;
-pub const FILTER_NEEDS_REVIEW: usize = 1;
-pub const FILTER_ACCEPTED: usize = 2;
-pub const FILTER_ALL: usize = 3;
+mod feedback;
 
 #[derive(Clone)]
 pub struct BusyOperation {
@@ -68,12 +64,9 @@ pub struct UiState {
     pub project_dialog: Option<String>,
     pub project_file: String,
     pub outliner_search: String,
-    pub comment_search: String,
-    pub comment_filter: usize,
+    pub(crate) feedback: feedback::Feedback,
     pub review_tab: usize,
     pub scene_tab: usize,
-    pub reply_to: Option<u64>,
-    pub reply_draft: String,
     pub selection_name: String,
     pub view_name: String,
     pub clip_enabled: bool,
@@ -84,10 +77,6 @@ pub struct UiState {
     pub measure_points: Vec<Vec3>,
     pub viewport_rect: egui::Rect,
     pub focus_comment: Option<u64>,
-    /// Comment card to scroll into view on the next frame (set by viewport pins and links).
-    pub scroll_to_comment: Option<u64>,
-    /// Comment cards whose long text is expanded.
-    pub expanded_comments: HashSet<u64>,
     pub show_shortcuts: bool,
     /// Revision screenshot currently shown at full size.
     pub lightbox: Option<String>,
@@ -309,12 +298,9 @@ impl Default for UiState {
             project_dialog: None,
             project_file: "project.spatial.json".into(),
             outliner_search: String::new(),
-            comment_search: String::new(),
-            comment_filter: FILTER_ACTIVE,
+            feedback: feedback::Feedback::default(),
             review_tab: 0,
             scene_tab: 0,
-            reply_to: None,
-            reply_draft: String::new(),
             selection_name: String::new(),
             view_name: String::new(),
             clip_enabled: false,
@@ -325,8 +311,6 @@ impl Default for UiState {
             measure_points: Vec::new(),
             viewport_rect: egui::Rect::NOTHING,
             focus_comment: None,
-            scroll_to_comment: None,
-            expanded_comments: HashSet::new(),
             show_shortcuts: false,
             lightbox: None,
             constraint_draft: String::new(),
@@ -472,22 +456,23 @@ pub fn update_pending_anchor_from_selection(scene: &mut Scene) {
 // Palette
 // ---------------------------------------------------------------------------
 
-pub const ACCENT: Color32 = Color32::from_rgb(103, 226, 195);
-const MUTED: Color32 = Color32::from_rgb(158, 169, 186);
-const SUBTLE: Color32 = Color32::from_rgb(110, 122, 140);
-const TEXT: Color32 = Color32::from_rgb(232, 237, 244);
-const CARD: Color32 = Color32::from_rgb(26, 32, 43);
-const CARD_HI: Color32 = Color32::from_rgb(33, 41, 54);
-const BORDER: Color32 = Color32::from_rgb(39, 48, 62);
-const PANEL: Color32 = Color32::from_rgb(18, 23, 32);
-const HEADER: Color32 = Color32::from_rgb(13, 17, 24);
-const FIELD: Color32 = Color32::from_rgb(11, 15, 22);
-const OVERLAY: Color32 = Color32::from_rgba_premultiplied(15, 19, 27, 236);
-const ON_ACCENT: Color32 = Color32::from_rgb(8, 30, 27);
-const SELECTED_ROW: Color32 = Color32::from_rgb(27, 52, 52);
-const HOVER_ROW: Color32 = Color32::from_rgb(26, 33, 45);
-const WARN: Color32 = Color32::from_rgb(245, 187, 113);
-const INFO: Color32 = Color32::from_rgb(130, 176, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(183, 166, 255);
+const ON_ACCENT: Color32 = Color32::from_rgb(29, 20, 55);
+const TEXT: Color32 = Color32::from_rgb(239, 239, 249);
+const MUTED: Color32 = Color32::from_rgb(176, 179, 201);
+const SUBTLE: Color32 = Color32::from_rgb(139, 145, 169);
+const HEADER: Color32 = Color32::from_rgb(15, 16, 24);
+const PANEL: Color32 = Color32::from_rgb(22, 23, 34);
+const FIELD: Color32 = Color32::from_rgb(16, 17, 27);
+const CARD: Color32 = Color32::from_rgb(31, 33, 47);
+const CARD_HI: Color32 = Color32::from_rgb(43, 46, 64);
+const BORDER: Color32 = Color32::from_rgb(51, 54, 74);
+const OVERLAY: Color32 = Color32::from_rgba_premultiplied(20, 21, 33, 242);
+const SELECTED_ROW: Color32 = Color32::from_rgb(54, 47, 82);
+const HOVER_ROW: Color32 = Color32::from_rgb(37, 39, 56);
+const WARN: Color32 = Color32::from_rgb(255, 195, 126);
+const INFO: Color32 = Color32::from_rgb(139, 192, 255);
+const READY: Color32 = Color32::from_rgb(104, 222, 193);
 const DANGER: Color32 = Color32::from_rgb(255, 160, 150);
 const DANGER_BG: Color32 = Color32::from_rgb(64, 35, 41);
 
@@ -497,7 +482,7 @@ fn comment_status_color(status: CommentStatus) -> Color32 {
     match status {
         CommentStatus::Open => WARN,
         CommentStatus::InProgress => INFO,
-        CommentStatus::ReadyForReview => ACCENT,
+        CommentStatus::ReadyForReview => READY,
         CommentStatus::Accepted => SUBTLE,
     }
 }
@@ -505,7 +490,7 @@ fn comment_status_color(status: CommentStatus) -> Color32 {
 fn revision_status(status: RevisionStatus) -> (&'static str, Color32) {
     match status {
         RevisionStatus::InProgress => ("In progress", INFO),
-        RevisionStatus::ReadyForReview => ("Ready for review", ACCENT),
+        RevisionStatus::ReadyForReview => ("Ready for review", READY),
         RevisionStatus::Accepted => ("Accepted", SUBTLE),
         RevisionStatus::Reverted => ("Reverted", DANGER),
     }
@@ -582,8 +567,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.visuals.extreme_bg_color = FIELD;
     style.visuals.faint_bg_color = CARD;
     style.visuals.override_text_color = Some(TEXT);
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     style.visuals.hyperlink_color = ACCENT;
-    style.visuals.selection.bg_fill = Color32::from_rgb(34, 82, 76);
+    style.visuals.selection.bg_fill = Color32::from_rgb(78, 66, 126);
     style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
     style.visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 10],
@@ -603,14 +589,14 @@ pub fn apply_theme(ctx: &egui::Context) {
     widgets.noninteractive.corner_radius = radius;
     widgets.inactive.bg_fill = CARD_HI;
     widgets.inactive.weak_bg_fill = CARD_HI;
-    widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 70));
+    widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(58, 61, 83));
     widgets.inactive.corner_radius = radius;
-    widgets.hovered.bg_fill = Color32::from_rgb(41, 52, 68);
-    widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 48, 63);
-    widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 86, 108));
+    widgets.hovered.bg_fill = Color32::from_rgb(57, 60, 83);
+    widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 57, 79);
+    widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(100, 100, 136));
     widgets.hovered.corner_radius = radius;
-    widgets.active.bg_fill = Color32::from_rgb(34, 82, 76);
-    widgets.active.weak_bg_fill = Color32::from_rgb(34, 82, 76);
+    widgets.active.bg_fill = Color32::from_rgb(78, 66, 126);
+    widgets.active.weak_bg_fill = Color32::from_rgb(78, 66, 126);
     widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     widgets.active.corner_radius = radius;
     widgets.open.corner_radius = radius;
@@ -625,7 +611,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.slider_rail_height = 4.0;
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        FontId::new(19.0, egui::FontFamily::Name("Studio Semibold".into())),
+        FontId::new(20.0, egui::FontFamily::Name("Studio Semibold".into())),
     );
     style
         .text_styles
@@ -635,7 +621,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         .insert(egui::TextStyle::Button, FontId::proportional(14.0));
     style
         .text_styles
-        .insert(egui::TextStyle::Small, FontId::proportional(12.0));
+        .insert(egui::TextStyle::Small, FontId::proportional(12.5));
     ctx.set_style(style);
 }
 
@@ -656,15 +642,22 @@ fn eyebrow(ui: &mut egui::Ui, text: &str) {
 fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(CARD)
-        .corner_radius(8)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .corner_radius(12)
         .inner_margin(14)
 }
 
 fn overlay_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(OVERLAY)
-        .stroke(egui::Stroke::new(1.0_f32, BORDER))
-        .corner_radius(8)
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(25)))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(62),
+        })
+        .corner_radius(12)
         .inner_margin(egui::Margin::symmetric(10, 8))
 }
 
@@ -686,18 +679,12 @@ fn icon_button(
     let hovered = enabled && resp.hovered();
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 8, ACCENT.gamma_multiply(0.16));
-        p.rect_stroke(
-            rect,
-            8,
-            egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.55)),
-            egui::StrokeKind::Inside,
-        );
+        p.rect_filled(rect, 8, SELECTED_ROW);
     } else if hovered {
-        p.rect_filled(rect, 8, Color32::from_rgb(40, 50, 66));
+        p.rect_filled(rect, 8, Color32::from_rgb(53, 55, 78));
     }
     let color = if !enabled {
-        Color32::from_rgb(72, 82, 98)
+        Color32::from_rgb(85, 90, 114)
     } else if selected {
         ACCENT
     } else if hovered {
@@ -709,7 +696,7 @@ fn icon_button(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        FontId::proportional(18.0),
+        FontId::proportional(19.0),
         color,
     );
     if tip.is_empty() {
@@ -747,8 +734,8 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
         egui::pos2(rect.left(), rect.center().y - switch.y * 0.5),
         switch,
     );
-    let off_bg = Color32::from_rgb(46, 56, 72);
-    let on_bg = Color32::from_rgb(84, 186, 160);
+    let off_bg = Color32::from_rgb(66, 70, 96);
+    let on_bg = Color32::from_rgb(161, 139, 247);
     let mix = |a: u8, b: u8| egui::lerp(a as f32..=b as f32, t) as u8;
     let bg = Color32::from_rgb(
         mix(off_bg.r(), on_bg.r()),
@@ -816,13 +803,14 @@ fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
                 .color(if enabled {
                     ON_ACCENT
                 } else {
-                    Color32::from_rgb(170, 205, 198)
+                    Color32::from_rgb(215, 207, 251)
                 }),
         )
+        .stroke(egui::Stroke::NONE)
         .fill(if enabled {
             ACCENT
         } else {
-            Color32::from_rgb(40, 76, 74)
+            Color32::from_rgb(78, 68, 124)
         }),
     )
     .clicked()
@@ -849,15 +837,78 @@ fn quiet_button(ui: &mut egui::Ui, text: &str, tip: &str) -> bool {
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.14))
-        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(8, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).font(medium_font(11.5)).color(color))
-        })
-        .response
+    let galley = ui.painter().layout_no_wrap(text.into(), medium_font(12.0), color);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 17.0, 22.0), egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, 6, color.gamma_multiply(0.13));
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, color);
+    response
+}
+
+/// Sidebar navigation shares one baseline. Leave more room for the active label
+/// in the four-tab scene browser, where the other tabs collapse to icons.
+fn panel_tabs(ui: &mut egui::Ui, current: &mut usize, tabs: &[(String, &str)]) {
+    let width = ui.available_width();
+    let count = tabs.len() as f32;
+    let extra = if tabs.len() > 2 { 50.0 } else { 0.0 };
+    let active = *current;
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().button_padding.x = 2.0;
+        for (i, (label, tip)) in tabs.iter().enumerate() {
+            let selected = active == i;
+            let w = (width - extra) / count + if selected { extra } else { 0.0 };
+            let font = if !selected && extra > 0.0 { FontId::proportional(18.0) } else { medium_font(14.0) };
+            let text = RichText::new(label).font(font).color(if selected { ACCENT } else { MUTED });
+            let r = ui.add_sized([w, 38.0], egui::Button::new(text).frame(false).truncate())
+                .on_hover_text(*tip);
+            if selected || r.hovered() || r.has_focus() {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(r.rect.left_bottom() - egui::vec2(0.0, 2.0), r.rect.right_bottom()),
+                    1, if selected { ACCENT } else { SUBTLE },
+                );
+            }
+            if r.clicked() {
+                *current = i;
+            }
+        }
+    });
+    let y = row.response.rect.bottom();
+    ui.painter().hline(row.response.rect.x_range(), y, egui::Stroke::new(1.0_f32, BORDER));
+}
+
+/// A full-width choice strip for sidebar filters and comment scope.
+fn choice_strip<T: PartialEq + Copy>(
+    ui: &mut egui::Ui, value: &mut T, options: &[(T, String, &str)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::new().fill(FIELD).inner_margin(3).corner_radius(9).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 1.0;
+            let w = (ui.available_width() + 2.0) / options.len() as f32 - 2.0;
+            let active = *value;
+            for (v, name, tip) in options {
+                let selected = *v == active;
+                let text = RichText::new(name).font(medium_font(13.0))
+                    .color(if selected { TEXT } else { MUTED });
+                let mut button = egui::Button::new(text).frame(false).truncate();
+                if selected {
+                    button = button.fill(SELECTED_ROW).stroke(egui::Stroke::NONE);
+                }
+                let r = ui.add_sized([w, 29.0], button).on_hover_text(*tip);
+                if !selected && (r.hovered() || r.has_focus()) {
+                    ui.painter().rect_stroke(r.rect, 7, egui::Stroke::new(1.0_f32, SUBTLE), egui::StrokeKind::Inside);
+                }
+                if r.clicked() && !selected {
+                    *value = *v;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
 }
 
 /// Segmented control: one frame containing mutually exclusive options.
@@ -918,7 +969,7 @@ fn search_field(ui: &mut egui::Ui, value: &mut String, placeholder: &str) {
             0.0
         };
         let width = (ui.available_width() - reserve).max(60.0);
-        let response = text_field(ui, value, placeholder, width);
+        let response = text_field(ui, value, &icon_text(icon::MAGNIFYING_GLASS, placeholder), width);
         if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             value.clear();
         }
@@ -928,14 +979,15 @@ fn search_field(ui: &mut egui::Ui, value: &mut String, placeholder: &str) {
     });
 }
 
-/// Wrapped text clamped to `max_rows`; returns true when text was elided.
+/// Returns whether the text needs more than the collapsed row limit.
 fn clamped_text(
     ui: &mut egui::Ui,
     text: &str,
     size: f32,
     line_height: f32,
     color: Color32,
-    max_rows: Option<usize>,
+    max_rows: usize,
+    expanded: bool,
 ) -> bool {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
@@ -947,12 +999,12 @@ fn clamped_text(
         },
     );
     job.wrap.max_width = ui.available_width();
-    if let Some(rows) = max_rows {
-        job.wrap.max_rows = rows;
+    if !expanded {
+        job.wrap.max_rows = max_rows;
         job.wrap.overflow_character = Some('…');
     }
     let galley = ui.fonts(|f| f.layout_job(job));
-    let elided = galley.elided;
+    let elided = galley.elided || galley.rows.len() > max_rows;
     ui.add(egui::Label::new(galley));
     elided
 }
@@ -1026,19 +1078,26 @@ fn comment_targets(c: &SpatialComment) -> (String, String) {
         .targets
         .iter()
         .map(|t| {
+            let name = if t.label.is_empty() {
+                t.object_name.clone()
+            } else {
+                format!("{} · {}", t.label, t.object_name)
+            };
             if t.selected_faces.is_empty() {
-                format!("{} · whole part", t.object_name)
+                format!("{name} · whole part")
             } else {
                 format!(
                     "{} · {}",
-                    t.object_name,
+                    name,
                     plural(t.selected_faces.len(), "face", "faces")
                 )
             }
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let short = if c.targets.len() > 1 {
+    let short = if c.targets.len() == 1 && !c.targets[0].label.is_empty() {
+        format!("{} · {}", c.targets[0].label, c.targets[0].object_name)
+    } else if c.targets.len() > 1 {
         format!(
             "{} on {}",
             plural(c.targets.len(), "region", "regions"),
@@ -1088,6 +1147,18 @@ struct RowResponse {
     clicked: bool,
     double_clicked: bool,
     toggle_visibility: bool,
+    show_comments: bool,
+}
+
+/// The same three facets at logo and swatch scale.
+fn cube_mark(p: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let pt = |x: f32, y: f32| center + egui::vec2(x, y) * size;
+    let (l, r) = (pt(-0.88, -0.48), pt(0.88, -0.48));
+    let bottom = pt(0.0, 1.0);
+    let face = |points, fill| p.add(egui::Shape::convex_polygon(points, fill, egui::Stroke::NONE));
+    face(vec![l, center, bottom, pt(-0.88, 0.50)], color);
+    face(vec![center, r, pt(0.88, 0.50), bottom], color.lerp_to_gamma(Color32::BLACK, 0.38));
+    face(vec![l, pt(0.0, -1.0), r, center], color.lerp_to_gamma(Color32::WHITE, 0.35));
 }
 
 /// Compact outliner row: visibility eye, truncated name, face count and open-feedback badge.
@@ -1100,7 +1171,7 @@ fn part_row(
     selected: bool,
     swatch: [f32; 3],
 ) -> RowResponse {
-    let height = 32.0;
+    let height = 35.0;
     let (rect, row) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -1152,7 +1223,7 @@ fn part_row(
     } else if visible {
         SUBTLE
     } else {
-        Color32::from_rgb(72, 82, 98)
+        Color32::from_rgb(85, 90, 114)
     };
     painter.text(
         c,
@@ -1162,25 +1233,29 @@ fn part_row(
         eye_color,
     );
     // Material colour swatch.
-    let sw = egui::Rect::from_center_size(egui::pos2(rect.left() + 41.0, rect.center().y), egui::vec2(10.0, 10.0));
+    let sw = egui::pos2(rect.left() + 41.0, rect.center().y);
     let to8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
     let mut col = Color32::from_rgb(to8(swatch[0]), to8(swatch[1]), to8(swatch[2]));
     if !visible {
         col = col.gamma_multiply(0.35);
     }
-    painter.rect_filled(sw, 3, col);
-    painter.rect_stroke(sw, 3, egui::Stroke::new(1.0_f32, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
+    cube_mark(painter, sw, 7.5, col);
 
     let mut right = rect.right() - 8.0;
+    let mut show_comments = false;
     if open_comments > 0 {
-        let g = painter.layout_no_wrap(open_comments.to_string(), medium_font(11.5), ON_ACCENT);
+        let g = painter.layout_no_wrap(open_comments.to_string(), medium_font(12.0), ACCENT);
         let w = g.size().x + 12.0;
         let badge = egui::Rect::from_min_max(
             egui::pos2(right - w, rect.center().y - 9.0),
             egui::pos2(right, rect.center().y + 9.0),
         );
-        painter.rect_filled(badge, 9, WARN);
-        painter.galley(badge.center() - g.size() * 0.5, g, ON_ACCENT);
+        let button = ui.interact(badge.expand(4.0), row.id.with("comments"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Show open comments on this part");
+        show_comments = button.clicked();
+        painter.rect_filled(badge, 6, ACCENT.gamma_multiply(if button.hovered() { 0.34 } else { 0.15 }));
+        painter.galley(badge.center() - g.size() * 0.5, g, ACCENT);
         right = badge.left() - 8.0;
     }
     let count = painter.layout_no_wrap(compact_count(faces), FontId::proportional(12.0), SUBTLE);
@@ -1202,7 +1277,7 @@ fn part_row(
             } else if selected {
                 TEXT
             } else {
-                Color32::from_rgb(214, 222, 233)
+                Color32::from_rgb(213, 215, 232)
             },
             ..Default::default()
         },
@@ -1219,6 +1294,7 @@ fn part_row(
         clicked: row.clicked(),
         double_clicked: row.double_clicked(),
         toggle_visibility: eye.clicked(),
+        show_comments,
     }
 }
 
@@ -1321,6 +1397,9 @@ pub fn draw_ui(
     _hover_world_pt: Option<Vec3>,
 ) {
     let comparing = scene.preview_revision.is_some();
+    if !comparing {
+        state.compare_split = None;
+    }
     let busy = state.busy_operation.is_some();
     let in_progress = busy
         || scene.revisions.iter().any(|r| {
@@ -1347,8 +1426,12 @@ pub fn draw_ui(
 
     if let Some(id) = state.focus_comment.take() {
         if let Some(p) = scene.focus_comment(id) {
-            frame_selection(scene, camera);
-            camera.target = p;
+            if let Some(volume) = &scene.selection_volume {
+                crate::agent_tools::frame_camera(camera, (volume.min(), volume.max()), 1.4);
+            } else {
+                frame_selection(scene, camera);
+                camera.target = p;
+            }
             state.scene_dirty_for_disk = true;
         }
     }
@@ -1372,7 +1455,7 @@ pub fn draw_ui(
             .unwrap_or(false);
         if is_image {
             state.draft_attachments.push(path.to_string_lossy().into_owned());
-            state.review_tab = 0;
+            state.compose_comment();
             state.status_message = "Image attached to your next comment".into();
         } else {
             state.last_error = Some(format!("Only images can be attached: {}", path.display()));
@@ -1452,27 +1535,29 @@ fn draw_header(
         .frame(
             egui::Frame::new()
                 .fill(HEADER)
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(28, 35, 46)))
-                .inner_margin(egui::Margin::symmetric(14, 8)),
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(47, 49, 69)))
+                .inner_margin(egui::Margin::symmetric(18, 10)),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // Brand mark: a cube outline with a lit core.
-                let (mark, _) = ui.allocate_exact_size(egui::vec2(26.0, 30.0), egui::Sense::hover());
-                let c = mark.center();
-                let p = ui.painter();
-                p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(22.0, 22.0)), 6, ACCENT.gamma_multiply(0.14));
-                p.text(c, egui::Align2::CENTER_CENTER, icon::CUBE_FOCUS, FontId::proportional(17.0), ACCENT);
-                ui.label(semibold("Spatial Studio", 15.0));
+                let header_center = ui.max_rect().center().x;
+                let compact = ui.available_width() < 1050.0;
+                let (mark, _) = ui.allocate_exact_size(egui::vec2(28.0, 34.0), egui::Sense::hover());
+                cube_mark(ui.painter(), mark.center(), 14.5, ACCENT);
+                if !compact { ui.label(semibold("Spatial Studio", 17.0)); }
+                ui.add_space(4.0);
                 vdivider(ui);
 
                 // Project menu: title, save state and file actions.
                 let (dot, status) = if scene.project_path.is_some() {
-                    (ACCENT, "Saved · autosave on")
+                    (READY, "Autosave on")
                 } else {
-                    (WARN, "Not saved yet")
+                    (WARN, "Unsaved")
                 };
-                let title = format!("{}  {}", scene.project_name, icon::CARET_DOWN);
+                let limit = if compact { 16 } else { 24 };
+                let short: String = scene.project_name.chars().take(limit).collect();
+                let ellipsis = if short.len() < scene.project_name.len() { "…" } else { "" };
+                let title = format!("{short}{ellipsis}  {}", icon::CARET_DOWN);
                 let menu = ui.menu_button(semibold(title, 14.0), |ui| {
                     ui.set_min_width(250.0);
                     let item = |ui: &mut egui::Ui, glyph: &str, text: &str, keys: &str, enabled: bool| {
@@ -1523,40 +1608,10 @@ fn draw_header(
                     ui.label(small_muted("World coordinates are stored in meters."));
                 });
                 menu.response.on_hover_text(
-                    scene.project_path.clone().unwrap_or_else(|| "Not saved yet".into()),
+                    format!("{}\n{}", scene.project_name, scene.project_path.as_deref().unwrap_or("Not saved yet")),
                 );
                 ui.label(RichText::new("●").size(8.0).color(dot));
                 ui.label(small_muted(status));
-
-                // Live agent state, where the eye already is.
-                let (text, color, active) = agent_presence(scene, state);
-                if color != SUBTLE {
-                    ui.add_space(6.0);
-                    let resp = egui::Frame::new()
-                        .fill(color.gamma_multiply(0.12))
-                        .stroke(egui::Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
-                        .corner_radius(12)
-                        .inner_margin(egui::Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if active {
-                                    // A soft pulse while the agent is busy.
-                                    let t = ui.input(|i| i.time);
-                                    let pulse = 0.55 + 0.45 * ((t * 3.2).sin() as f32 * 0.5 + 0.5);
-                                    ui.label(RichText::new(icon::ROBOT).size(14.0).color(color.gamma_multiply(pulse)));
-                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
-                                } else {
-                                    ui.label(RichText::new(icon::ROBOT).size(14.0).color(color));
-                                }
-                                ui.label(RichText::new(&text).size(12.5).color(color));
-                            });
-                        })
-                        .response;
-                    if resp.interact(egui::Sense::click()).on_hover_text("Open the review panel").clicked() {
-                        state.review_tab = if text.starts_with("Revision") { 1 } else { 0 };
-                    }
-                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -1567,6 +1622,8 @@ fn draw_header(
                                     .font(medium_font(14.0))
                                     .color(ON_ACCENT),
                             )
+                            .min_size(egui::vec2(84.0, 32.0))
+                            .stroke(egui::Stroke::NONE)
                             .fill(ACCENT),
                         )
                         .on_hover_text("Save project  ·  Ctrl+S")
@@ -1603,10 +1660,29 @@ fn draw_header(
                         action(state, "undo", json!({}));
                     }
                     ui.add_space(8.0);
-                    // Command palette trigger, centred in the remaining space.
-                    let w = ui.available_width().min(340.0);
-                    let pad = ((ui.available_width() - w) * 0.5).max(0.0);
-                    ui.add_space(pad);
+                    // Keep command search centred when the agent comes and goes.
+                    let (activity, color, busy) = agent_presence(scene, state);
+                    if color != SUBTLE {
+                        let ready = activity.starts_with("Revision");
+                        let label = if ui.available_width() < 420.0 {
+                            icon::ROBOT.into()
+                        } else {
+                            icon_text(icon::ROBOT, if ready { "Review ready" } else if busy { "Agent working" } else { "Listening" })
+                        };
+                        if ui.add(egui::Button::new(RichText::new(label).font(medium_font(13.0)).color(color))
+                            .fill(color.gamma_multiply(0.10)).stroke(egui::Stroke::NONE))
+                            .on_hover_text(activity).clicked() {
+                            state.review_tab = usize::from(ready);
+                            state.feedback.composing = false;
+                        }
+                    }
+                    let space = ui.available_rect_before_wrap();
+                    let w = (2.0 * (header_center - space.left()).min(space.right() - header_center))
+                        .clamp(175.0, 360.0).min(space.width().max(0.0));
+                    let pad = (space.right() - header_center - w * 0.5).clamp(0.0, (space.width() - w).max(0.0));
+                    if pad > 0.0 {
+                        ui.add_space((pad - ui.spacing().item_spacing.x).max(0.0));
+                    }
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
                     let hovered = resp.hovered();
                     let p = ui.painter();
@@ -1614,24 +1690,32 @@ fn draw_header(
                         rect,
                         8,
                         FIELD,
-                        egui::Stroke::new(1.0_f32, if hovered { Color32::from_rgb(64, 78, 98) } else { BORDER }),
+                        egui::Stroke::new(1.0_f32, if hovered { Color32::from_rgb(100, 100, 136) } else { BORDER }),
                         egui::StrokeKind::Inside,
                     );
-                    p.text(
-                        rect.left_center() + egui::vec2(12.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        icon_text(icon::MAGNIFYING_GLASS, "Search commands…"),
-                        FontId::proportional(13.5),
-                        SUBTLE,
-                    );
-                    if rect.width() > 230.0 {
+                    if w < 165.0 {
+                        if w >= 20.0 {
+                            p.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icon::MAGNIFYING_GLASS,
+                                FontId::proportional(13.5),
+                                SUBTLE,
+                            );
+                        }
+                    } else {
                         p.text(
-                            rect.right_center() - egui::vec2(12.0, 0.0),
-                            egui::Align2::RIGHT_CENTER,
-                            "Ctrl K",
-                            medium_font(12.0),
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            icon_text(icon::MAGNIFYING_GLASS, "Search commands…"),
+                            FontId::proportional(13.5),
                             SUBTLE,
                         );
+                    }
+                    if rect.width() > 230.0 {
+                        let key = egui::Rect::from_center_size(rect.right_center() - egui::vec2(30.0, 0.0), egui::vec2(47.0, 21.0));
+                        p.rect_filled(key, 5, CARD_HI);
+                        p.text(key.center(), egui::Align2::CENTER_CENTER, "Ctrl K", medium_font(12.0), MUTED);
                     }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         state.palette_open = true;
@@ -1669,7 +1753,7 @@ fn agent_presence(scene: &Scene, state: &UiState) -> (String, Color32, bool) {
         return (format!("Agent working · {label}"), ACCENT, true);
     }
     match state.last_agent_activity {
-        _ if ready => ("Revision ready for your review".into(), WARN, false),
+        _ if ready => ("Revision ready for your review".into(), READY, false),
         Some(t) if recent => (format!("Agent working · {}", ago(t.elapsed())), ACCENT, true),
         _ if listening => ("Agent listening for feedback".into(), INFO, false),
         Some(t) => (format!("Agent idle · last seen {}", ago(t.elapsed())), SUBTLE, false),
@@ -1682,7 +1766,7 @@ fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
         .frame(
             egui::Frame::new()
                 .fill(HEADER)
-                .inner_margin(egui::Margin::symmetric(16, 6)),
+                .inner_margin(egui::Margin::symmetric(16, 3)),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1746,34 +1830,29 @@ fn draw_scene_panel(
 ) {
     use crate::scene::{SavedSelection, SavedView};
     egui::SidePanel::left("scene_panel")
-        .default_width(280.0)
+        .default_width((ctx.screen_rect().width() * 0.22).clamp(240.0, 296.0))
         .width_range(230.0..=400.0)
-        .frame(egui::Frame::new().fill(PANEL).inner_margin(14))
+        .frame(egui::Frame::new().fill(PANEL).inner_margin(16))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.label(RichText::new(icon::STACK).size(21.0).color(ACCENT));
                 ui.heading("Scene");
-                ui.label(small_muted(plural(scene.objects.len(), "part", "parts")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill(ui, &plural(scene.objects.len(), "part", "parts"), MUTED);
+                });
             });
-            ui.add_space(2.0);
             // Four tabs do not fit the panel with labels, so only the open tab shows its name.
             let tab = state.scene_tab;
             let label = |i: usize, glyph: &str, text: &str| {
                 if tab == i { icon_text(glyph, text) } else { glyph.to_string() }
             };
-            segmented(
-                ui,
-                &mut state.scene_tab,
-                &[
-                    (0, label(0, icon::TREE_STRUCTURE, "Parts"), "Parts · browse, show and hide parts"),
-                    (
-                        1,
-                        label(1, icon::SLIDERS, "Inspect"),
-                        "Inspect · section plane, ghosting and measurement",
-                    ),
-                    (2, label(2, icon::BOOKMARK_SIMPLE, "Saved"), "Saved · selections and camera views"),
-                    (3, label(3, icon::BOOKS, "Library"), "Library · reusable assets shared by every project"),
-                ],
-            );
+            panel_tabs(ui, &mut state.scene_tab, &[
+                (label(0, icon::TREE_STRUCTURE, "Parts"), "Parts · browse, show and hide parts"),
+                (label(1, icon::SLIDERS, "Inspect"), "Inspect · section plane, ghosting and measurement"),
+                (label(2, icon::BOOKMARK_SIMPLE, "Saved"), "Saved · selections and camera views"),
+                (label(3, icon::BOOKS, "Library"), "Library · reusable assets shared by every project"),
+            ]);
             ui.add_space(4.0);
 
             match state.scene_tab {
@@ -1921,37 +2000,39 @@ fn scene_parts_tab(
 ) {
     let has_selection = scene.has_any_selection();
     let any_hidden = scene.objects.iter().any(|o| !o.visible);
+    search_field(ui, &mut state.outliner_search, "Search parts…");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        let w = (ui.available_width() - 4.0 * 36.0).max(60.0);
-        ui.allocate_ui(egui::vec2(w, 32.0), |ui| {
-            search_field(ui, &mut state.outliner_search, "Search parts…");
+        if ui.available_width() > 240.0 {
+            eyebrow(ui, "Objects");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let chosen = crate::library::selected_parts(scene);
+            let tip = match (comparing, chosen.len()) {
+                (true, _) => "Return to the live scene to delete parts".to_string(),
+                (_, 0) => "Select a part to delete it".to_string(),
+                (_, n) => format!("Delete {}  ·  Del  (Ctrl+Z brings it back)", plural(n, "selected part", "selected parts")),
+            };
+            if icon_button(ui, icon::TRASH, &tip, false, !chosen.is_empty() && !comparing).clicked() {
+                delete_parts(state, scene, &chosen);
+            }
+            if icon_button(ui, icon::EYE, if any_hidden { "Show every part" } else { "Every part is visible" }, false, any_hidden).clicked() {
+                for o in &mut scene.objects {
+                    o.visible = true;
+                }
+                state.scene_dirty_for_disk = true;
+            }
+            if icon_button(ui, icon::CUBE_FOCUS, if has_selection { "Isolate · hide everything except the selection" } else { "Select a part to isolate it" }, false, has_selection).clicked() {
+                let selected = scene.selected_object;
+                for (i, o) in scene.objects.iter_mut().enumerate() {
+                    o.visible = selected == Some(i) || !o.mesh.selected_faces.is_empty();
+                }
+                state.scene_dirty_for_disk = true;
+            }
+            if icon_button(ui, icon::FRAME_CORNERS, if has_selection { "Frame selection  ·  F" } else { "Frame everything  ·  F" }, false, true).clicked() {
+                frame_selection(scene, camera);
+            }
         });
-        let chosen = crate::library::selected_parts(scene);
-        let tip = match (comparing, chosen.len()) {
-            (true, _) => "Return to the live scene to delete parts".to_string(),
-            (_, 0) => "Select a part to delete it".to_string(),
-            (_, n) => format!("Delete {}  ·  Del  (Ctrl+Z brings it back)", plural(n, "selected part", "selected parts")),
-        };
-        if icon_button(ui, icon::TRASH, &tip, false, !chosen.is_empty() && !comparing).clicked() {
-            delete_parts(state, scene, &chosen);
-        }
-        if icon_button(ui, icon::EYE, if any_hidden { "Show every part" } else { "Every part is visible" }, false, any_hidden).clicked() {
-            for o in &mut scene.objects {
-                o.visible = true;
-            }
-            state.scene_dirty_for_disk = true;
-        }
-        if icon_button(ui, icon::CUBE_FOCUS, if has_selection { "Isolate · hide everything except the selection" } else { "Select a part to isolate it" }, false, has_selection).clicked() {
-            let selected = scene.selected_object;
-            for (i, o) in scene.objects.iter_mut().enumerate() {
-                o.visible = selected == Some(i) || !o.mesh.selected_faces.is_empty();
-            }
-            state.scene_dirty_for_disk = true;
-        }
-        if icon_button(ui, icon::FRAME_CORNERS, if has_selection { "Frame selection  ·  F" } else { "Frame everything  ·  F" }, false, true).clicked() {
-            frame_selection(scene, camera);
-        }
     });
     ui.add_space(2.0);
 
@@ -2117,6 +2198,8 @@ fn scene_parts_tab(
                     if row.toggle_visibility {
                         obj.visible = !obj.visible;
                         state.scene_dirty_for_disk = true;
+                    } else if row.show_comments {
+                        state.show_part_feedback(obj.id);
                     } else if row.clicked || row.double_clicked {
                         clicked = Some(i);
                         frame |= row.double_clicked;
@@ -2197,7 +2280,7 @@ fn row_buttons(
             .interact(button, id.with(("button", i)), egui::Sense::click())
             .on_hover_text(*tip);
         if r.hovered() {
-            ui.painter().rect_filled(button, 6, Color32::from_rgb(40, 50, 66));
+            ui.painter().rect_filled(button, 6, Color32::from_rgb(53, 55, 78));
         }
         ui.painter().text(
             button.center(),
@@ -3107,7 +3190,7 @@ fn library_asset_card(
     ui.painter().rect(
         open_rect,
         7,
-        if open.hovered() && !comparing { Color32::from_rgb(40, 50, 66) } else { Color32::TRANSPARENT },
+        if open.hovered() && !comparing { Color32::from_rgb(53, 55, 78) } else { Color32::TRANSPARENT },
         egui::Stroke::new(1.0_f32, BORDER),
         egui::StrokeKind::Inside,
     );
@@ -3855,7 +3938,7 @@ fn scene_inspect_tab(
                                     .map(|p| p.to_array())
                                     .collect::<Vec<_>>()
                             ));
-                            state.review_tab = 0;
+                            state.compose_comment();
                         }
                         if ui.button("Clear points").clicked() {
                             state.measure_points.clear();
@@ -3885,46 +3968,34 @@ fn draw_review_panel(
 ) {
     use serde_json::json;
     egui::SidePanel::right("review_panel")
-        .default_width(390.0)
+        .default_width((ctx.screen_rect().width() * 0.30).clamp(328.0, 390.0))
         .width_range(320.0..=500.0)
         .frame(egui::Frame::new().fill(PANEL).inner_margin(16))
         .show(ctx, |ui| {
-            let open = scene.comments.iter().filter(|c| !c.resolved).count();
-            let to_review = scene
-                .revisions
-                .iter()
-                .filter(|r| r.status == RevisionStatus::ReadyForReview)
-                .count();
+            let to_review = scene.revisions.iter().any(|r| r.status == RevisionStatus::ReadyForReview);
+            let show_new = !comparing && !scene.comments.is_empty()
+                && (state.review_tab != 0 || !state.feedback.composing);
             ui.horizontal(|ui| {
-                ui.heading("Review");
-                if open > 0 {
-                    pill(ui, &format!("{open} open"), WARN);
-                }
-                if to_review > 0 {
-                    pill(ui, &format!("{to_review} to review"), ACCENT);
-                }
+                ui.label(RichText::new(icon::CHATS_CIRCLE).size(21.0).color(ACCENT));
+                ui.heading("Feedback");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if show_new {
+                        let resume = !state.comment_draft.is_empty() || !state.constraint_draft.is_empty()
+                            || !state.draft_attachments.is_empty();
+                        let label = if resume { "Continue writing" } else { "New comment" };
+                        if primary(ui, &icon_text(if resume { icon::PENCIL_LINE } else { icon::PLUS }, label), true) {
+                            state.compose_comment();
+                        }
+                    } else if to_review {
+                        pill(ui, "Review ready", READY);
+                    }
+                });
             });
-            ui.add_space(2.0);
-            segmented(
-                ui,
-                &mut state.review_tab,
-                &[
-                    (
-                        0,
-                        format!("Comments  {}", scene.comments.len()),
-                        "Your feedback, anchored in 3D",
-                    ),
-                    (
-                        1,
-                        if to_review > 0 {
-                            format!("Revisions  {}  ●", scene.revisions.len())
-                        } else {
-                            format!("Revisions  {}", scene.revisions.len())
-                        },
-                        "Compare agent changes before you accept them",
-                    ),
-                ],
-            );
+            let revision_label = format!("Revisions   {}{}", scene.revisions.len(), if to_review { "  ●" } else { "" });
+            panel_tabs(ui, &mut state.review_tab, &[
+                (icon_text(icon::CHAT_TEXT, &format!("Comments   {}", scene.comments.len())), "Feedback anchored in 3D"),
+                (icon_text(icon::GIT_DIFF, &revision_label), "Compare agent changes before accepting"),
+            ]);
             ui.add_space(4.0);
             if let Some(BusyOperation { name, started, can_cancel }) = state.busy_operation.clone() {
                 card()
@@ -3951,100 +4022,50 @@ fn draw_review_panel(
                     });
                 ui.add_space(4.0);
             }
-            let drafts = scene.draft_count();
-            if drafts > 0 && !comparing {
-                card()
-                    .fill(Color32::from_rgb(40, 36, 30))
-                    .stroke(egui::Stroke::new(1.0_f32, WARN.gamma_multiply(0.45)))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::PAPER_PLANE_TILT).size(18.0).color(WARN));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(semibold(format!("{} ready to send", plural(drafts, "comment", "comments")), 14.0));
-                                ui.label(small_muted("The agent picks them up as one batch."));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if primary(ui, "Send to agent", true) {
-                                    scene.send_drafts();
-                                    state.scene_dirty_for_disk = true;
-                                    state.status_message = format!("Sent {} to the agent", plural(drafts, "comment", "comments"));
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(4.0);
-            }
             if state.review_tab == 0 {
-                comments_tab(ui, scene, state, comparing);
+                feedback::comments_tab(ui, scene, state, comparing);
             } else {
                 revisions_tab(ui, ctx, scene, state, comparing, view_changed);
             }
         });
 }
 
-fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, comparing: bool) {
-    use serde_json::json;
-    if !comparing {
-        if let Some(r) = scene
-            .revisions
-            .iter()
-            .rev()
-            .find(|r| r.status == RevisionStatus::ReadyForReview)
-        {
-            let (label, id) = (r.label.clone(), r.id);
-            card()
-                .stroke(egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6)))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width() - 110.0);
-                            eyebrow(ui, &format!("Revision {id:02} ready"));
-                            truncated(ui, semibold(&label, 15.0), &label);
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary(ui, "Review", true) {
-                                state.review_tab = 1;
-                            }
-                        });
-                    });
-                });
-            ui.add_space(4.0);
+fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.label(semibold(icon_text(icon::NOTE_PENCIL, "New comment"), 16.0));
+        if !scene.comments.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if quiet_button(ui, &icon_text(icon::ARROW_LEFT, "Comments"), "Return to comments and keep your text here") {
+                    state.feedback.composing = false;
+                }
+            });
         }
-    }
-
-    // Composer
+    });
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let has_faces = scene.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
         // A 3D box over empty space is a target of its own.
         let volume_only = scene.selection_volume.is_some() && !has_faces;
         let has_target = has_faces || volume_only || scene.active_object().is_some();
-        let sections = if volume_only {
-            Default::default()
+        let mut scene_wide = !has_target || state.feedback.scene_wide;
+        if has_target {
+            if choice_strip(ui, &mut scene_wide, &[
+                (false, icon_text(icon::CROSSHAIR, "Selection"), "Follow the current viewport selection"),
+                (true, icon_text(icon::GLOBE, "Whole scene"), "Leave feedback without a pin"),
+            ]) {
+                state.feedback.scene_wide = scene_wide;
+            }
         } else {
-            current_target_sections(scene, state)
-        };
-        ui.horizontal(|ui| {
-            eyebrow(ui, "New comment");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if volume_only {
-                    pill(ui, "3D box", ACCENT);
-                } else if !has_target {
-                    pill(ui, "Scene-wide", MUTED);
-                } else if !sections.is_empty() {
-                    pill(ui, &plural(sections.len(), "region", "regions"), ACCENT);
-                }
-            });
-        });
-        if volume_only {
-            ui.label(small_muted("The box covers no geometry, so the comment is about that space: describe what should be added there."));
-        } else if !has_target {
-            ui.label(small_muted("Click a part in the viewport to comment on it, or write feedback for the whole scene."));
-        } else {
+            ui.label(semibold(icon_text(icon::GLOBE, "Whole scene"), 14.0).color(ACCENT));
+            ui.label(small_muted("Select a part or draw a 3D box to pin this comment."));
+        }
+        if !scene_wide && volume_only {
+            ui.label(small_muted("Your 3D box marks empty space. Describe what belongs there."));
+        } else if !scene_wide {
+            let sections = current_target_sections(scene, state);
+            if let Some(v) = &scene.selection_volume {
+                ui.label(small_muted(if v.label.is_empty() { "3D box" } else { &v.label }));
+            }
             // One row per part, however many regions it contributes.
             let mut groups: Vec<(u64, String, usize, usize)> = Vec::new();
             for t in sections.iter() {
@@ -4059,7 +4080,7 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
             let mut remove = None;
             for (id, name, regions, faces) in groups.iter().take(4) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").size(8.0).color(ACCENT));
+                    ui.label(RichText::new(icon::MAP_PIN).size(15.0).color(ACCENT));
                     let detail = match (*regions, *faces) {
                         (_, 0) => "whole part".to_string(),
                         (1, f) => plural(f, "face", "faces"),
@@ -4093,7 +4114,7 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
             }
             // Individual regions: name them for the agent, or drop one.
             let regions: Vec<_> = sections.iter().filter(|t| !t.selected_faces.is_empty()).collect();
-            if regions.len() > 1 || regions.iter().any(|t| !t.label.is_empty()) || regions.len() == 1 {
+            if !regions.is_empty() {
                 egui::CollapsingHeader::new(
                     RichText::new(format!("Name or remove {}", if regions.len() == 1 { "this region".to_string() } else { plural(regions.len(), "region", "regions") }))
                         .small()
@@ -4101,37 +4122,38 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
                 )
                 .id_salt("region_names")
                 .show(ui, |ui| {
-                    const SHOWN: usize = 12;
                     let mut drop_region: Option<(u64, Vec<usize>)> = None;
-                    for (i, t) in regions.iter().take(SHOWN).enumerate() {
-                        let key = (t.object_id, t.selected_faces[0]);
-                        let mut label = scene.region_labels.get(&key).cloned().unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.label(small_muted(format!("{:>2}", i + 1)));
-                            let w = (ui.available_width() - 96.0).max(60.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut label)
-                                    .hint_text(hint(&format!("{} · {}", t.object_name, plural(t.selected_faces.len(), "face", "faces"))))
-                                    .desired_width(w),
-                            );
-                            if resp.changed() {
-                                if label.trim().is_empty() {
-                                    scene.region_labels.remove(&key);
-                                } else {
-                                    scene.region_labels.insert(key, label.clone());
-                                }
-                            }
-                            if quiet_button(ui, icon::CROSSHAIR, "Show this region") {
-                                state.frame_point = Some(t.world_anchor);
-                            }
-                            if quiet_button(ui, "×", "Remove this region from the selection") {
-                                drop_region = Some((t.object_id, t.selected_faces.clone()));
+                    egui::ScrollArea::vertical().id_salt("region_list").max_height(150.0)
+                        .show_rows(ui, ui.spacing().interact_size.y, regions.len(), |ui, rows| {
+                            for i in rows {
+                                let t = regions[i];
+                                let key = (t.object_id, t.selected_faces[0]);
+                                let mut label = scene.region_labels.get(&key).cloned().unwrap_or_default();
+                                ui.horizontal(|ui| {
+                                    ui.label(small_muted(format!("{:>2}", i + 1)));
+                                    let w = (ui.available_width() - 96.0).max(60.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut label)
+                                            .id_salt(("region_name", key))
+                                            .hint_text(hint(&format!("{} · {}", t.object_name, plural(t.selected_faces.len(), "face", "faces"))))
+                                            .desired_width(w),
+                                    );
+                                    if resp.changed() {
+                                        if label.trim().is_empty() {
+                                            scene.region_labels.remove(&key);
+                                        } else {
+                                            scene.region_labels.insert(key, label.clone());
+                                        }
+                                    }
+                                    if quiet_button(ui, icon::CROSSHAIR, "Show this region") {
+                                        state.frame_point = Some(t.world_anchor);
+                                    }
+                                    if quiet_button(ui, "×", "Remove this region from the selection") {
+                                        drop_region = Some((t.object_id, t.selected_faces.clone()));
+                                    }
+                                });
                             }
                         });
-                    }
-                    if regions.len() > SHOWN {
-                        ui.label(small_muted(format!("+ {} more", regions.len() - SHOWN)));
-                    }
                     if let Some((id, faces)) = drop_region {
                         if let Some(o) = scene.objects.iter_mut().find(|o| o.id == id) {
                             for f in &faces {
@@ -4148,33 +4170,39 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
         }
         let draft = ui.add(
             egui::TextEdit::multiline(&mut state.comment_draft)
-                .margin(egui::vec2(10.0, 8.0))
-                .hint_text(hint(if volume_only {
-                    "What should be added or changed inside this box?"
-                } else if !has_target {
-                    "Describe a change to the whole scene…"
+                .id_salt("new_comment_text")
+                .margin(egui::vec2(12.0, 11.0))
+                .hint_text(hint(if scene_wide {
+                    "What would you like to change about the scene?"
+                } else if volume_only {
+                    "What should be added inside this box?"
                 } else {
-                    "What should change here? Describe the result you want…"
+                    "What would you like to change here?"
                 }))
-                .desired_rows(3)
+                .desired_rows(5)
                 .desired_width(f32::INFINITY),
         );
         if std::mem::take(&mut state.focus_composer) {
             draft.request_focus();
+            draft.scroll_to_me(None);
         }
-        let submit_key = draft.has_focus()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let mut constraint_focused = false;
         egui::CollapsingHeader::new(RichText::new("Dimensions & constraints").small().color(MUTED))
             .id_salt("constraints")
             .show(ui, |ui| {
-                text_field(
+                let r = text_field(
                     ui,
                     &mut state.constraint_draft,
                     "e.g. opening +20 mm; keep pillars equal",
                     f32::INFINITY,
                 );
+                constraint_focused = r.has_focus();
             });
+        let submit_key = (draft.has_focus() || constraint_focused)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         // Reference images for the agent.
+        ui.separator();
+        eyebrow(ui, "Reference images");
         let mut remove_attachment = None;
         if !state.draft_attachments.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -4202,7 +4230,7 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
         if let Some(path) = state.attach_path.as_mut() {
             let mut add = false;
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 60.0;
+                let w = (ui.available_width() - 60.0).max(80.0);
                 let r = text_field(ui, path, "/path/to/reference.png", w);
                 add = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 add |= ui.button("Add").clicked();
@@ -4221,10 +4249,9 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
             }
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ui
-                .add(egui::Button::new(RichText::new(icon::CAMERA).size(15.0)).frame(false).min_size(egui::vec2(28.0, 26.0)))
-                .on_hover_text("Attach a snapshot of the current view")
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+            if ui.add_sized([width, 33.0], egui::Button::new(icon_text(icon::CAMERA, "Snapshot")))
+                .on_hover_text("Attach the current viewport")
                 .clicked()
             {
                 let dir = attachments_dir(scene);
@@ -4237,381 +4264,40 @@ fn comments_tab(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, compa
                 action(state, "capture_viewport", serde_json::json!({"path": path, "width": 1280, "height": 800}));
                 state.draft_attachments.push(path);
             }
-            if ui
-                .add(egui::Button::new(RichText::new(icon::PAPERCLIP).size(15.0)).frame(false).min_size(egui::vec2(28.0, 26.0)))
-                .on_hover_text("Attach a reference image by path (or drop image files on the window)")
+            if ui.add_sized([width, 33.0], egui::Button::new(icon_text(icon::PAPERCLIP, "Image path")))
+                .on_hover_text("Enter an image path or drop files on the window")
                 .clicked()
             {
                 state.attach_path = if state.attach_path.is_some() { None } else { Some(String::new()) };
             }
-            ui.add_space(6.0);
-            toggle(ui, &mut state.auto_send, "Send immediately").on_hover_text(
-                "On: each comment goes to the agent right away.\nOff: comments wait as drafts until you press Send to agent.",
-            );
         });
-        let enabled = !state.comment_draft.trim().is_empty() && !comparing;
-        let mut post: Option<bool> = None; // Some(scene_wide)
+        ui.label(small_muted("Or drop images anywhere in the window."));
+        ui.separator();
         ui.horizontal(|ui| {
-            let verb = if state.auto_send { "Send" } else { "Add" };
-            if primary(
-                ui,
-                &if has_target { format!("{verb} comment") } else { format!("{verb} scene comment") },
-                enabled,
-            ) || (submit_key && enabled)
-            {
-                post = Some(!has_target);
-            }
-            if has_target
-                && ui
-                    .add_enabled(enabled, egui::Button::new("Scene-wide"))
-                    .on_hover_text("Post as feedback for the whole scene instead")
-                    .clicked()
-            {
-                post = Some(true);
-            }
+            toggle(ui, &mut state.auto_send, "Send immediately")
+                .on_hover_text("Send just this comment when you post it. Other drafts stay unsent.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Ctrl+Enter").small().color(SUBTLE));
+                ui.label(small_muted(if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl + Enter" }));
             });
         });
-        if let Some(scene_wide) = post {
-            let mut text = state.comment_draft.trim().to_string();
-            if !state.constraint_draft.trim().is_empty() {
-                text.push_str(&format!("\nConstraints: {}", state.constraint_draft.trim()));
-            }
-            let id = if scene_wide {
-                Some(scene.add_general_comment(text).id)
-            } else {
-                scene.add_comment_for_selection(text, state.selection_radius).map(|c| c.id)
-            };
-            if let Some(c) = id.and_then(|id| scene.comments.iter_mut().find(|c| c.id == id)) {
-                c.draft = true;
-                c.attachments = std::mem::take(&mut state.draft_attachments);
-            }
-            if state.auto_send {
-                scene.send_drafts();
-            }
-            state.attach_path = None;
-            state.comment_draft.clear();
-            state.constraint_draft.clear();
-            state.comment_filter = FILTER_ACTIVE;
-            state.scene_dirty_for_disk = true;
+        let enabled = !state.comment_draft.trim().is_empty();
+        let label = if state.auto_send {
+            icon_text(icon::PAPER_PLANE_TILT, "Send comment")
+        } else {
+            icon_text(icon::FLOPPY_DISK, "Save draft")
+        };
+        let button = egui::Button::new(semibold(label, 14.0).color(if enabled { ON_ACCENT } else { TEXT }))
+            .fill(if enabled { ACCENT } else { SELECTED_ROW })
+            .stroke(egui::Stroke::NONE);
+        let submit = ui.add_enabled_ui(enabled, |ui| {
+            ui.add_sized([ui.available_width(), 37.0], button).clicked()
+        }).inner;
+        if submit || (submit_key && enabled) {
+            feedback::post_comment(scene, state, scene_wide);
         }
     });
-    ui.add_space(6.0);
-
-    // Filters
-    let count =
-        |f: &dyn Fn(&SpatialComment) -> bool| scene.comments.iter().filter(|c| f(c)).count();
-    let active = count(&|c| !c.resolved);
-    let review = count(&|c| !c.resolved && c.status == CommentStatus::ReadyForReview);
-    let accepted = count(&|c| effective_status(c) == CommentStatus::Accepted);
-    let all = scene.comments.len();
-    if all > 0 {
-    ui.horizontal(|ui| {
-        segmented(
-            ui,
-            &mut state.comment_filter,
-            &[
-                (
-                    FILTER_ACTIVE,
-                    format!("Active {active}"),
-                    "Open, in progress and ready for review",
-                ),
-                (
-                    FILTER_NEEDS_REVIEW,
-                    format!("Review {review}"),
-                    "Agent work waiting for your decision",
-                ),
-                (
-                    FILTER_ACCEPTED,
-                    format!("Done {accepted}"),
-                    "Accepted feedback",
-                ),
-                (FILTER_ALL, format!("All {all}"), "Everything"),
-            ],
-        );
-    });
-    }
-    if all > 3 {
-        search_field(ui, &mut state.comment_search, "Search feedback…");
-    }
-
-    let search = state.comment_search.to_lowercase();
-    let mut focus = None;
-    let mut actions: Vec<(&'static str, serde_json::Value)> = Vec::new();
-    let mut toggle_expand = None;
-    let mut start_reply = None;
-    let mut cancel_reply = false;
-    let mut post_reply = None;
-    let mut open_revision = false;
-    let mut lightbox = None;
-    let scroll_target = state.scroll_to_comment.take();
-    egui::ScrollArea::vertical()
-        .id_salt("feedback_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut shown = 0;
-            for c in &scene.comments {
-                let status = effective_status(c);
-                let visible = match state.comment_filter {
-                    FILTER_ACTIVE => !c.resolved,
-                    FILTER_NEEDS_REVIEW => !c.resolved && c.status == CommentStatus::ReadyForReview,
-                    FILTER_ACCEPTED => status == CommentStatus::Accepted,
-                    _ => true,
-                };
-                if !visible {
-                    continue;
-                }
-                if !search.is_empty()
-                    && !format!("#{} {} {} {}", c.id, c.comment, c.object_name, c.agent_reply.as_deref().unwrap_or(""))
-                        .to_lowercase()
-                        .contains(&search)
-                {
-                    continue;
-                }
-                shown += 1;
-                let is_active = scene.active_comment_id == Some(c.id);
-                let expanded = state.expanded_comments.contains(&c.id);
-                let needs_reattach = scene.comment_needs_reattachment(c);
-                let revision_open = scene.revisions.iter().any(|r| {
-                    r.comment_id == Some(c.id) && r.status == RevisionStatus::InProgress
-                });
-                let revision_busy = scene.revisions.iter().any(|r| {
-                    r.comment_id == Some(c.id)
-                        && matches!(r.status, RevisionStatus::InProgress | RevisionStatus::ReadyForReview)
-                });
-                let ready_revision = scene
-                    .revisions
-                    .iter()
-                    .find(|r| r.comment_id == Some(c.id) && r.status == RevisionStatus::ReadyForReview)
-                    .map(|r| r.id);
-                let response = ui.push_id(c.id, |ui| {
-                    card()
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            if is_active { ACCENT } else { BORDER },
-                        ))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(semibold(format!("#{:02}", c.id), 13.0).color(MUTED));
-                                ui.label(small_muted(if c.is_general { "Scene" } else { "Region" }));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if c.draft {
-                                        pill(ui, "Draft · not sent", WARN);
-                                    } else {
-                                        pill(ui, status.label(), comment_status_color(status));
-                                    }
-                                });
-                            });
-                            let rows = if expanded { None } else { Some(5) };
-                            let mut elided = clamped_text(ui, &c.comment, 15.0, 22.0, TEXT, rows);
-                            if !c.is_general {
-                                let (short, full) = comment_targets(c);
-                                truncated(ui, RichText::new(format!("{}  {short}", icon::CROSSHAIR)).small().color(SUBTLE), &full);
-                            }
-                            if !c.attachments.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    for path in &c.attachments {
-                                        if let Ok(t) = load_screenshot(ui.ctx(), state, path) {
-                                            if ui
-                                                .add(egui::Image::new((t.id(), t.size_vec2())).max_height(48.0).max_width(76.0).corner_radius(5).sense(egui::Sense::click()))
-                                                .on_hover_cursor(egui::CursorIcon::ZoomIn)
-                                                .clicked()
-                                            {
-                                                lightbox = Some(path.clone());
-                                            }
-                                        } else {
-                                            ui.label(RichText::new(icon::IMAGE).color(SUBTLE)).on_hover_text(path);
-                                        }
-                                    }
-                                });
-                            }
-                            if needs_reattach {
-                                egui::Frame::new()
-                                    .fill(WARN.gamma_multiply(0.1))
-                                    .corner_radius(6)
-                                    .inner_margin(8)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(RichText::new("Geometry changed · this comment needs a new region").small().color(WARN));
-                                        if ui
-                                            .add_enabled(scene.has_any_selection() && !comparing, egui::Button::new("Attach current selection"))
-                                            .on_disabled_hover_text("Select the intended region in the viewport first")
-                                            .clicked()
-                                        {
-                                            actions.push(("reattach_comment", json!({"comment_id": c.id})));
-                                        }
-                                    });
-                            }
-                            if let Some(reply) = &c.agent_reply {
-                                ui.add_space(2.0);
-                                egui::Frame::new()
-                                    .fill(Color32::from_rgb(23, 32, 45))
-                                    .corner_radius(6)
-                                    .inner_margin(10)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        eyebrow(ui, "Agent update");
-                                        let rows = if expanded { None } else { Some(4) };
-                                        elided |= clamped_text(ui, reply, 14.0, 21.0, Color32::from_rgb(214, 222, 233), rows);
-                                    });
-                            }
-                            let replies = if expanded || c.replies.len() <= 2 {
-                                &c.replies[..]
-                            } else {
-                                elided = true;
-                                &c.replies[c.replies.len() - 2..]
-                            };
-                            for reply in replies {
-                                ui.label(
-                                    RichText::new(format!("{}: {}", reply.author, reply.text))
-                                        .size(13.0)
-                                        .line_height(Some(19.0))
-                                        .color(MUTED),
-                                );
-                            }
-                            if (elided || expanded)
-                                && ui
-                                    .link(RichText::new(if expanded { "Show less" } else { "Show more" }).small())
-                                    .clicked()
-                            {
-                                toggle_expand = Some(c.id);
-                            }
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(rid) = ready_revision {
-                                    if primary(ui, "Review changes", !comparing) {
-                                        actions.push(("preview_revision", json!({"revision_id": rid, "before": false})));
-                                        open_revision = true;
-                                    }
-                                }
-                                if !c.is_general
-                                    && ui
-                                        .add_enabled(!comparing && !needs_reattach, egui::Button::new("View"))
-                                        .on_hover_text("Select and frame this region")
-                                        .on_disabled_hover_text(if needs_reattach {
-                                            "Reattach this comment first"
-                                        } else {
-                                            "Return to the live scene first"
-                                        })
-                                        .clicked()
-                                {
-                                    focus = Some(c.id);
-                                }
-                                let accept_label = if c.resolved { "Reopen" } else { "Accept" };
-                                if ui
-                                    .add_enabled(!comparing && !revision_open, egui::Button::new(accept_label))
-                                    .on_hover_text(if c.resolved {
-                                        "Mark this feedback as open again"
-                                    } else if ready_revision.is_some() {
-                                        "Accept the agent's revision for this comment"
-                                    } else {
-                                        "Mark this feedback as done"
-                                    })
-                                    .on_disabled_hover_text("The agent is still working on this")
-                                    .clicked()
-                                {
-                                    if let Some(rid) = ready_revision {
-                                        actions.push(("accept_revision", json!({"revision_id": rid})));
-                                    } else {
-                                        actions.push((
-                                            "update_comment",
-                                            json!({"comment_id": c.id, "status": if c.resolved { "open" } else { "accepted" }}),
-                                        ));
-                                    }
-                                }
-                                if ui.button("Reply").clicked() {
-                                    start_reply = Some(c.id);
-                                }
-                                ui.menu_button("…", |ui| {
-                                    if ui
-                                        .add_enabled(!revision_busy, egui::Button::new(RichText::new("Delete comment").color(DANGER)))
-                                        .on_disabled_hover_text("A revision for this comment is open")
-                                        .clicked()
-                                    {
-                                        actions.push(("delete_comment", json!({"comment_id": c.id})));
-                                        ui.close_menu();
-                                    }
-                                });
-                            });
-                            if state.reply_to == Some(c.id) {
-                                let r = ui.add(
-                                    egui::TextEdit::multiline(&mut state.reply_draft)
-                                        .hint_text(hint("Add a reply…"))
-                                        .margin(egui::vec2(8.0, 6.0))
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                let send_key = r.has_focus()
-                                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-                                ui.horizontal(|ui| {
-                                    let ok = !state.reply_draft.trim().is_empty();
-                                    if primary(ui, "Post reply", ok) || (send_key && ok) {
-                                        post_reply = Some(c.id);
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        cancel_reply = true;
-                                    }
-                                });
-                            }
-                        })
-                        .response
-                });
-                if scroll_target == Some(c.id) {
-                    response.inner.scroll_to_me(Some(egui::Align::TOP));
-                }
-                ui.add_space(6.0);
-            }
-            if shown == 0 {
-                ui.add_space(16.0);
-                if scene.comments.is_empty() {
-                    eyebrow(ui, "Start a conversation");
-                    ui.label(RichText::new("Select a part in the viewport and describe how you'd like it to change. Your agent reads these comments and responds with revisions.").color(MUTED));
-                } else if !search.is_empty() {
-                    ui.label(small_muted("No feedback matches your search."));
-                } else {
-                    ui.label(small_muted(match state.comment_filter {
-                        FILTER_NEEDS_REVIEW => "Nothing is waiting for your review.",
-                        FILTER_ACCEPTED => "No accepted feedback yet.",
-                        _ => "All feedback has been accepted.",
-                    }));
-                }
-            }
-        });
-    for (tool, args) in actions {
-        action(state, tool, args);
-    }
-    if open_revision {
-        state.review_tab = 1;
-    }
-    if lightbox.is_some() {
-        state.lightbox = lightbox;
-    }
-    if let Some(id) = toggle_expand {
-        if !state.expanded_comments.remove(&id) {
-            state.expanded_comments.insert(id);
-        }
-    }
-    if let Some(id) = start_reply {
-        state.reply_to = Some(id);
-        state.reply_draft.clear();
-    }
-    if cancel_reply {
-        state.reply_to = None;
-        state.reply_draft.clear();
-    }
-    if let Some(id) = post_reply {
-        action(
-            state,
-            "update_comment",
-            json!({"comment_id": id, "reply": state.reply_draft.trim(), "author": "You"}),
-        );
-        state.reply_draft.clear();
-        state.reply_to = None;
-    }
-    if let Some(id) = focus {
-        state.focus_comment = Some(id);
+    if !state.auto_send {
+        ui.label(small_muted(icon_text(icon::LOCK_SIMPLE, "Drafts stay here until you send them.")));
     }
 }
 
@@ -4684,16 +4370,22 @@ fn revisions_tab(
                         });
                         ui.label(semibold(&r.label, 17.0).line_height(Some(23.0)));
                         if let Some(id) = r.comment_id {
-                            if ui
-                                .link(RichText::new(format!("For comment #{id:02}")).small())
-                                .on_hover_text("Show the comment")
-                                .clicked()
-                            {
-                                go_to_comment = Some(id);
+                            if let Some(c) = scene.comments.iter().find(|c| c.id == id) {
+                                egui::Frame::new().fill(FIELD).corner_radius(6).inner_margin(9).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    if ui.link(semibold(icon_text(icon::CHAT_CIRCLE, &format!("Comment #{id:02}")), 13.0).color(ACCENT))
+                                        .on_hover_text("Open the full thread").clicked() {
+                                        go_to_comment = Some(id);
+                                    }
+                                    clamped_text(ui, &c.comment, 14.0, 20.0, MUTED, 3, false);
+                                });
+                            } else {
+                                ui.label(small_muted(format!("Comment #{id:02} was deleted")));
                             }
                         }
                         if !r.summary.is_empty() {
-                            clamped_text(ui, &r.summary, 14.5, 21.0, TEXT, None);
+                            clamped_text(ui, &r.summary, 14.5, 21.0, TEXT, usize::MAX, true);
                         }
                         if r.status != RevisionStatus::InProgress {
                             let names: Vec<String> = changed
@@ -4708,20 +4400,19 @@ fn revisions_tab(
                             ui.label(small_muted("History only · older geometry is dropped to keep the project small"));
                         } else {
                             ui.horizontal(|ui| {
-                                ui.label(small_muted("Compare"));
                                 let mut choice = match previewing {
                                     Some(_) if state.compare_split.is_some() => 3,
                                     Some((_, true)) => 1,
                                     Some((_, false)) => 2,
                                     None => 0,
                                 };
-                                if segmented(
+                                if choice_strip(
                                     ui,
                                     &mut choice,
                                     &[
                                         (0, "Live".into(), "The current scene"),
                                         (1, "Before".into(), "Geometry before this revision"),
-                                        (3, icon::SQUARE_HALF.into(), "Split view · drag the divider between before and after"),
+                                        (3, "Split".into(), "Split view · drag the divider between before and after"),
                                         (2, "After".into(), "Geometry after this revision"),
                                     ],
                                 ) {
@@ -4764,7 +4455,7 @@ fn revisions_tab(
                                     }
                                 });
                             } else {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if primary(ui, &icon_text(icon::CHECK, "Accept"), true) {
                                         action(state, "accept_revision", json!({"revision_id": rid}));
                                         *view_changed = true;
@@ -4834,11 +4525,7 @@ fn revisions_tab(
             }
         });
     if let Some(id) = go_to_comment {
-        state.review_tab = 0;
-        state.scroll_to_comment = Some(id);
-        if state.comment_filter != FILTER_ALL {
-            state.comment_filter = FILTER_ALL;
-        }
+        state.show_thread(scene, id);
     }
 }
 
@@ -4859,8 +4546,8 @@ fn load_screenshot(
     state: &mut UiState,
     path: &str,
 ) -> Result<egui::TextureHandle, String> {
-    // A snapshot may still be rendering; retry until the file exists.
-    if matches!(state.screenshot_cache.get(path), Some(Err(_))) && !std::path::Path::new(path).exists() {
+    // A snapshot may still be rendering; wait until the file exists before caching.
+    if !std::path::Path::new(path).exists() {
         state.screenshot_cache.remove(path);
         return Err("Not rendered yet".into());
     }
@@ -4891,10 +4578,7 @@ fn draw_viewport(
     view_changed: &mut bool,
 ) {
     use serde_json::json;
-    if scene.preview_revision.is_none() {
-        state.compare_split = None;
-    }
-    renderer.compare_split = state.compare_split;
+    renderer.compare_split = scene.preview_revision.and(state.compare_split);
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
         state.viewport_rect = ui.max_rect();
         let rect = ui.max_rect();
@@ -4905,7 +4589,7 @@ fn draw_viewport(
 
         let was_dragging_volume = std::mem::take(&mut state.volume_dragging);
         viewport_tool_strip(ctx, rect, scene, camera, state, comparing);
-        viewport_context_bar(ctx, rect, scene, state, comparing);
+        let context = viewport_context_bar(ctx, rect, scene, state, comparing);
         if !comparing && !state.fly_active {
             viewport_volume(ctx, ui, rect, scene, camera, state);
         }
@@ -4914,7 +4598,7 @@ fn draw_viewport(
             state.scene_dirty_for_disk |= std::mem::take(&mut state.volume_drag_changed);
             ctx.request_repaint();
         }
-        viewport_view_controls(ctx, rect, scene, camera, renderer, state);
+        viewport_view_controls(ctx, rect, scene, camera, renderer, state, context);
         viewport_axis_gizmo(ctx, rect, camera);
         viewport_selection_chip(ctx, rect, scene, state, comparing);
 
@@ -4938,13 +4622,15 @@ fn draw_viewport(
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    eyebrow(ui, &format!("Comparing revision {rid:02} · read-only"));
-                                    ui.set_max_width(260.0);
-                                    truncated(ui, semibold(&label, 14.0), &label);
-                                });
-                                ui.add_space(8.0);
+                                if rect.width() >= 730.0 {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        eyebrow(ui, &format!("Comparing revision {rid:02} · read-only"));
+                                        ui.set_max_width(260.0);
+                                        truncated(ui, semibold(&label, 14.0), &label);
+                                    });
+                                    ui.add_space(8.0);
+                                }
                                 let mut choice = match (state.compare_split.is_some(), before) {
                                     (true, _) => 1,
                                     (false, true) => 0,
@@ -5059,11 +4745,13 @@ fn draw_viewport(
                 let active_in = list.iter().position(|c| scene.active_comment_id == Some(c.id));
                 let lead = list[active_in.unwrap_or(0)];
                 let active = active_in.is_some();
-                let color = comment_status_color(lead.status);
+                let color = if active { ACCENT } else { comment_status_color(lead.status) };
                 egui::Area::new(egui::Id::new(("comment_pin", list[0].id)))
                     .pivot(egui::Align2::CENTER_BOTTOM)
-                    .fixed_pos(*pos)
+                    .fixed_pos(*pos - egui::vec2(0.0, 7.0))
                     .show(ctx, |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+                        ui.spacing_mut().interact_size.y = 25.0;
                         let label = if list.len() > 1 {
                             format!("#{:02} +{}", lead.id, list.len() - 1)
                         } else {
@@ -5077,16 +4765,19 @@ fn draw_viewport(
                                 egui::Button::new(text)
                                     .fill(if active { ACCENT } else { OVERLAY })
                                     .stroke(egui::Stroke::new(1.2_f32, color))
-                                    .corner_radius(12)
-                                    .min_size(egui::vec2(0.0, 24.0)),
+                                    .corner_radius(8)
+                                    .min_size(egui::vec2(0.0, 25.0)),
                             )
                             .on_hover_ui(|ui| {
                                 ui.set_max_width(300.0);
                                 for c in list.iter().take(6) {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(format!("#{:02}", c.id)).color(comment_status_color(c.status)));
-                                        ui.label(RichText::new(c.comment.clone()));
+                                        let status = if c.draft { "Draft" } else { c.status.label() };
+                                        ui.label(semibold(format!("#{:02} · {status}", c.id), 13.0).color(comment_status_color(c.status)));
+                                        let (target, detail) = comment_targets(c);
+                                        truncated(ui, small_muted(target), &detail);
                                     });
+                                    clamped_text(ui, &c.comment, 14.0, 19.0, TEXT, 3, false);
                                 }
                                 if list.len() > 6 {
                                     ui.label(small_muted(format!("+ {} more", list.len() - 6)));
@@ -5094,9 +4785,14 @@ fn draw_viewport(
                                 ui.label(small_muted(if list.len() > 1 {
                                     "Click to step through these comments".to_string()
                                 } else {
-                                    format!("{} · click to open", lead.status.label())
+                                    "Click to open the thread".to_string()
                                 }));
                             });
+                        let tip = resp.rect.center_bottom();
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![tip - egui::vec2(5.0, 1.0), tip + egui::vec2(5.0, -1.0), tip + egui::vec2(0.0, 6.0)],
+                            color, egui::Stroke::NONE,
+                        ));
                         if resp.clicked() {
                             // A cluster steps to the next comment each click.
                             let next = match active_in {
@@ -5104,12 +4800,7 @@ fn draw_viewport(
                                 None => lead,
                             };
                             state.focus_comment = Some(next.id);
-                            state.scroll_to_comment = Some(next.id);
-                            state.review_tab = 0;
-                            if state.comment_filter == FILTER_ACCEPTED {
-                                state.comment_filter = FILTER_ACTIVE;
-                            }
-                            state.comment_search.clear();
+                            state.show_thread(scene, next.id);
                         }
                     });
             }
@@ -5443,18 +5134,19 @@ fn viewport_context_bar(
     scene: &mut Scene,
     state: &mut UiState,
     comparing: bool,
-) {
+) -> Option<egui::Rect> {
     if comparing || state.fly_active {
-        return;
+        return None;
     }
-    egui::Area::new("viewport_context".into())
+    let area = egui::Area::new("viewport_context".into())
         .fixed_pos(rect.left_top() + egui::vec2(66.0, 12.0))
         .show(ctx, |ui| {
             overlay_frame()
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .corner_radius(11)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((rect.width() - 100.0).max(180.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (glyph, label) = if state.measure_active {
                             (icon::RULER, "Measure")
@@ -5541,14 +5233,15 @@ fn viewport_context_bar(
                                 _ => {}
                             }
                             if state.select_mode != SmartSelectMode::Volume {
-                            vdivider(ui);
-                            toggle(ui, &mut state.multi_select, "Add")
-                                .on_hover_text("Multi-select: each click adds to the selection; click a selected region to remove it.\nOff: Shift+click adds, Ctrl+click removes.");
+                                vdivider(ui);
+                                toggle(ui, &mut state.multi_select, "Add")
+                                    .on_hover_text("Multi-select: each click adds to the selection; click a selected region to remove it.\nOff: Shift+click adds, Ctrl+click removes.");
                             }
                         }
                     });
                 });
         });
+    Some(area.response.rect)
 }
 
 /// Floating selection summary with grow / shrink / clear, bottom-centre of the viewport.
@@ -5567,7 +5260,7 @@ fn viewport_selection_chip(
     };
     egui::Area::new("viewport_selection".into())
         .pivot(egui::Align2::CENTER_BOTTOM)
-        .fixed_pos(egui::pos2(rect.center().x, rect.bottom() - 14.0))
+        .fixed_pos(egui::pos2(rect.center().x, rect.bottom() - if rect.width() < 500.0 { 106.0 } else { 14.0 }))
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(OVERLAY)
@@ -5579,12 +5272,13 @@ fn viewport_selection_chip(
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new(icon::SELECTION_ALL).size(14.0).color(ACCENT));
                         ui.add_space(2.0);
-                        let short: String = if summary.chars().count() > 56 {
-                            summary.chars().take(55).collect::<String>() + "…"
-                        } else {
-                            summary.clone()
-                        };
-                        ui.label(RichText::new(short).size(13.0).color(TEXT)).on_hover_text(&summary);
+                        let wide = rect.width() > 660.0;
+                        let available = (rect.width() - if wide { 558.0 } else if rect.width() < 500.0 { 300.0 } else { 465.0 }).clamp(30.0, 340.0);
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            summary.clone(), FontId::proportional(13.0), TEXT);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(available);
+                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        ui.label(galley).on_hover_text(&summary);
                         ui.add_space(6.0);
                         let has_faces = scene.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
                         let small = |ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool| {
@@ -5657,9 +5351,11 @@ fn viewport_selection_chip(
                             state.status_message = format!("Added {}", plural(added, "similar face", "similar faces"));
                             state.scene_dirty_for_disk = true;
                         }
-                        if small(ui, icon::CHAT_CIRCLE_TEXT, "Write a comment about this selection", true) {
-                            state.review_tab = 0;
-                            state.focus_composer = true;
+                        let comment = if wide { icon_text(icon::CHAT_CIRCLE_TEXT, "Comment") } else { icon::CHAT_CIRCLE_TEXT.into() };
+                        if ui.button(RichText::new(comment).color(ACCENT))
+                            .on_hover_text("Write a comment about this selection  ·  M").clicked() {
+                            state.feedback.scene_wide = false;
+                            state.compose_comment();
                         }
                         if small(ui, icon::X_CIRCLE, "Clear selection  ·  Esc", true) {
                             scene.selection_volume = None;
@@ -5680,16 +5376,21 @@ fn viewport_view_controls(
     camera: &mut OrbitCamera,
     renderer: &mut Renderer3D,
     state: &mut UiState,
+    context: Option<egui::Rect>,
 ) {
+    // Stack the floating controls only when the current tool options need the space.
+    let top = context.filter(|bar| rect.right() - bar.right() < 385.0)
+        .map_or(rect.top() + 12.0, |bar| bar.bottom() + 9.0);
     egui::Area::new("viewport_view".into())
         .pivot(egui::Align2::RIGHT_TOP)
-        .fixed_pos(rect.right_top() + egui::vec2(-12.0, 12.0))
+        .fixed_pos(egui::pos2(rect.right() - 12.0, top))
         .show(ctx, |ui| {
             overlay_frame()
                 .inner_margin(egui::Margin::same(4))
                 .corner_radius(11)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((rect.width() - 90.0).max(160.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         for (mode, glyph, tip) in [
                             (ViewportShading::StudioLit, icon::SUN, "Lit · materials and studio lighting"),
@@ -5875,8 +5576,8 @@ fn draw_command_palette(
         (icon::TRIANGLE, "Select: Face (single polygons)".into(), "5", !comparing, Cmd::Mode(SmartSelectMode::Face)),
         (icon::BOUNDING_BOX, "Select: 3D box (volume)".into(), "6", !comparing, Cmd::Mode(SmartSelectMode::Volume)),
         (icon::X_CIRCLE, "Clear selection".into(), "Esc", scene.has_any_selection(), Cmd::ClearSelection),
-        (icon::CHAT_CIRCLE_TEXT, "Comment on selection".into(), "", !comparing, Cmd::Comment),
-        (icon::PAPER_PLANE_TILT, format!("Send {} to the agent", plural(drafts, "draft", "drafts")), "", drafts > 0, Cmd::SendDrafts),
+        (icon::CHAT_CIRCLE_TEXT, "Comment on selection".into(), "M", !comparing, Cmd::Comment),
+        (icon::PAPER_PLANE_TILT, format!("Send {} to the agent", plural(drafts, "draft", "drafts")), "", drafts > 0 && !comparing && state.feedback.edit.is_none(), Cmd::SendDrafts),
         (icon::LIGHTNING, format!("Send comments immediately: {}", if state.auto_send { "on → off" } else { "off → on" }), "", true, Cmd::AutoSend),
         (icon::CHAT_TEXT, "Show comments".into(), "", true, Cmd::CommentsTab),
         (icon::GIT_DIFF, "Show revisions".into(), "", true, Cmd::RevisionsTab),
@@ -6057,17 +5758,16 @@ fn draw_command_palette(
         Cmd::New => open_projects(state, true),
         Cmd::Recover => state.project_dialog = Some("recover".into()),
         Cmd::Export => state.show_io_modal = true,
-        Cmd::SendDrafts => {
-            let n = scene.send_drafts();
-            state.scene_dirty_for_disk = true;
-            state.status_message = format!("Sent {} to the agent", plural(n, "comment", "comments"));
-        }
+        Cmd::SendDrafts => feedback::send_all(scene, state),
         Cmd::AutoSend => state.auto_send = !state.auto_send,
         Cmd::Comment => {
-            state.review_tab = 0;
-            state.focus_composer = true;
+            state.feedback.scene_wide = false;
+            state.compose_comment();
         }
-        Cmd::CommentsTab => state.review_tab = 0,
+        Cmd::CommentsTab => {
+            state.review_tab = 0;
+            state.feedback.composing = false;
+        }
         Cmd::RevisionsTab => state.review_tab = 1,
         Cmd::Library => {
             state.library.open = true;
@@ -6296,6 +5996,8 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                             ("A", "Select all faces of the active part"),
                             ("]  /  [", "Grow / shrink selection"),
                             ("Esc  or  C", "Clear selection"),
+                            ("M", "Write a comment"),
+                            ("Ctrl + Enter", "Save a draft, send or reply"),
                         ][..],
                     ),
                     (
@@ -6328,7 +6030,6 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                             ("Ctrl + S", "Save project"),
                             ("Ctrl + Z", "Undo"),
                             ("Ctrl + Shift + Z", "Redo"),
-                            ("Ctrl + Enter", "Add comment or post reply"),
                             ("Drop images", "Attach references to your next comment"),
                             ("F1  or  ?", "Toggle this panel"),
                         ][..],
@@ -6383,6 +6084,55 @@ pub fn measurement_text(points: &[Vec3], factor: f32, unit: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_controls_fit_at_minimum_width() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut state = UiState::default();
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Long part name ".repeat(8), crate::mesh::Mesh::cube(2.0), [0.5; 3]);
+        scene.add_general_comment("Revisit the materials");
+        scene.comments[0].draft = true;
+        let mut camera = OrbitCamera::default();
+        for composing in [false, true] {
+            state.feedback.composing = composing;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::left("narrow_parts").exact_width(230.0)
+                    .frame(egui::Frame::new().inner_margin(16)).show(ctx, |ui| {
+                        let width = ui.available_width();
+                        scene_parts_tab(ui, &mut scene, &mut camera, &mut state, false);
+                        assert!(ui.min_rect().width() <= width + 1.0);
+                    });
+                egui::SidePanel::right("narrow_feedback").exact_width(320.0)
+                    .frame(egui::Frame::new().inner_margin(16)).show(ctx, |ui| {
+                        let width = ui.available_width();
+                        feedback::comments_tab(ui, &mut scene, &mut state, false);
+                        assert!(ui.min_rect().width() <= width + 1.0);
+                    });
+            });
+        }
+    }
+
+    #[test]
+    fn load_screenshot_recovers_after_delayed_snapshot_file() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let path = std::env::temp_dir().join(format!(
+            "rust_modeler_snap_test_{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+        assert!(!state.screenshot_cache.contains_key(&path_str));
+
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 160, 255, 255]));
+        img.save(&path).unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn composer_refreshes_when_the_same_part_gets_a_new_anchor() {

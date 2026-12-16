@@ -281,11 +281,15 @@ fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.measure_points.clear();
     ui_state.screenshot_cache.clear();
     ui_state.focus_comment = None;
-    ui_state.scroll_to_comment = None;
-    ui_state.expanded_comments.clear();
-    ui_state.reply_to = None;
-    ui_state.reply_draft.clear();
+    ui_state.feedback = Default::default();
+    ui_state.review_tab = 0;
+    ui_state.focus_composer = false;
     ui_state.comment_draft.clear();
+    ui_state.constraint_draft.clear();
+    ui_state.draft_attachments.clear();
+    ui_state.attach_path = None;
+    ui_state.request_changes_for = None;
+    ui_state.request_notes.clear();
     ui_state.lightbox = None;
 }
 
