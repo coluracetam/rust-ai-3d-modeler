@@ -1397,6 +1397,9 @@ pub fn draw_ui(
     _hover_world_pt: Option<Vec3>,
 ) {
     let comparing = scene.preview_revision.is_some();
+    if !comparing {
+        state.compare_split = None;
+    }
     let busy = state.busy_operation.is_some();
     let in_progress = busy
         || scene.revisions.iter().any(|r| {
@@ -1677,7 +1680,9 @@ fn draw_header(
                     let w = (2.0 * (header_center - space.left()).min(space.right() - header_center))
                         .clamp(175.0, 360.0).min(space.width().max(0.0));
                     let pad = (space.right() - header_center - w * 0.5).clamp(0.0, (space.width() - w).max(0.0));
-                    ui.add_space(pad);
+                    if pad > 0.0 {
+                        ui.add_space((pad - ui.spacing().item_spacing.x).max(0.0));
+                    }
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
                     let hovered = resp.hovered();
                     let p = ui.painter();
@@ -1685,16 +1690,28 @@ fn draw_header(
                         rect,
                         8,
                         FIELD,
-                        egui::Stroke::new(1.0_f32, if hovered { Color32::from_rgb(64, 78, 98) } else { BORDER }),
+                        egui::Stroke::new(1.0_f32, if hovered { Color32::from_rgb(100, 100, 136) } else { BORDER }),
                         egui::StrokeKind::Inside,
                     );
-                    p.text(
-                        rect.left_center() + egui::vec2(12.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        if w < 165.0 { icon::MAGNIFYING_GLASS.into() } else { icon_text(icon::MAGNIFYING_GLASS, "Search commands…") },
-                        FontId::proportional(13.5),
-                        SUBTLE,
-                    );
+                    if w < 165.0 {
+                        if w >= 20.0 {
+                            p.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icon::MAGNIFYING_GLASS,
+                                FontId::proportional(13.5),
+                                SUBTLE,
+                            );
+                        }
+                    } else {
+                        p.text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            icon_text(icon::MAGNIFYING_GLASS, "Search commands…"),
+                            FontId::proportional(13.5),
+                            SUBTLE,
+                        );
+                    }
                     if rect.width() > 230.0 {
                         let key = egui::Rect::from_center_size(rect.right_center() - egui::vec2(30.0, 0.0), egui::vec2(47.0, 21.0));
                         p.rect_filled(key, 5, CARD_HI);
@@ -3970,7 +3987,7 @@ fn draw_review_panel(
                             state.compose_comment();
                         }
                     } else if to_review {
-                        pill(ui, "Review ready", ACCENT);
+                        pill(ui, "Review ready", READY);
                     }
                 });
             });
@@ -4169,18 +4186,20 @@ fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
             draft.request_focus();
             draft.scroll_to_me(None);
         }
-        let submit_key = draft.has_focus()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let mut constraint_focused = false;
         egui::CollapsingHeader::new(RichText::new("Dimensions & constraints").small().color(MUTED))
             .id_salt("constraints")
             .show(ui, |ui| {
-                text_field(
+                let r = text_field(
                     ui,
                     &mut state.constraint_draft,
                     "e.g. opening +20 mm; keep pillars equal",
                     f32::INFINITY,
                 );
+                constraint_focused = r.has_focus();
             });
+        let submit_key = (draft.has_focus() || constraint_focused)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         // Reference images for the agent.
         ui.separator();
         eyebrow(ui, "Reference images");
@@ -4211,7 +4230,7 @@ fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
         if let Some(path) = state.attach_path.as_mut() {
             let mut add = false;
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 60.0;
+                let w = (ui.available_width() - 60.0).max(80.0);
                 let r = text_field(ui, path, "/path/to/reference.png", w);
                 add = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 add |= ui.button("Add").clicked();
@@ -4506,7 +4525,7 @@ fn revisions_tab(
             }
         });
     if let Some(id) = go_to_comment {
-        state.show_thread(id);
+        state.show_thread(scene, id);
     }
 }
 
@@ -4527,8 +4546,8 @@ fn load_screenshot(
     state: &mut UiState,
     path: &str,
 ) -> Result<egui::TextureHandle, String> {
-    // A snapshot may still be rendering; retry until the file exists.
-    if matches!(state.screenshot_cache.get(path), Some(Err(_))) && !std::path::Path::new(path).exists() {
+    // A snapshot may still be rendering; wait until the file exists before caching.
+    if !std::path::Path::new(path).exists() {
         state.screenshot_cache.remove(path);
         return Err("Not rendered yet".into());
     }
@@ -4559,10 +4578,7 @@ fn draw_viewport(
     view_changed: &mut bool,
 ) {
     use serde_json::json;
-    if scene.preview_revision.is_none() {
-        state.compare_split = None;
-    }
-    renderer.compare_split = state.compare_split;
+    renderer.compare_split = scene.preview_revision.and(state.compare_split);
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
         state.viewport_rect = ui.max_rect();
         let rect = ui.max_rect();
@@ -4784,7 +4800,7 @@ fn draw_viewport(
                                 None => lead,
                             };
                             state.focus_comment = Some(next.id);
-                            state.show_thread(next.id);
+                            state.show_thread(scene, next.id);
                         }
                     });
             }
@@ -6096,6 +6112,26 @@ mod tests {
                     });
             });
         }
+    }
+
+    #[test]
+    fn load_screenshot_recovers_after_delayed_snapshot_file() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let path = std::env::temp_dir().join(format!(
+            "rust_modeler_snap_test_{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+        assert!(!state.screenshot_cache.contains_key(&path_str));
+
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 160, 255, 255]));
+        img.save(&path).unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

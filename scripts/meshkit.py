@@ -5,7 +5,7 @@ first-three-vertex face normal points outward. `Mesh.piece()` / `Mesh.end_piece(
 each closed solid so `signed_volumes()` can verify that no piece is inside-out.
 """
 import math
-import random
+from pathlib import Path
 
 TAU = math.tau
 
@@ -94,7 +94,7 @@ class Mesh:
                 f.write('v ' + ' '.join(f'{x:.6f}' for x in (*p, *c)) + '\n')
             for ids in self.faces:
                 f.write('f ' + ' '.join(map(str, ids)) + '\n')
-        return {'file': str(path).rsplit('/', 1)[-1], 'vertices': len(self.vertices), 'faces': len(self.faces)}
+        return {'file': Path(path).name, 'vertices': len(self.vertices), 'faces': len(self.faces)}
 
 
 # ----------------------------------------------------------------------------- solids

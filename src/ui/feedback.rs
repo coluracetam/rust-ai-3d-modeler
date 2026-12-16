@@ -59,11 +59,17 @@ impl UiState {
     }
 
     /// Pins and revision links must work even when a filter hides the destination.
-    pub(super) fn show_thread(&mut self, id: u64) {
+    pub(super) fn show_thread(&mut self, scene: &Scene, id: u64) {
         self.review_tab = 0;
         let f = &mut self.feedback;
         f.composing = false;
-        f.filter = Filter::All;
+        let target = scene.comments.iter().find(|c| c.id == id);
+        if !target.is_some_and(|c| f.filter.matches(c)) {
+            f.filter = match target {
+                Some(c) if !c.resolved => Filter::Active,
+                _ => Filter::All,
+            };
+        }
         f.search.clear();
         f.selected_only = false;
         f.part = None;
@@ -141,13 +147,15 @@ pub(super) fn post_comment(scene: &mut Scene, state: &mut UiState, scene_wide: b
     state.comment_draft.clear();
     state.constraint_draft.clear();
     state.feedback.scene_wide = false;
-    state.show_thread(id);
-    state.feedback.filter = Filter::Active;
+    state.show_thread(scene, id);
     state.scene_dirty_for_disk = true;
 }
 
 pub(super) fn send_all(scene: &mut Scene, state: &mut UiState) {
     let n = scene.send_drafts();
+    if n == 0 {
+        return;
+    }
     if state.feedback.filter == Filter::Drafts {
         state.feedback.filter = Filter::Active;
     }
@@ -166,7 +174,7 @@ fn draft_bar(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, count: u
                 if let Some((id, _)) = state.feedback.edit {
                     ui.label(small_muted(format!("Editing draft #{id:02}")));
                     if ui.link("Return to edit").clicked() {
-                        state.show_thread(id);
+                        state.show_thread(scene, id);
                         state.feedback.focus_input = Some(id);
                     }
                 } else {
@@ -285,6 +293,13 @@ pub(super) fn comments_tab(
         }) {
             state.feedback.edit = None;
         }
+        if state
+            .feedback
+            .reply_to
+            .is_some_and(|id| !scene.comments.iter().any(|c| c.id == id))
+        {
+            state.feedback.reply_to = None;
+        }
         let drafts = scene.draft_count();
         if drafts > 0 {
             draft_bar(ui, scene, state, drafts);
@@ -292,6 +307,7 @@ pub(super) fn comments_tab(
         if let Some(r) = scene
             .revisions
             .iter()
+            .rev()
             .find(|r| r.status == RevisionStatus::ReadyForReview)
         {
             ui.horizontal(|ui| {
@@ -321,7 +337,7 @@ pub(super) fn comments_tab(
     let mut save_edit = None;
     let mut send = None;
     let multiple_drafts = scene.draft_count() > 1;
-    let revision = scene.revisions.iter().find(|r| {
+    let revision = scene.revisions.iter().rev().find(|r| {
         matches!(
             r.status,
             RevisionStatus::InProgress | RevisionStatus::ReadyForReview
@@ -440,15 +456,28 @@ pub(super) fn comments_tab(
         if scene.send_draft(id) {
             state.scene_dirty_for_disk = true;
             state.status_message = format!("Sent comment #{id:02} to the agent");
-            state.show_thread(id);
+            if state.feedback.filter == Filter::Drafts && scene.draft_count() == 0 {
+                state.feedback.filter = Filter::Active;
+            }
+            if state.feedback.filter != Filter::Drafts {
+                state.feedback.scroll_to = Some(id);
+            }
         }
     }
     if let Some(id) = save_edit {
         if let Some((_, text)) = state.feedback.edit.take() {
-            if let Some(c) = scene.comments.iter_mut().find(|c| c.id == id && c.draft) {
+            if let Some(c) = scene
+                .comments
+                .iter_mut()
+                .find(|c| c.id == id && c.draft && !c.resolved)
+            {
                 c.comment = text.trim().to_owned();
+                if !query.is_empty() && !matches_search(c, &query) {
+                    state.feedback.search.clear();
+                }
                 state.scene_dirty_for_disk = true;
-                state.show_thread(id);
+                state.status_message = format!("Updated draft #{id:02}");
+                state.feedback.scroll_to = Some(id);
             }
         }
     }
@@ -531,7 +560,7 @@ fn thread_actions(
         }
         let f = &mut state.feedback;
         if f.reply_to != Some(c.id) {
-            let label = if f.replies.get(&c.id).is_some_and(|s| !s.is_empty()) {
+            let label = if f.replies.get(&c.id).is_some_and(|s| !s.trim().is_empty()) {
                 "Resume reply"
             } else {
                 "Reply"
@@ -804,12 +833,20 @@ mod tests {
         state.feedback.search = "north".into();
         state.comment_draft = "Still writing".into();
         state.compose_comment();
-        state.show_thread(c.id);
+        state.show_thread(&scene, c.id);
+        assert!(state.feedback.filter == Filter::Active);
         assert!(state.feedback.filter.matches(&c));
         assert!(state.feedback.part.is_none() && state.feedback.search.is_empty());
         assert!(state.feedback.expanded.contains(&c.id));
         assert_eq!(state.feedback.scroll_to, Some(c.id));
         assert_eq!(state.comment_draft, "Still writing");
+
+        // Opening a resolved comment switches to All so it is never hidden.
+        scene.set_comment_status(c.id, CommentStatus::Accepted).unwrap();
+        state.feedback.filter = Filter::Active;
+        state.show_thread(&scene, c.id);
+        assert!(state.feedback.filter == Filter::All);
+        assert!(state.feedback.filter.matches(&scene.comments[0]));
     }
 
     #[test]
@@ -860,6 +897,142 @@ mod tests {
         frame(&mut scene, &mut state, vec![submit]);
         assert_eq!(scene.comments[0].comment, "Larger skylight");
         assert_eq!(scene.feedback_batch, 0);
+        assert!(state.feedback.filter == Filter::Active);
+        assert_eq!(state.status_message, "Updated draft #01");
         frame(&mut scene, &mut state, vec![]);
+    }
+
+    #[test]
+    fn editing_and_sending_drafts_keep_current_filter_and_empty_send_is_noop() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut scene = Scene::empty();
+        let mut state = UiState::default();
+        let first = scene.add_general_comment("First draft").id;
+        scene.comments.last_mut().unwrap().draft = true;
+        let second = scene.add_general_comment("Second draft").id;
+        scene.comments.last_mut().unwrap().draft = true;
+        let resolved = scene.add_general_comment("Old note").id;
+        scene
+            .set_comment_status(resolved, CommentStatus::Accepted)
+            .unwrap();
+
+        state.feedback.filter = Filter::Drafts;
+        state.feedback.edit = Some((first, "First draft refined".into()));
+        state.feedback.focus_input = Some(first);
+        let submit = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let frame = |scene: &mut Scene, state: &mut UiState, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340.0, 580.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        comments_tab(ui, scene, state, false);
+                    });
+            });
+        };
+        frame(&mut scene, &mut state, vec![]);
+        frame(&mut scene, &mut state, vec![submit]);
+        assert_eq!(scene.comments[0].comment, "First draft refined");
+        assert!(
+            state.feedback.filter == Filter::Drafts,
+            "saving a draft edit should stay on the Drafts filter"
+        );
+
+        // Sending every remaining draft leaves no drafts; calling send_all again is a no-op.
+        send_all(&mut scene, &mut state);
+        assert_eq!(scene.draft_count(), 0);
+        assert!(state.feedback.filter == Filter::Active);
+        assert!(!scene.comments.iter().find(|c| c.id == second).unwrap().draft);
+        state.scene_dirty_for_disk = false;
+        let batch = scene.feedback_batch;
+        send_all(&mut scene, &mut state);
+        assert!(!state.scene_dirty_for_disk);
+        assert_eq!(scene.feedback_batch, batch);
+    }
+
+    #[test]
+    fn review_split_preview_survives_the_same_frame() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube", Mesh::cube(1.0), [0.8; 3]);
+        let cid = scene.add_general_comment("Bevel edges").id;
+        let rid = scene.begin_revision("Bevel".into(), Some(cid)).unwrap();
+        scene.finish_revision(rid, "Beveled".into(), vec![]).unwrap();
+
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut state = UiState::default();
+        let mut view_changed = false;
+        // Frame 1: locate the "Review" button rendered inside draw_review_panel.
+        let mut review_pos = None;
+        let run_panel = |scene: &mut Scene,
+                         state: &mut UiState,
+                         view_changed: &mut bool,
+                         events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let comparing = scene.preview_revision.is_some();
+                if !comparing {
+                    state.compare_split = None;
+                }
+                draw_review_panel(ctx, scene, state, comparing, view_changed);
+            })
+        };
+        let out = run_panel(&mut scene, &mut state, &mut view_changed, vec![]);
+        for shape in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                if t.galley.text() == "Review" {
+                    review_pos = Some(t.pos + t.galley.size() * 0.5);
+                }
+            }
+        }
+        let pos = review_pos.expect("Review button should be rendered on linked comment");
+        // Frame 2: click the Review button.
+        let _ = run_panel(
+            &mut scene,
+            &mut state,
+            &mut view_changed,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(state.compare_split, Some(0.5));
+        assert_eq!(state.review_tab, 1);
+        assert!(state
+            .actions
+            .iter()
+            .any(|a| a.tool == "preview_revision"));
     }
 }
