@@ -163,7 +163,15 @@ pub struct ModelerApp {
     /// Raw mouse-look motion gathered since the last frame while flying.
     fly_look_delta: Vec2,
     saver: autosave::SceneSaver,
+    /// When egui asked for its next frame (animations, spinners, messages that time out).
+    repaint_at: Option<std::time::Instant>,
+    /// Frames still to draw after input or a command, see `FOLLOW_UP_FRAMES`.
+    follow_ups: u8,
 }
+
+/// Frames drawn after the one that handles an input or a command. The interface is laid out from
+/// the state it finds, so what a frame changes late (an action, a new label) shows in the next.
+const FOLLOW_UP_FRAMES: u8 = 2;
 
 impl Default for ModelerApp {
     fn default() -> Self {
@@ -199,6 +207,8 @@ impl ModelerApp {
             pointer_dirty: false,
             fly_look_delta: Vec2::ZERO,
             saver: autosave::SceneSaver::default(),
+            repaint_at: None,
+            follow_ups: 0,
         }
     }
 }
@@ -1032,6 +1042,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: IpcEvent) {
+        self.follow_ups = FOLLOW_UP_FRAMES;
         if event.request.tool == "quit_gui" {
             let _ = std::fs::remove_file(IPC_SOCKET_PATH);
             self.flush_saves();
@@ -1264,9 +1275,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 gpu.window.request_redraw();
             }
         }
-        let save_wake = self.saver.next_wake();
+        if self.repaint_at.is_some_and(|at| at <= std::time::Instant::now()) {
+            self.repaint_at = None;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+        // Whatever is due first wakes the loop: a pending save or egui's next frame.
+        let next_wake = self.saver.next_wake().into_iter().chain(self.repaint_at).min();
         let wait_until = |event_loop: &ActiveEventLoop, at: std::time::Instant| {
-            let at = save_wake.map_or(at, |s| s.min(at));
+            let at = next_wake.map_or(at, |s| s.min(at));
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         };
         if self.ui_state.fly_active && self.fly.moving() {
@@ -1294,7 +1312,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
             }
-        } else if let Some(at) = save_wake {
+        } else if let Some(at) = next_wake {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1322,8 +1340,13 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         };
 
         let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-        if egui_resp.repaint {
-            gpu.window.request_redraw();
+        // egui-winit asks for a repaint after every event, a redraw included. Following that one
+        // would draw frame after frame for as long as the window is open.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.follow_ups = FOLLOW_UP_FRAMES;
+            if egui_resp.repaint {
+                gpu.window.request_redraw();
+            }
         }
         let pointer_pos = match &event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -1454,10 +1477,14 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                             gpu.surface_config.height = size.height;
                             gpu.surface.configure(&gpu.device, &gpu.surface_config);
                             gpu.renderer_3d.resize(&gpu.device, size.width, size.height);
+                            self.repaint_at = next_repaint(std::time::Duration::ZERO, std::time::Instant::now());
                         }
                         return;
                     }
                     Err(wgpu::SurfaceError::Timeout) => {
+                        // Usually a covered window; it also gets an event when it is uncovered.
+                        self.repaint_at =
+                            next_repaint(std::time::Duration::from_millis(250), std::time::Instant::now());
                         return;
                     }
                     Err(e) => {
@@ -1486,6 +1513,14 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     );
                 });
 
+                self.repaint_at = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .and_then(|v| next_repaint(v.repaint_delay, std::time::Instant::now()));
+
+                if !self.ui_state.actions.is_empty() {
+                    self.follow_ups = FOLLOW_UP_FRAMES;
+                }
                 for request in std::mem::take(&mut self.ui_state.actions) {
                     if request.tool == "cancel_operation" {
                         if self.background.as_ref().is_some_and(|op| !ipc::is_export(&op.tool)) {
@@ -1571,7 +1606,9 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                             label: Some("Main Frame Encoder"),
                         });
 
-                let brush_cursor = self.hover_brush_world.map(|(p, n)| (p, n, 0.12));
+                // 12 cm in the opening view; closer up it shrinks so it does not swamp small parts.
+                let ring = (self.camera.distance * 0.02).min(0.12);
+                let brush_cursor = self.hover_brush_world.map(|(p, n)| (p, n, ring));
 
                 let hover_preview = self
                     .ui_state
@@ -1625,10 +1662,21 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 gpu.queue.submit(std::iter::once(encoder.finish()));
                 gpu.window.pre_present_notify();
                 frame.present();
+                if self.follow_ups > 0 {
+                    self.follow_ups -= 1;
+                    gpu.window.request_redraw();
+                }
             }
             _ => {}
         }
     }
+}
+
+/// When to draw again after a frame that asked for a repaint in `delay`. The surface may not wait
+/// for the display, so running animations are held to about 60 frames a second.
+fn next_repaint(delay: std::time::Duration, now: std::time::Instant) -> Option<std::time::Instant> {
+    now.checked_add(delay.max(std::time::Duration::from_millis(16)))
+        .filter(|_| delay < std::time::Duration::from_secs(24 * 3600))
 }
 
 fn spawn_ipc_listener_thread(proxy: EventLoopProxy<IpcEvent>) {
@@ -1787,6 +1835,16 @@ mod tests {
     use crate::voxel::{
         SculptBrush, SculptSettings, VoxelBrushOp, VoxelGrid, apply_sculpt_stroke, voxel_remesh,
     };
+
+    #[test]
+    fn egui_repaint_requests_wake_the_event_loop() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        // Duration::MAX is egui's "nothing to do".
+        assert_eq!(super::next_repaint(Duration::MAX, now), None);
+        assert_eq!(super::next_repaint(Duration::from_secs(8), now), Some(now + Duration::from_secs(8)));
+        assert_eq!(super::next_repaint(Duration::ZERO, now), Some(now + Duration::from_millis(16)));
+    }
 
     #[test]
     fn closing_during_a_volume_drag_saves_the_latest_box() {

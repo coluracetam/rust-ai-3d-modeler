@@ -135,12 +135,23 @@ pub fn autosave_path(path: &Path) -> PathBuf {
 // The projects folder: where projects made in the app live, so nobody has to type a path.
 
 /// `$XDG_DATA_HOME/rust_modeler`, else `~/.local/share/rust_modeler`.
+///
+/// Tests get a folder of their own, so they never touch the projects, library or unsaved work
+/// of whoever runs them.
 pub fn data_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("rust_modeler_test_data");
+    }
     let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     env("XDG_DATA_HOME")
         .or_else(|| env("HOME").map(|home| home.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("rust_modeler")
+}
+
+/// The scene being worked on, saved or not: written after every change and loaded on start.
+pub fn live_scene_path() -> PathBuf {
+    data_dir().join("scene.json")
 }
 
 /// Projects folder: `$RUST_MODELER_PROJECTS`, else `projects` in the app's data folder.

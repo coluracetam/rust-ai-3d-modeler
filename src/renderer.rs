@@ -72,7 +72,8 @@ pub enum ViewportShading {
 struct MeshCacheKey {
     mesh_version: u64,
     color_bits: [u32; 3],
-    flat_shading: bool,
+    /// Bits of the sharp edge angle; None for flat shading.
+    smoothing: Option<u32>,
     is_selected: bool,
     is_edit_mode: bool,
     /// The full wireframe is only built while it is shown; it is costly on dense meshes.
@@ -964,7 +965,7 @@ impl Renderer3D {
                     obj.color[1].to_bits(),
                     obj.color[2].to_bits(),
                 ],
-                flat_shading: obj.flat_shading,
+                smoothing: obj.smoothing().map(f32::to_bits),
                 is_selected,
                 is_edit_mode: !obj.mesh.selected_faces.is_empty() || (is_selected && is_edit_mode),
                 wire: want_wire,
@@ -984,7 +985,7 @@ impl Renderer3D {
 
         type Built = [Vec<GpuVertex>; 3];
         let build = |&(_, key, obj): &(DrawKey, MeshCacheKey, &crate::scene::SceneObject)| -> Built {
-            let tris = obj.mesh.build_gpu_triangles(obj.color, obj.flat_shading);
+            let tris = obj.mesh.build_gpu_triangles(obj.color, obj.smoothing());
             let wire_col = if key.is_selected {
                 [0.40, 0.89, 0.76]
             } else {
@@ -1739,6 +1740,7 @@ impl Renderer3D {
             let mut state = crate::ui::UiState::default();
             state.review_tab = tab;
             state.compare_split = self.compare_split;
+            state.adopt_section_plane(ui_scene.clip_plane);
             let mut history = crate::history::UndoHistory::default();
             let mut ui_gizmo = GizmoState::default();
             // Step time generously so egui's area fade-in animations finish before capture.

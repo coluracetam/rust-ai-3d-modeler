@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const IPC_SOCKET_PATH: &str = "/tmp/rust_modeler_ipc.sock";
-pub const FALLBACK_SCENE_PATH: &str = "/tmp/rust_modeler_scene.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
@@ -137,6 +136,7 @@ pub fn summarize_scene(
                 "roughness": obj.roughness,
                 "metallic": obj.metallic,
                 "flat_shading": obj.flat_shading,
+                "sharp_angle_deg": obj.sharp_angle,
                 "pattern": obj.pattern.label(),
                 "secondary_color": obj.secondary_color,
                 "texture_scale": obj.texture_scale,
@@ -1031,7 +1031,6 @@ fn dispatch(
             let obj = &mut scene.objects[idx];
             obj.mesh = mesh;
             obj.voxel_grid = None;
-            obj.flat_shading = true;
             if !args.get("keep_tool").and_then(|v| v.as_bool()).unwrap_or(false) {
                 scene.objects.remove(tidx);
             }
@@ -1105,6 +1104,9 @@ fn dispatch(
             if let Some(flat) = args.get("flat_shading").and_then(|v| v.as_bool()) {
                 obj.flat_shading = flat;
             }
+            if let Some(angle) = args.get("sharp_angle_deg").and_then(|v| v.as_f64()) {
+                obj.sharp_angle = (angle as f32).clamp(0.0, 180.0);
+            }
             if let Some(pat_str) = args.get("pattern").and_then(|v| v.as_str()) {
                 obj.pattern = ProceduralPattern::from_name(pat_str);
             }
@@ -1174,6 +1176,7 @@ fn dispatch(
                     "roughness": obj.roughness,
                     "metallic": obj.metallic,
                     "flat_shading": obj.flat_shading,
+                    "sharp_angle_deg": obj.sharp_angle,
                     "pattern": obj.pattern.label(),
                     "secondary_color": obj.secondary_color,
                     "texture_scale": obj.texture_scale,
@@ -1605,6 +1608,8 @@ fn dispatch(
             let obj = &mut scene.objects[idx];
             obj.mesh = voxel_remesh(&obj.mesh, res);
             obj.voxel_grid = None;
+            // The steps of the grid are not edges of the shape.
+            obj.sharp_angle = 180.0;
 
             ui_state.status_message = format!("MCP voxel-remeshed '{}' at {}³", obj.name, res);
             IpcResponse::success(
@@ -1622,7 +1627,7 @@ fn dispatch(
                 camera.target = parse_vec3(&args["target"], camera.target);
             }
             if let Some(d) = args.get("distance").and_then(|v| v.as_f64()) {
-                camera.distance = (d as f32).clamp(0.4, 200.0);
+                camera.distance = (d as f32).clamp(crate::camera::MIN_DISTANCE, 200.0);
             }
             if let Some(yaw) = args.get("yaw_deg").and_then(|v| v.as_f64()) {
                 camera.yaw = (yaw as f32).to_radians();
@@ -1900,7 +1905,7 @@ fn dispatch(
                 snap_cam.target = parse_vec3(&args["target"], snap_cam.target);
             }
             if let Some(d) = args.get("distance").and_then(|v| v.as_f64()) {
-                snap_cam.distance = (d as f32).clamp(0.4, 200.0);
+                snap_cam.distance = (d as f32).clamp(crate::camera::MIN_DISTANCE, 200.0);
             }
             if let Some(yaw) = args.get("yaw_deg").and_then(|v| v.as_f64()) {
                 snap_cam.yaw = (yaw as f32).to_radians();

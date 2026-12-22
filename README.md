@@ -12,7 +12,7 @@ Instead of forcing users to manually extrude vertices or wrestle with complex 3D
 
 The studio has a single slim header (project menu, command search, undo/redo, save), a searchable scene outliner with Parts/Inspect/Saved tabs and per-part colour swatches, and separate Comments and Revisions tabs. Viewport tools float over the 3D view: a vertical tool strip (selection modes, measure, fly, frame, shortcuts), a context bar with the active tool's options, view controls (shading, edges, grid, ghosting, section plane, camera), an orientation gizmo you can click to look along an axis, and a selection chip with grow / shrink / comment / clear. Selected parts glow with a teal rim and selected faces are tinted and outlined. The viewport has a studio backdrop and a soft contact shadow. Icons come from Phosphor (`egui-phosphor`); typography uses embedded Fira Sans (licence in `assets/fonts/OFL.txt`).
 
-- **Command palette:** `Ctrl+K` (or the search box in the header) runs any command by name: selection modes, views, shading, overlays, save/open/export, send to agent, and more.
+- **Command palette:** `Ctrl+K` (`⌘K` on a Mac, where `⌘` replaces `Ctrl` in the shortcuts for commands, saving, projects and undo; or the search box in the header) runs any command by name: selection modes, views, shading, overlays, save/open/export, send to agent, and more.
 
 - **Projects:** Project → Save/Open uses `.spatial.json` files containing geometry, comments, camera, saved selections/views, and revision history. Bulk geometry arrays are stored as compressed base64 blocks inside the JSON, finished revisions keep only the parts they changed, and only the two most recent reviewed revisions keep geometry (older ones keep their summary). Older projects are migrated on load: a 331 MB project became 34 MB and loads about ten times faster. Saves are atomic and retain a `.bak` copy. Named projects also write `.autosave` recovery files; Project → Recover autosave restores one. `Ctrl/Cmd+S` saves.
 - **Writing feedback** — Press `M` or click **New comment**. Choose **Selection** to follow the current selection or **Whole scene** to leave an unpinned comment. Drop reference images on the window, enter an **Image path**, or take a viewport **Snapshot**. Use `Ctrl/Cmd+Enter` to activate the primary action.
@@ -105,7 +105,7 @@ Included out-of-the-box in [`assets/scenes/clockwork_astral_cathedral_scene.json
   - Primitives: `cube`, `sphere`, `cylinder`, `plane`, `torus`, `voxel_sphere`.
   - Operations (`edit_mesh`): `extrude`, `inset`, `bevel` (chamfer the border of the selected region), `subdivide` (Catmull-Clark style quad/tri subdivision), `translate_selected`, `scale_selected`, `rotate_selected`, `delete_selected`, `select_by_normal`, `select_all`, `clear_selection`.
 - **Higher-level modeling (`src/modeling.rs`)**:
-  - `boolean`: BSP-tree CSG union / subtract / intersect between two parts (windows, holes, grooves, joins). Only the overlap region is clipped, and non-overlapping parts are joined directly, so results stay light.
+  - `boolean`: BSP-tree CSG union / subtract / intersect between two parts (windows, holes, grooves, joins). Only the overlap region is clipped, pieces of the same face are joined again, and non-overlapping parts are joined directly, so results stay light. Closed parts give a closed result, at any size.
   - `mirror_object`: reflect a part across a local axis, merged into the same mesh or as a new part.
   - `array_object`: linear, radial or spiral repeats (offset + rotation + scale per step), as separate parts or one mesh.
   - `add_lathe`: revolve a `[radius, height]` profile into vases, columns, bowls, finials.
@@ -143,11 +143,12 @@ cargo run
 #### 1. Claude Code
 This repository includes a root [`.mcp.json`](.mcp.json) and [`CLAUDE.md`](CLAUDE.md). When you open this directory in **Claude Code**, it will automatically detect the `rust-modeler` MCP server, or you can register it explicitly:
 ```bash
-claude mcp add rust-modeler -- cargo run --quiet --manifest-path "/path/to/repo/Cargo.toml" -- --mcp
+cargo build --manifest-path "/path/to/repo/Cargo.toml"
+claude mcp add rust-modeler -- sh "/path/to/repo/scripts/mcp.sh"
 ```
 
 #### 2. OpenAI Codex / Cursor / Windsurf
-Read [`AGENTS.md`](AGENTS.md) (automatically loaded by Codex and compatible agents). You can invoke any MCP tool either over stdio (`cargo run --quiet -- --mcp`) or directly from the shell via `--cmd`:
+Read [`AGENTS.md`](AGENTS.md) (automatically loaded by Codex and compatible agents). You can invoke any MCP tool either over stdio (`sh scripts/mcp.sh`) or directly from the shell via `--cmd`:
 ```bash
 ./target/debug/rust_modeler --cmd '{"tool":"get_comments","args":{}}'
 ./target/debug/rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'
@@ -176,7 +177,7 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 | `clear_scene` | Remove all objects from the scene (undoable) | *(none)* |
 | `add_primitive` | Add a `cube`, `sphere`, `cylinder`, `plane`, `torus`, or `voxel_sphere` | `shape: string`, `name?: string`, `size?: float`, `radius?: float`, `height?: float`, `subdivisions?: int`, `position?: [x,y,z]`, `rotation_deg?: [x,y,z]`, `scale?: [x,y,z]`, `color?: [r,g,b]` |
 | `transform_object` | Move, rotate, scale, rename, or show/hide an object | `object_id?: int`, `name?: string`, `position?: [x,y,z]`, `translate_delta?: [x,y,z]`, `rotation_deg?: [x,y,z]`, `scale?: [x,y,z]`, `new_name?: string`, `visible?: bool` |
-| `set_material` | Set PBR material, 3D procedural shader `pattern`, emissive glow, and bake vertex AO / edge wear / top-coat | `object_id?: int`, `color?: [r,g,b]`, `secondary_color?: [r,g,b]`, `roughness?: float`, `metallic?: float`, `flat_shading?: bool`, `pattern?: string`, `texture_scale?: float`, `emission_color?: [r,g,b]`, `emission_strength?: float`, `bake_ao?: bool`, `ao_strength?: float`, `wear_strength?: float`, `top_coat_color?: [r,g,b]` |
+| `set_material` | Set PBR material, 3D procedural shader `pattern`, emissive glow, and bake vertex AO / edge wear / top-coat | `object_id?: int`, `color?: [r,g,b]`, `secondary_color?: [r,g,b]`, `roughness?: float`, `metallic?: float`, `flat_shading?: bool`, `sharp_angle_deg?: float` (edges that turn more are shaded sharp, default 40), `pattern?: string`, `texture_scale?: float`, `emission_color?: [r,g,b]`, `emission_strength?: float`, `bake_ao?: bool`, `ao_strength?: float`, `wear_strength?: float`, `top_coat_color?: [r,g,b]` |
 | `boolean` | CSG between two parts; the target keeps the result, the tool part is removed unless `keep_tool` | `object_id?: int`, `tool_object_id: int`, `operation: string` (`union` \| `subtract` \| `intersect`), `keep_tool?: bool` |
 | `mirror_object` | Mirror a part across a local axis | `object_id?: int`, `axis: string`, `merge?: bool` |
 | `array_object` | Repeat a part with a per-step offset / rotation / scale | `object_id?: int`, `count: int`, `offset?: [x,y,z]`, `rotation_deg?: [x,y,z]`, `scale?: float`, `merge?: bool` |

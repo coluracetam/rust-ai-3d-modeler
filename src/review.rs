@@ -83,6 +83,7 @@ pub fn object_hash(object: &SceneObject) -> u64 {
         [object.roughness, object.metallic, object.texture_scale, object.emission_strength],
     );
     object.flat_shading.hash(&mut h);
+    hash_floats(&mut h, [object.sharp_angle]);
     for layer in &object.textures {
         layer.name.hash(&mut h);
         (layer.image.width, layer.image.height).hash(&mut h);

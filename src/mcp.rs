@@ -1,8 +1,6 @@
 use crate::camera::OrbitCamera;
 use crate::history::UndoHistory;
-use crate::ipc::{
-    FALLBACK_SCENE_PATH, IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command,
-};
+use crate::ipc::{IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command};
 use crate::renderer::ViewportShading;
 use crate::scene::Scene;
 use crate::ui::UiState;
@@ -10,6 +8,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -180,7 +179,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "secondary_color": { "type": "array", "items": { "type": "number" }, "description": "Secondary RGB color [r, g, b] for procedural patterns (mortar, veins, runes, wood rings)." },
                     "roughness": { "type": "number", "description": "Surface roughness in 0.05..1.0." },
                     "metallic": { "type": "number", "description": "Metallic factor in 0.0..1.0." },
-                    "flat_shading": { "type": "boolean", "description": "True for faceted low-poly shading, false for smooth normals." },
+                    "flat_shading": { "type": "boolean", "description": "True for faceted low-poly shading, false for smooth normals with sharp edges (see sharp_angle_deg)." },
+                    "sharp_angle_deg": { "type": "number", "description": "Edges where the surface turns by more than this many degrees are shaded sharp, gentler ones smooth (default 40). 180 smooths everything; lower it to keep the facets of coarse round parts." },
                     "pattern": {
                         "type": "string",
                         "enum": ["none", "checker", "bricks", "stone_blocks", "wood_grain", "marble", "hex_grid", "rune_circuit"],
@@ -995,12 +995,16 @@ pub fn execute_headless(
     wire: &mut bool,
     grid: &mut bool,
 ) -> IpcResponse {
+    let folder = crate::project::data_dir();
+    if let Err(e) = fs::create_dir_all(&folder) {
+        return IpcResponse::error(format!("Could not create {}: {e}", folder.display()));
+    }
     let lock = match fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open("/tmp/rust_modeler_scene.lock")
+        .open(folder.join("scene.lock"))
     {
         Ok(file) => file,
         Err(e) => return IpcResponse::error(format!("Could not lock scene: {e}")),
@@ -1022,47 +1026,49 @@ pub fn execute_headless(
     response
 }
 
-pub fn load_fallback_scene() -> Option<Scene> {
-    if let Ok(text) = fs::read_to_string(FALLBACK_SCENE_PATH) {
-        if let Ok(mut scene) = serde_json::from_str::<Scene>(&text) {
-            if scene.validate().is_ok() {
-                return Some(scene);
-            }
-        }
-    }
-    if let Ok(text) = fs::read_to_string(crate::project::backup_path(std::path::Path::new(
-        FALLBACK_SCENE_PATH,
-    ))) {
-        if let Ok(mut scene) = serde_json::from_str::<Scene>(&text) {
-            if scene.validate().is_ok() {
-                return Some(scene);
-            }
-        }
-    }
-    if let Ok(text) = fs::read_to_string("assets/scenes/clockwork_astral_cathedral_scene.json") {
-        if let Ok(scene) = serde_json::from_str::<Scene>(&text) {
-            save_fallback_scene(&scene);
-            return Some(scene);
-        }
-    }
-    None
-}
+/// Where versions before the data folder kept the live scene. `/tmp` is emptied on restart.
+const LEGACY_SCENE_PATH: &str = "/tmp/rust_modeler_scene.json";
 
-pub fn save_fallback_scene(scene: &Scene) {
-    if let Err(error) = try_save_fallback_scene(scene) {
+/// The live scene: the last saved state, its backup, one left in `/tmp` by an older version, or
+/// the bundled example.
+pub fn load_fallback_scene() -> Option<Scene> {
+    let live = crate::project::live_scene_path();
+    if let Some(scene) = read_scene_or_backup(&live) {
+        return Some(scene);
+    }
+    let legacy = Path::new(LEGACY_SCENE_PATH);
+    let scene = (!cfg!(test)).then(|| read_scene_or_backup(legacy)).flatten().or_else(|| {
+        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
+    })?;
+    if let Err(error) = save_live_scene(&live, &scene) {
         log::error!("{error}");
     }
+    Some(scene)
 }
 
-pub fn try_save_fallback_scene(scene: &Scene) -> Result<(), String> {
+fn read_scene(path: &Path) -> Option<Scene> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut scene = serde_json::from_str::<Scene>(&text).ok()?;
+    scene.validate().is_ok().then_some(scene)
+}
+
+fn read_scene_or_backup(path: &Path) -> Option<Scene> {
+    read_scene(path).or_else(|| read_scene(&crate::project::backup_path(path)))
+}
+
+fn save_live_scene(path: &Path, scene: &Scene) -> Result<(), String> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)
+            .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+    }
     let bytes = serde_json::to_vec(scene).map_err(|e| e.to_string())?;
-    crate::project::atomic_write(std::path::Path::new(FALLBACK_SCENE_PATH), &bytes, true)
+    crate::project::atomic_write(path, &bytes, true)
 }
 
 /// Preserve a recoverable project alongside its explicit saved version.
 pub fn persist_scene(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
     scene.last_camera = Some(camera.clone());
-    try_save_fallback_scene(scene)?;
+    save_live_scene(&crate::project::live_scene_path(), scene)?;
     if let Some(path) = &scene.project_path {
         let autosave = crate::project::autosave_path(std::path::Path::new(path));
         crate::project::save(&autosave, scene, camera)?;
@@ -1119,5 +1125,34 @@ fn write_jsonrpc_message<W: Write>(writer: &mut W, msg: &Value, use_content_leng
             let _ = writer.write_all(b"\n");
         }
         let _ = writer.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_scene_is_kept_in_the_data_folder_with_a_backup() {
+        let folder = std::env::temp_dir().join(format!("rust_modeler_live_{}", std::process::id()));
+        let path = folder.join("data/scene.json");
+        assert!(read_scene_or_backup(&path).is_none());
+        let mut scene = Scene::empty();
+        for name in ["First", "Second"] {
+            scene.project_name = name.into();
+            save_live_scene(&path, &scene).unwrap();
+        }
+        assert_eq!(read_scene_or_backup(&path).unwrap().project_name, "Second");
+        fs::write(&path, "cut off").unwrap();
+        assert_eq!(read_scene_or_backup(&path).unwrap().project_name, "First");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The suite must not read or write the unsaved work, projects or library of whoever runs it.
+    #[test]
+    fn tests_use_their_own_data_folder() {
+        let data = crate::project::data_dir();
+        assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
+        assert!(crate::project::live_scene_path().starts_with(&data));
     }
 }
