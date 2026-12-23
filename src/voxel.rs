@@ -1,3 +1,4 @@
+use crate::bvh::{Bvh, Winding};
 use crate::mesh::Mesh;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -393,9 +394,19 @@ pub struct VoxelGrid {
     #[serde(with = "crate::codec::rgbs")]
     pub colors: Vec<[f32; 3]>,
     pub meshing_mode: VoxelMeshingMode,
+    /// Middle of the grid in the part's local space.
+    #[serde(default)]
+    pub center: Vec3,
 }
 
 impl VoxelGrid {
+    /// Finest grid a part can be converted to, along its longest side.
+    pub const MAX_RESOLUTION: usize = 128;
+    /// A grid stops growing here; every undo step holds a copy of it (16 bytes per voxel).
+    const MAX_CELLS: usize = 2_000_000;
+    /// Empty voxels kept around a converted part, so its surface stays closed.
+    const PAD: usize = 2;
+
     pub fn new_sphere(resolution: usize, world_size: f32, radius: f32) -> Self {
         let res = resolution.clamp(8, 96);
         let voxel_size = world_size / (res as f32);
@@ -409,6 +420,7 @@ impl VoxelGrid {
             sdf,
             colors,
             meshing_mode: VoxelMeshingMode::SmoothSurfaceNets,
+            center: Vec3::ZERO,
         };
 
         for z in 0..res {
@@ -423,6 +435,98 @@ impl VoxelGrid {
         grid
     }
 
+    /// The part as voxels, with its colours, and the share of its surface that was lost (see
+    /// `Remeshed::lost`). `resolution` sets the voxel size from the part's longest side.
+    pub fn from_mesh(mesh: &Mesh, resolution: usize) -> Result<(Self, f32), String> {
+        let surface = Surface::new(mesh).ok_or("the part has no faces")?;
+        let winding = Winding::new(&surface.bvh, &surface.positions);
+        let grid = Self::from_surface(&surface, &winding, resolution)?;
+        let lost = lost_share(&surface, &winding, &grid.extract_surface_nets_mesh(), grid.voxel_size);
+        Ok((grid, lost))
+    }
+
+    fn from_surface(surface: &Surface, winding: &Winding, resolution: usize) -> Result<Self, String> {
+        let resolution = resolution.clamp(12, Self::MAX_RESOLUTION);
+        let size = surface.max - surface.min;
+        let voxel_size = size.max_element() * 1.35 / resolution as f32;
+        if !voxel_size.is_normal() {
+            return Err("the part has no size".into());
+        }
+        let dims = size.to_array().map(|s| (s / voxel_size).ceil() as usize + 2 * Self::PAD);
+        let mut grid = Self {
+            dims,
+            voxel_size,
+            sdf: Vec::new(),
+            colors: Vec::new(),
+            meshing_mode: VoxelMeshingMode::SmoothSurfaceNets,
+            center: (surface.min + surface.max) * 0.5,
+        };
+        let layers: Vec<usize> = (0..dims[2]).collect();
+        let cells = crate::bake::parallel_map(&layers, |_, &z| {
+            let mut layer = Vec::with_capacity(dims[0] * dims[1]);
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let p = grid.cell_pos(x, y, z);
+                    let (distance, color) = surface.nearest(p);
+                    // Either sign counts as inside: some parts are inside out.
+                    let inside = winding.at(p).abs() > 0.5;
+                    layer.push((if inside { -distance } else { distance }, color));
+                }
+            }
+            layer
+        });
+        for (distance, color) in cells.into_iter().flatten() {
+            grid.sdf.push(distance);
+            grid.colors.push(color);
+        }
+        if !grid.sdf.iter().any(|&d| d < 0.0) {
+            return Err(format!(
+                "nothing would be left of the part: it is either an open surface without an inside, or thinner than one voxel ({voxel_size:.4}) at resolution {resolution}. Close it with edit_mesh fill_holes, or use a higher resolution (up to {})",
+                Self::MAX_RESOLUTION
+            ));
+        }
+        Ok(grid)
+    }
+
+    /// Add empty voxels where the box `min..max` reaches past the grid. Returns false when the
+    /// grid would get too large and was left as it is.
+    fn grow_to(&mut self, min: Vec3, max: Vec3) -> bool {
+        let half = Vec3::from_array(self.dims.map(|d| d as f32)) * 0.5 * self.voxel_size;
+        // The outermost voxels always stay empty, so the shape has to end before them.
+        let pad = Self::PAD as f32 * self.voxel_size;
+        let count = |v: f32| if v > 0.0 { (v / self.voxel_size).ceil().min(1e6) as usize } else { 0 };
+        let below = (self.center - half - (min - pad)).to_array().map(count);
+        let above = ((max + pad) - (self.center + half)).to_array().map(count);
+        if below == [0; 3] && above == [0; 3] {
+            return true;
+        }
+        let dims = [0, 1, 2].map(|k| self.dims[k] + below[k] + above[k]);
+        let cells = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        if dims.iter().any(|&d| d > 512) || cells.is_none_or(|n| n > Self::MAX_CELLS) {
+            return false;
+        }
+        let mut sdf = Vec::with_capacity(dims[0] * dims[1] * dims[2]);
+        let mut colors = Vec::with_capacity(sdf.capacity());
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let cell = [x, y, z];
+                    let old = [0, 1, 2].map(|k| cell[k].saturating_sub(below[k]).min(self.dims[k] - 1));
+                    let away = Vec3::from_array([0, 1, 2].map(|k| cell[k] as f32 - (old[k] + below[k]) as f32));
+                    let i = self.idx(old[0], old[1], old[2]);
+                    sdf.push(self.sdf[i] + away.length() * self.voxel_size);
+                    colors.push(self.colors[i]);
+                }
+            }
+        }
+        let shift = Vec3::from_array([0, 1, 2].map(|k| above[k] as f32 - below[k] as f32));
+        self.center += shift * 0.5 * self.voxel_size;
+        self.dims = dims;
+        self.sdf = sdf;
+        self.colors = colors;
+        true
+    }
+
     #[inline]
     pub fn idx(&self, x: usize, y: usize, z: usize) -> usize {
         (z * self.dims[1] + y) * self.dims[0] + x
@@ -435,7 +539,7 @@ impl VoxelGrid {
             self.dims[1] as f32,
             self.dims[2] as f32,
         ) * 0.5;
-        (Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) - half) * self.voxel_size
+        (Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) - half) * self.voxel_size + self.center
     }
 
     #[inline]
@@ -446,7 +550,8 @@ impl VoxelGrid {
         self.sdf[self.idx(x, y, z)]
     }
 
-    /// Apply a volumetric CSG / brush operation at `local_center` with `radius`.
+    /// Apply a volumetric CSG / brush operation at `local_center` with `radius`. Returns false
+    /// when an added shape reaches past the largest grid allowed and was cut off.
     pub fn apply_brush(
         &mut self,
         op: VoxelBrushOp,
@@ -454,7 +559,7 @@ impl VoxelGrid {
         radius: f32,
         brush_color: [f32; 3],
         symmetry_x: bool,
-    ) {
+    ) -> bool {
         let centers = if symmetry_x && local_center.x.abs() > 1e-4 {
             vec![
                 local_center,
@@ -464,9 +569,20 @@ impl VoxelGrid {
             vec![local_center]
         };
 
+        let mut complete = true;
         for center in centers {
+            if matches!(op, VoxelBrushOp::AddSphere | VoxelBrushOp::AddBox) {
+                let reach = self.brush_radius(radius);
+                complete &= self.grow_to(center - reach, center + reach);
+            }
             self.apply_single_brush(op, center, radius, brush_color);
         }
+        complete
+    }
+
+    /// A brush smaller than a voxel would do nothing.
+    fn brush_radius(&self, radius: f32) -> f32 {
+        radius.max(self.voxel_size * 1.2)
     }
 
     fn apply_single_brush(
@@ -476,7 +592,7 @@ impl VoxelGrid {
         radius: f32,
         brush_color: [f32; 3],
     ) {
-        let r = radius.max(self.voxel_size * 1.2);
+        let r = self.brush_radius(radius);
         let [nx, ny, nz] = self.dims;
 
         if op == VoxelBrushOp::SmoothField {
@@ -819,131 +935,207 @@ impl VoxelGrid {
     }
 }
 
+/// A part's triangles, indexed for closest-point queries.
+struct Surface {
+    positions: Vec<Vec3>,
+    colors: Vec<[f32; 3]>,
+    tris: Vec<[u32; 3]>,
+    bvh: Bvh,
+    min: Vec3,
+    max: Vec3,
+}
+
+impl Surface {
+    fn new(mesh: &Mesh) -> Option<Self> {
+        let positions = mesh.positions.to_vec();
+        let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
+        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for face in mesh.faces.iter().filter(|f| f.len() >= 3) {
+            for i in 1..face.len() - 1 {
+                tris.push([face[0] as u32, face[i] as u32, face[i + 1] as u32]);
+            }
+            for &v in face {
+                min = min.min(positions[v]);
+                max = max.max(positions[v]);
+            }
+        }
+        if tris.is_empty() {
+            return None;
+        }
+        let colors = (0..positions.len()).map(|i| mesh.colors.get(i).copied().unwrap_or([1.0; 3])).collect();
+        let bvh = Bvh::new(&positions, &tris);
+        Some(Self { positions, colors, tris, bvh, min, max })
+    }
+
+    /// Distance to the surface and the colour painted at the closest point.
+    fn nearest(&self, p: Vec3) -> (f32, [f32; 3]) {
+        // Without a direction, both sides of the surface count the same.
+        let Some((t, bary)) = self.bvh.closest(&self.positions, p, Vec3::ZERO) else {
+            return (f32::INFINITY, [1.0; 3]);
+        };
+        let corner = |k: usize| self.tris[t][k] as usize;
+        let mix = |v: &dyn Fn(usize) -> Vec3| (0..3).map(|k| v(corner(k)) * bary[k]).sum::<Vec3>();
+        let point = mix(&|v| self.positions[v]);
+        let color = mix(&|v| Vec3::from_array(self.colors[v]));
+        (p.distance(point), color.to_array())
+    }
+}
+
+pub struct Remeshed {
+    pub mesh: Mesh,
+    pub voxel_size: f32,
+    /// Share of the part's visible surface (0..1) that the new mesh does not follow, because it
+    /// belongs to features thinner than the grid can hold.
+    pub lost: f32,
+}
+
 /// Voxel Remesh: Converts an arbitrary polygon `Mesh` into a signed distance field at `resolution`
-/// and extracts a clean, uniform quad mesh via Dual Surface Nets.
-pub fn voxel_remesh(mesh: &Mesh, resolution: usize) -> Mesh {
-    if mesh.positions.is_empty() || mesh.faces.is_empty() {
-        return mesh.clone();
-    }
+/// and extracts a clean, uniform quad mesh via Dual Surface Nets. Vertex colours are kept.
+pub fn voxel_remesh(mesh: &Mesh, resolution: usize) -> Result<Remeshed, String> {
+    let surface = Surface::new(mesh).ok_or("the part has no faces")?;
+    let winding = Winding::new(&surface.bvh, &surface.positions);
+    let grid = VoxelGrid::from_surface(&surface, &winding, resolution)?;
+    let mut remeshed = grid.extract_surface_nets_mesh();
+    let colors: Vec<[f32; 3]> = remeshed.positions.iter().map(|&p| surface.nearest(p).1).collect();
+    remeshed.colors = colors.into();
+    let lost = lost_share(&surface, &winding, &remeshed, grid.voxel_size);
+    Ok(Remeshed { mesh: remeshed, voxel_size: grid.voxel_size, lost })
+}
 
-    let res = resolution.clamp(12, 64);
-
-    // Compute bounding box
-    let mut min_pt = Vec3::splat(f32::MAX);
-    let mut max_pt = Vec3::splat(f32::MIN);
-    for &p in &mesh.positions {
-        min_pt = min_pt.min(p);
-        max_pt = max_pt.max(p);
-    }
-    let extent = (max_pt - min_pt).max_element().max(0.2);
-    let center = (min_pt + max_pt) * 0.5;
-    let padded_size = extent * 1.35;
-    let voxel_size = padded_size / (res as f32);
-
-    // Pre-extract triangles with normals for fast point-to-triangle signed distance evaluation
-    let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
-    for (fi, face) in mesh.faces.iter().enumerate() {
-        if face.len() < 3 {
+/// Share of the outer surface further than a voxel from `result`, judged at triangle centres.
+fn lost_share(surface: &Surface, winding: &Winding, result: &Mesh, voxel_size: f32) -> f32 {
+    let Some(result) = Surface::new(result) else {
+        return 1.0;
+    };
+    let step = surface.tris.len().div_ceil(20_000);
+    let (mut lost, mut total) = (0.0, 0.0);
+    for tri in surface.tris.iter().step_by(step) {
+        let [a, b, c] = tri.map(|v| surface.positions[v as usize]);
+        let cross = (b - a).cross(c - a);
+        let (area, normal) = (cross.length(), cross.normalize_or_zero());
+        let centre = (a + b + c) / 3.0;
+        // Surface buried inside another piece of the part is meant to go.
+        let clear = |side: f32| winding.at(centre + normal * (voxel_size * 0.05 * side)).abs() < 0.5;
+        if area <= 0.0 || !(clear(1.0) || clear(-1.0)) {
             continue;
         }
-        let fn_norm = mesh.face_normal(fi);
-        let p0 = mesh.positions[face[0]];
-        for i in 1..(face.len() - 1) {
-            let p1 = mesh.positions[face[i]];
-            let p2 = mesh.positions[face[i + 1]];
-            tris.push((p0, p1, p2, fn_norm));
+        total += area;
+        if result.nearest(centre).0 > voxel_size {
+            lost += area;
+        }
+    }
+    if total > 0.0 { lost / total } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modeling::{append, signed_volume, transformed};
+    use crate::modeling_ops::check_mesh;
+    use glam::Mat4;
+
+    fn cone() -> Mesh {
+        let profile = [glam::Vec2::new(0.0, 0.0), glam::Vec2::new(0.5, 0.0), glam::Vec2::new(0.0, 2.0)];
+        crate::modeling::lathe(&profile, 12, 360.0, true, [1.0; 3]).unwrap()
+    }
+
+    #[test]
+    fn remeshing_keeps_the_shape_of_every_part() {
+        let mut overlapping = Mesh::cube(1.0);
+        append(&mut overlapping, &transformed(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(0.5, 0.25, 0.0))));
+        let mut inside_out = Mesh::sphere(1.0, 16, 24);
+        inside_out.faces.iter_mut().for_each(|f| f.reverse());
+        for (name, mesh, volume) in [
+            ("cube", Mesh::cube(1.0), 1.0),
+            ("2 cm cube", Mesh::cube(0.02), 8e-6),
+            ("cone", cone(), 0.5),
+            ("torus", Mesh::torus(1.0, 0.3, 32, 16), signed_volume(&Mesh::torus(1.0, 0.3, 32, 16))),
+            ("overlapping cubes", overlapping, 2.0 - 0.375),
+            ("inside out", inside_out, signed_volume(&Mesh::sphere(1.0, 16, 24))),
+        ] {
+            let result = voxel_remesh(&mesh, 40).unwrap();
+            let found = signed_volume(&result.mesh);
+            assert!((found / volume - 1.0).abs() < 0.05, "{name}: {found}, expected {volume}");
+            assert!(result.lost < 0.02, "{name}: lost {}", result.lost);
+            // Small parts are below check_mesh's millimetre grid, so check them enlarged.
+            let scale = 1.0 / (mesh.bounds().1 - mesh.bounds().0).max_element();
+            let report = check_mesh(&transformed(&result.mesh, Mat4::from_scale(Vec3::splat(scale))));
+            assert!(report.watertight && !report.inside_out && report.components == 1, "{name}: {report:?}");
         }
     }
 
-    let total = res * res * res;
-    let mut sdf = vec![1.0f32; total];
-    let colors = vec![[0.78, 0.80, 0.84]; total];
-
-    let mut grid = VoxelGrid {
-        dims: [res, res, res],
-        voxel_size,
-        sdf: Vec::new(),
-        colors,
-        meshing_mode: VoxelMeshingMode::SmoothSurfaceNets,
-    };
-
-    for z in 0..res {
-        for y in 0..res {
-            for x in 0..res {
-                let p = grid.cell_pos(x, y, z) + center;
-                let mut best_d2 = f32::MAX;
-                let mut sign = 1.0f32;
-
-                for &(a, b, c, n) in &tris {
-                    let closest = closest_point_on_triangle(p, a, b, c);
-                    let diff = p - closest;
-                    let d2 = diff.length_squared();
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        sign = if diff.dot(n) >= 0.0 { 1.0 } else { -1.0 };
-                    }
-                }
-
-                let idx = (z * res + y) * res + x;
-                sdf[idx] = best_d2.sqrt() * sign;
+    #[test]
+    fn remeshing_keeps_painted_colours() {
+        let mut mesh = Mesh::sphere(1.0, 24, 32);
+        let colors: Vec<[f32; 3]> = mesh.positions.iter().map(|p| if p.y > 0.0 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }).collect();
+        mesh.colors = colors.into();
+        let result = voxel_remesh(&mesh, 32).unwrap().mesh;
+        for (p, c) in result.positions.iter().zip(result.colors.iter()) {
+            if p.y.abs() > 0.2 {
+                let expected = if p.y > 0.0 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+                assert!((Vec3::from_array(*c) - Vec3::from_array(expected)).length() < 1e-3, "{p}: {c:?}");
             }
         }
     }
 
-    grid.sdf = sdf;
-    let mut remeshed = grid.extract_surface_nets_mesh();
-    for p in &mut remeshed.positions {
-        *p += center;
-    }
-    remeshed.recalculate_normals();
-    remeshed
-}
-
-fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-
-    let d1 = ab.dot(ap);
-    let d2 = ac.dot(ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
+    #[test]
+    fn remeshing_reports_what_it_cannot_hold() {
+        assert!(voxel_remesh(&Mesh::plane(1.0, 4), 32).is_err(), "a sheet has no inside");
+        assert!(voxel_remesh(&Mesh::default(), 32).is_err());
+        // A block with a thin rod that falls between the voxels.
+        let mut mesh = Mesh::cube(1.0);
+        let rod = Mat4::from_translation(Vec3::new(0.013, 1.0, 0.017)) * Mat4::from_scale(Vec3::new(0.01, 1.2, 0.01));
+        append(&mut mesh, &transformed(&Mesh::cube(1.0), rod));
+        assert!(voxel_remesh(&mesh, 12).unwrap().lost > 0.0);
+        assert!(voxel_remesh(&Mesh::cube(1.0), 12).unwrap().lost < 0.01);
     }
 
-    let bp = p - b;
-    let d3 = ab.dot(bp);
-    let d4 = ac.dot(bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
+    #[test]
+    fn a_part_away_from_its_origin_becomes_voxels_in_place_and_can_grow() {
+        // Like a chair, whose origin is on the ground.
+        let mut mesh = transformed(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(4.0, 0.5, -2.0)));
+        mesh.colors = vec![[0.2, 0.9, 0.1]; mesh.positions.len()].into();
+        let (mut grid, lost) = VoxelGrid::from_mesh(&mesh, 32).unwrap();
+        assert!(lost < 0.02);
+        let voxel = grid.voxel_size;
+        let (min, max) = grid.extract_mesh().bounds();
+        assert!((min - Vec3::new(3.5, 0.0, -2.5)).length() < voxel && (max - Vec3::new(4.5, 1.0, -1.5)).length() < voxel);
+
+        // A ball on top, well past the grid that was made for the cube.
+        assert!(grid.apply_brush(VoxelBrushOp::AddSphere, Vec3::new(4.0, 2.0, -2.0), 0.6, [1.0, 0.0, 0.0], false));
+        let grown = grid.extract_mesh();
+        let (min, max) = grown.bounds();
+        assert!((max.y - 2.6).abs() < voxel && min.y.abs() < voxel, "{min} {max}");
+        let ball = 4.0 / 3.0 * std::f32::consts::PI * 0.6f32.powi(3);
+        let volume = signed_volume(&grown);
+        assert!((volume - 1.0 - ball).abs() < 0.08, "{volume}");
+        assert!(check_mesh(&grown).watertight);
+        assert!(grown.colors.iter().any(|c| c[1] > 0.8) && grown.colors.iter().any(|c| c[0] > 0.8));
+
+        // Too far away for one grid: reported, and the part is left alone.
+        let before = grid.dims;
+        assert!(!grid.apply_brush(VoxelBrushOp::AddSphere, Vec3::new(400.0, 0.0, 0.0), 0.5, [1.0; 3], false));
+        assert_eq!(grid.dims, before);
     }
 
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return a + ab * v;
+    #[test]
+    #[ignore]
+    fn measure_remeshing() {
+        for (name, mesh, res) in [
+            ("cube", Mesh::cube(1.0), 32),
+            ("2 cm cube", Mesh::cube(0.02), 32),
+            ("cone", cone(), 32),
+            ("sphere", Mesh::sphere(1.0, 32, 48), 32),
+            ("dense sphere", Mesh::sphere(1.0, 100, 100), 48),
+            ("dense sphere", Mesh::sphere(1.0, 100, 100), 128),
+        ] {
+            let start = std::time::Instant::now();
+            let result = voxel_remesh(&mesh, res).unwrap();
+            println!(
+                "{name} at {res}: {} faces in {:.0} ms, volume {} -> {}, lost {:.3}",
+                result.mesh.faces.len(), start.elapsed().as_secs_f32() * 1e3,
+                signed_volume(&mesh), signed_volume(&result.mesh), result.lost
+            );
+        }
     }
-
-    let cp = p - c;
-    let d5 = ab.dot(cp);
-    let d6 = ac.dot(cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return a + ac * w;
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return b + (c - b) * w;
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    a + ab * v + ac * w
 }

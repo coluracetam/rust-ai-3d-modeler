@@ -62,6 +62,17 @@ pub(crate) fn parse_vec3(v: &Value, default: Vec3) -> Vec3 {
     default
 }
 
+/// Tells the agent when voxels were too coarse for parts of the shape.
+fn lost_detail_warning(lost: f32, voxel_size: f32) -> Option<String> {
+    (lost > 0.02).then(|| {
+        format!(
+            "{:.0}% of the surface was too thin for {voxel_size:.4}-sized voxels and is gone. Undo and use a higher resolution (up to {}), or remesh the thin pieces as separate parts",
+            lost * 100.0,
+            VoxelGrid::MAX_RESOLUTION
+        )
+    })
+}
+
 pub(crate) fn parse_color(v: &Value, default: [f32; 3]) -> [f32; 3] {
     if let Some(arr) = v.as_array() {
         if arr.len() >= 3 {
@@ -1531,6 +1542,25 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object for voxel brush");
             };
+            // A mesh part becomes voxels first; nothing changes when that is not possible.
+            let mut warnings = Vec::new();
+            let mut converted = None;
+            if scene.objects[idx].voxel_grid.is_none() {
+                let resolution = args.get("resolution").and_then(|v| v.as_u64()).unwrap_or(48) as usize;
+                match VoxelGrid::from_mesh(&scene.objects[idx].mesh, resolution) {
+                    Ok((grid, lost)) => {
+                        warnings.extend(lost_detail_warning(lost, grid.voxel_size));
+                        converted = Some(grid);
+                    }
+                    Err(e) => {
+                        return IpcResponse::error(format!(
+                            "Could not turn '{}' into voxels: {e}",
+                            scene.objects[idx].name
+                        ));
+                    }
+                }
+            }
+            let was_mesh = converted.is_some();
             scene.selected_object = Some(idx);
             history.record("MCP: Voxel Brush", scene);
 
@@ -1558,9 +1588,10 @@ fn dispatch(
                 .unwrap_or(false);
 
             let obj = &mut scene.objects[idx];
-            if obj.voxel_grid.is_none() {
-                obj.voxel_grid = Some(VoxelGrid::new_sphere(32, 3.2, 1.15));
+            if converted.is_some() {
+                obj.voxel_grid = converted;
             }
+            let mut complete = true;
             if let Some(grid) = &mut obj.voxel_grid {
                 if let Some(mode_str) = args.get("meshing_mode").and_then(|v| v.as_str()) {
                     grid.meshing_mode = if mode_str.eq_ignore_ascii_case("blocky") {
@@ -1572,13 +1603,18 @@ fn dispatch(
                 if let Some(centers) = args.get("centers").and_then(|v| v.as_array()) {
                     for c_val in centers {
                         let c = parse_vec3(c_val, center);
-                        grid.apply_brush(op, c, radius, color, sym_x);
+                        complete &= grid.apply_brush(op, c, radius, color, sym_x);
                     }
                 } else {
-                    grid.apply_brush(op, center, radius, color, sym_x);
+                    complete &= grid.apply_brush(op, center, radius, color, sym_x);
                 }
             }
             obj.rebuild_voxel_mesh();
+            if !complete {
+                warnings.push(
+                    "The shape reaches past the largest voxel grid allowed and was cut off there; add a separate part for it".into(),
+                );
+            }
 
             ui_state.status_message = format!("MCP applied voxel {:?} to '{}'", op, obj.name);
             IpcResponse::success(
@@ -1587,6 +1623,8 @@ fn dispatch(
                     "object_id": obj.id,
                     "vertices": obj.mesh.positions.len(),
                     "faces": obj.mesh.faces.len(),
+                    "converted_from_mesh": was_mesh,
+                    "warnings": warnings,
                 }),
             )
         }
@@ -1595,15 +1633,25 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object to remesh");
             };
+            let res = (args.get("resolution").and_then(|v| v.as_u64()).unwrap_or(32) as usize)
+                .clamp(12, VoxelGrid::MAX_RESOLUTION);
+            let remeshed = match voxel_remesh(&scene.objects[idx].mesh, res) {
+                Ok(remeshed) => remeshed,
+                Err(e) => {
+                    return IpcResponse::error(format!(
+                        "Could not remesh '{}': {e}",
+                        scene.objects[idx].name
+                    ));
+                }
+            };
+            let warnings: Vec<String> =
+                lost_detail_warning(remeshed.lost, remeshed.voxel_size).into_iter().collect();
+            let voxel_size = remeshed.voxel_size;
             scene.selected_object = Some(idx);
-            let res = args
-                .get("resolution")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(32) as usize;
             history.record("MCP: Voxel Remesh", scene);
 
             let obj = &mut scene.objects[idx];
-            obj.mesh = voxel_remesh(&obj.mesh, res);
+            obj.mesh = remeshed.mesh;
             obj.voxel_grid = None;
 
             ui_state.status_message = format!("MCP voxel-remeshed '{}' at {}³", obj.name, res);
@@ -1613,6 +1661,8 @@ fn dispatch(
                     "object_id": obj.id,
                     "vertices": obj.mesh.positions.len(),
                     "faces": obj.mesh.faces.len(),
+                    "voxel_size": voxel_size,
+                    "warnings": warnings,
                 }),
             )
         }

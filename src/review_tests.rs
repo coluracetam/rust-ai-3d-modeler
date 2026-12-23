@@ -1016,3 +1016,42 @@ fn textured_books_preview() {
     );
     assert!(shot.ok, "{}", shot.message);
 }
+
+#[test]
+fn voxel_tools_keep_the_part_they_are_used_on() {
+    let mut h = Editor::new();
+    let made = h.call("add_primitive", json!({"shape": "cube", "size": 1.0, "name": "Chest", "position": [5.0, 0.0, 0.0]}));
+    let id = made.data["object_id"].as_u64().unwrap();
+    let volume = |h: &Editor| {
+        let part = h.scene.objects.iter().find(|o| o.id == id).unwrap();
+        crate::modeling::signed_volume(&part.mesh)
+    };
+
+    // Carving a mesh part used to replace it with a default ball.
+    let carved = h.call("voxel_brush", json!({"object_id": id, "operation": "subtract_sphere", "center": [0.0, 0.5, 0.0], "radius": 0.3}));
+    assert!(carved.ok, "{}", carved.message);
+    assert_eq!(carved.data["converted_from_mesh"], true);
+    let half_ball = 2.0 / 3.0 * std::f32::consts::PI * 0.3f32.powi(3);
+    assert!((volume(&h) - (1.0 - half_ball)).abs() < 0.03, "{}", volume(&h));
+    // The second stroke works on the voxels that are already there.
+    let again = h.call("voxel_brush", json!({"object_id": id, "operation": "add_box", "center": [0.9, 0.0, 0.0], "radius": 0.3}));
+    assert_eq!(again.data["converted_from_mesh"], false);
+    assert!(volume(&h) > 1.0 - half_ball + 0.05);
+    h.scene.validate().unwrap();
+    // A saved project keeps the grid where it is.
+    let saved: Scene = serde_json::from_str(&serde_json::to_string(&h.scene).unwrap()).unwrap();
+    let grid = |s: &Scene| s.objects.iter().find(|o| o.id == id).unwrap().voxel_grid.clone().unwrap();
+    assert_eq!(grid(&saved).center, grid(&h.scene).center);
+    assert_ne!(grid(&saved).center, glam::Vec3::ZERO);
+
+    // A part without an inside is refused, and the refusal is not an undo step.
+    let sheet = h.call("add_primitive", json!({"shape": "plane", "size": 1.0, "name": "Sheet"})).data["object_id"].as_u64().unwrap();
+    let before = h.scene.objects.iter().find(|o| o.id == sheet).unwrap().mesh.faces.len();
+    for tool in ["voxel_remesh", "voxel_brush"] {
+        let refused = h.call(tool, json!({"object_id": sheet, "operation": "add_sphere"}));
+        assert!(!refused.ok && refused.message.contains("fill_holes"), "{}", refused.message);
+    }
+    assert_eq!(h.scene.objects.iter().find(|o| o.id == sheet).unwrap().mesh.faces.len(), before);
+    h.call("undo", json!({}));
+    assert!(h.scene.objects.iter().all(|o| o.id != sheet), "undo should remove the sheet");
+}
