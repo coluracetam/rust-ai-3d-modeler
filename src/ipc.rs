@@ -1437,8 +1437,6 @@ fn dispatch(
                 return IpcResponse::error("No active or matching object to sculpt");
             };
             scene.selected_object = Some(idx);
-            history.record("MCP: Sculpt Stroke", scene);
-
             let brush_str = args
                 .get("brush")
                 .and_then(|v| v.as_str())
@@ -1455,9 +1453,13 @@ fn dispatch(
                 _ => SculptBrush::Draw,
             };
 
+            let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            if !radius.is_finite() || radius <= 0.0 {
+                return IpcResponse::error("radius must be greater than 0");
+            }
             let settings = SculptSettings {
                 brush,
-                radius: args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
+                radius,
                 strength: args
                     .get("strength")
                     .and_then(|v| v.as_f64())
@@ -1485,35 +1487,47 @@ fn dispatch(
                 dyntopo_detail_size: args
                     .get("detail_size")
                     .and_then(|v| v.as_f64())
-                    .unwrap_or(0.15) as f32,
+                    .map_or(radius * 0.3, |v| v as f32),
                 voxel_remesh_resolution: 32,
             };
 
             let point = parse_vec3(&args["point"], Vec3::new(0.0, 1.0, 0.0));
-            let normal = parse_vec3(
-                &args["normal"],
-                if point.length_squared() > 1e-4 {
-                    point.normalize()
-                } else {
-                    Vec3::Y
-                },
-            );
             let grab_delta = parse_vec3(&args["grab_delta"], Vec3::ZERO);
+            let points: Vec<Vec3> = match args.get("points").and_then(|v| v.as_array()) {
+                Some(points) => points.iter().map(|p| parse_vec3(p, point)).collect(),
+                None => vec![point],
+            };
 
-            let obj = &mut scene.objects[idx];
-            if let Some(pts) = args.get("points").and_then(|v| v.as_array()) {
-                for pt_val in pts {
-                    let p = parse_vec3(pt_val, point);
-                    let n = if p.length_squared() > 1e-4 {
-                        p.normalize()
-                    } else {
-                        normal
-                    };
-                    apply_sculpt_stroke(&mut obj.mesh, p, n, grab_delta, &settings);
+            let mut mesh = scene.objects[idx].mesh.clone();
+            let mut missed = 0;
+            let mut farthest = 0.0f32;
+            for &p in &points {
+                let Some((distance, facing)) = crate::voxel::surface_normal_at(&mesh, p) else {
+                    return IpcResponse::error(format!("'{}' has no faces to sculpt", scene.objects[idx].name));
+                };
+                // Push along the surface under the brush unless told otherwise.
+                let normal = parse_vec3(&args["normal"], facing);
+                if apply_sculpt_stroke(&mut mesh, p, normal, grab_delta, &settings) == 0 {
+                    missed += 1;
+                    farthest = farthest.max(distance);
                 }
-            } else {
-                apply_sculpt_stroke(&mut obj.mesh, point, normal, grab_delta, &settings);
             }
+            let hint = if farthest >= radius {
+                format!("the surface is up to {farthest:.3} away and the radius is {radius}; points are in the part's local space")
+            } else {
+                "there are no vertices within the radius; set dyntopo to add them, or use a larger radius".to_string()
+            };
+            if missed == points.len() {
+                return IpcResponse::error(format!("The brush did not reach '{}': {hint}", scene.objects[idx].name));
+            }
+            let warnings: Vec<String> = (missed > 0)
+                .then(|| format!("{missed} of {} points did nothing: {hint}", points.len()))
+                .into_iter()
+                .collect();
+
+            history.record("MCP: Sculpt Stroke", scene);
+            let obj = &mut scene.objects[idx];
+            obj.mesh = mesh;
             obj.voxel_grid = None;
 
             ui_state.status_message = format!("MCP sculpted '{}' with {:?}", obj.name, brush);
@@ -1523,6 +1537,7 @@ fn dispatch(
                     "object_id": obj.id,
                     "vertices": obj.mesh.positions.len(),
                     "faces": obj.mesh.faces.len(),
+                    "warnings": warnings,
                 }),
             )
         }

@@ -422,6 +422,34 @@ fn cancelled_background_result_cannot_change_live_geometry() {
 }
 
 #[test]
+fn sculpt_strokes_push_along_the_surface_and_say_when_they_miss() {
+    let mut h = Editor::new();
+    let floor = h.call("add_primitive", json!({"shape": "plane", "size": 4.0, "subdivisions": 40, "name": "Floor"})).data["object_id"].as_u64().unwrap();
+    let height = |h: &Editor, x: f32| {
+        let part = h.scene.objects.iter().find(|o| o.id == floor).unwrap();
+        part.mesh.positions.iter().filter(|p| (p.x - x).abs() < 0.3).fold(0.0, |top: f32, p| top.max(p.y))
+    };
+    // Away from the part's origin the default direction used to run along the floor.
+    assert!(h.call("sculpt_stroke", json!({"object_id": floor, "brush": "draw", "point": [1.5, 0, 1.5], "radius": 0.5})).ok);
+    assert!(height(&h, 1.5) > 0.02);
+    // An explicit direction applies to every point of a stroke.
+    let stroke = h.call("sculpt_stroke", json!({"object_id": floor, "brush": "draw", "points": [[-1.5, 0, 0], [-1.0, 0, 0], [0, 9, 0]], "normal": [0, 1, 0], "radius": 0.5}));
+    assert!(stroke.ok && height(&h, -1.5) > 0.02 && height(&h, -1.0) > 0.02);
+    assert!(stroke.data["warnings"][0].as_str().unwrap().starts_with("1 of 3 points"));
+
+    // A stroke that changes nothing is an error and leaves no undo step.
+    let cube = h.call("add_primitive", json!({"shape": "cube", "size": 1.0, "name": "Block"})).data["object_id"].as_u64().unwrap();
+    let far = h.call("sculpt_stroke", json!({"object_id": cube, "brush": "draw", "point": [9, 9, 9]}));
+    assert!(!far.ok && far.message.contains("away"), "{}", far.message);
+    let bare = h.call("sculpt_stroke", json!({"object_id": cube, "brush": "draw", "point": [0, 0.5, 0], "radius": 0.3}));
+    assert!(!bare.ok && bare.message.contains("dyntopo"), "{}", bare.message);
+    let refined = h.call("sculpt_stroke", json!({"object_id": cube, "brush": "draw", "point": [0, 0.5, 0], "radius": 0.3, "dyntopo": true}));
+    assert!(refined.ok && refined.data["faces"].as_u64().unwrap() > 50);
+    h.call("undo", json!({}));
+    assert_eq!(h.scene.objects.iter().find(|o| o.id == cube).unwrap().mesh.faces.len(), 6);
+}
+
+#[test]
 fn background_export_keeps_inspection_changes() {
     let mut app = crate::ModelerApp::with_scene(scene());
     let snapshot = app.scene.clone();

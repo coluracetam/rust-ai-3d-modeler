@@ -358,7 +358,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "normal": {
                         "type": "array",
                         "items": { "type": "number" },
-                        "description": "Brush normal direction [nx, ny, nz] (defaults to outward radial direction)."
+                        "description": "Brush normal direction [nx, ny, nz] for every point (defaults to the direction the surface faces at each point)."
                     },
                     "grab_delta": {
                         "type": "array",
@@ -372,7 +372,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "symmetry_y": { "type": "boolean", "description": "Mirror stroke across Y axis." },
                     "symmetry_z": { "type": "boolean", "description": "Mirror stroke across Z axis." },
                     "dyntopo": { "type": "boolean", "description": "Enable Dynamic Topology local subdivision under brush." },
-                    "detail_size": { "type": "number", "description": "Dyntopo maximum edge length (default 0.15)." }
+                    "detail_size": { "type": "number", "description": "Dyntopo maximum edge length (default 0.3 x radius, at least 0.05 x radius)." }
                 },
                 "required": ["brush"]
             }

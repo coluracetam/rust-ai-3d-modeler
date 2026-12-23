@@ -83,46 +83,99 @@ pub fn brush_falloff(t: f32) -> f32 {
 }
 
 /// Apply a sculpt stroke (including any active mirror symmetry axes) to `mesh` in local space.
+/// Returns how many vertices were inside the brush.
 pub fn apply_sculpt_stroke(
     mesh: &mut Mesh,
     local_hit: Vec3,
     local_normal: Vec3,
     grab_delta: Vec3,
     settings: &SculptSettings,
-) {
-    let mut mirror_signs = vec![Vec3::ONE];
-    if settings.symmetry_x {
-        let current = mirror_signs.clone();
-        for s in current {
-            mirror_signs.push(Vec3::new(-s.x, s.y, s.z));
+) -> usize {
+    let mut dabs = vec![(local_hit, local_normal, grab_delta)];
+    for (on, mirror) in [
+        (settings.symmetry_x, Vec3::new(-1.0, 1.0, 1.0)),
+        (settings.symmetry_y, Vec3::new(1.0, -1.0, 1.0)),
+        (settings.symmetry_z, Vec3::new(1.0, 1.0, -1.0)),
+    ] {
+        if !on {
+            continue;
         }
-    }
-    if settings.symmetry_y {
-        let current = mirror_signs.clone();
-        for s in current {
-            mirror_signs.push(Vec3::new(s.x, -s.y, s.z));
-        }
-    }
-    if settings.symmetry_z {
-        let current = mirror_signs.clone();
-        for s in current {
-            mirror_signs.push(Vec3::new(s.x, s.y, -s.z));
+        for i in 0..dabs.len() {
+            let (center, normal, delta) = dabs[i];
+            let mirrored = (center * mirror, normal * mirror, delta * mirror);
+            if center.distance(mirrored.0) > settings.radius * 1e-3 {
+                dabs.push(mirrored);
+            } else {
+                // On the mirror plane both halves are the same dab; a second one would double it.
+                dabs[i] = (center, normal + mirrored.1, (delta + mirrored.2) * 0.5);
+            }
         }
     }
 
-    for sign in mirror_signs {
-        let center = local_hit * sign;
-        let normal = (local_normal * sign).normalize_or_zero();
-        let delta = grab_delta * sign;
-
+    let mut touched = 0;
+    for (center, normal, delta) in dabs {
         if settings.dyntopo_enabled && settings.brush != SculptBrush::Grab {
             subdivide_edges_in_sphere(mesh, center, settings.radius, settings.dyntopo_detail_size);
         }
-
-        apply_single_sculpt_dab(mesh, center, normal, delta, settings);
+        touched += mesh.positions.iter().filter(|p| p.distance(center) < settings.radius).count();
+        apply_single_sculpt_dab(mesh, center, normal.normalize_or_zero(), delta, settings);
     }
 
     mesh.recalculate_normals();
+    touched
+}
+
+/// Distance from `p` to the closest surface of `mesh` and the direction that surface faces there.
+/// On an edge or a corner this is the average of the faces that meet at it.
+pub fn surface_normal_at(mesh: &Mesh, p: Vec3) -> Option<(f32, Vec3)> {
+    let mut faces = Vec::new();
+    let mut best = f32::INFINITY;
+    for (fi, face) in mesh.faces.iter().enumerate().filter(|(_, f)| f.len() >= 3) {
+        let distance = (1..face.len() - 1)
+            .map(|i| distance_to_triangle(p, [face[0], face[i], face[i + 1]].map(|v| mesh.positions[v])))
+            .fold(f32::INFINITY, f32::min);
+        best = best.min(distance);
+        faces.push((fi, distance));
+    }
+    let tolerance = 1e-5 * (1.0 + p.length());
+    let normal: Vec3 = faces
+        .iter()
+        .filter(|(_, distance)| *distance <= best + tolerance)
+        .map(|&(fi, _)| mesh.face_normal(fi))
+        .sum();
+    best.is_finite().then(|| (best, normal.try_normalize().unwrap_or(Vec3::Y)))
+}
+
+fn distance_to_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> f32 {
+    let normal = (b - a).cross(c - a).normalize_or_zero();
+    let edges = [(a, b), (b, c), (c, a)];
+    if normal != Vec3::ZERO && edges.iter().all(|&(u, v)| (v - u).cross(p - u).dot(normal) >= 0.0) {
+        return (p - a).dot(normal).abs();
+    }
+    edges
+        .iter()
+        .map(|&(u, v)| {
+            let along = v - u;
+            let t = (p - u).dot(along) / along.length_squared().max(f32::MIN_POSITIVE);
+            p.distance(u + along * t.clamp(0.0, 1.0))
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// One number per vertex, shared by the vertices at the same place. Hard edges and colour borders
+/// keep separate vertices there, which have to move together or the surface tears.
+fn weld_ids(mesh: &Mesh) -> Vec<u32> {
+    let (min, max) = mesh.bounds();
+    let cell = ((max - min).max_element() * 1e-6).max(f32::MIN_POSITIVE) as f64;
+    let mut seen: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
+    mesh.positions
+        .iter()
+        .map(|p| {
+            let key = p.to_array().map(|v| (v as f64 / cell).round() as i64);
+            let next = seen.len() as u32;
+            *seen.entry(key).or_insert(next)
+        })
+        .collect()
 }
 
 fn apply_single_sculpt_dab(
@@ -132,7 +185,7 @@ fn apply_single_sculpt_dab(
     grab_delta: Vec3,
     settings: &SculptSettings,
 ) {
-    let radius = settings.radius.max(0.01);
+    let radius = settings.radius.max(1e-5);
     let r2 = radius * radius;
     let dir_sign = if settings.invert { -1.0 } else { 1.0 };
     let strength = settings.strength * 0.15;
@@ -148,41 +201,49 @@ fn apply_single_sculpt_dab(
             }
         }
         SculptBrush::Inflate => {
+            let ids = weld_ids(mesh);
+            let mut normals: HashMap<u32, Vec3> = HashMap::new();
+            for (i, pos) in mesh.positions.iter().enumerate() {
+                if pos.distance_squared(center) < r2 {
+                    *normals.entry(ids[i]).or_default() += mesh.normals.get(i).copied().unwrap_or(normal);
+                }
+            }
             for (i, pos) in mesh.positions.iter_mut().enumerate() {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius);
-                    let vn = mesh.normals.get(i).copied().unwrap_or(normal);
+                    let vn = normals.get(&ids[i]).map_or(normal, |n| n.normalize_or(normal));
                     *pos += vn * (dir_sign * strength * radius * w);
                 }
             }
         }
         SculptBrush::Smooth => {
-            // Build vertex neighbor adjacency for vertices inside the brush sphere
-            let mut neighbors: HashMap<usize, Vec<usize>> = HashMap::new();
+            // Neighbours of every place inside the brush sphere, whichever vertex they belong to.
+            let ids = weld_ids(mesh);
+            let mut neighbors: HashMap<u32, HashMap<u32, Vec3>> = HashMap::new();
             for face in &mesh.faces {
                 let n = face.len();
                 for i in 0..n {
-                    let a = face[i];
-                    let b = face[(i + 1) % n];
-                    if mesh.positions[a].distance_squared(center) < r2 {
-                        neighbors.entry(a).or_default().push(b);
-                    }
-                    if mesh.positions[b].distance_squared(center) < r2 {
-                        neighbors.entry(b).or_default().push(a);
+                    let (a, b) = (face[i], face[(i + 1) % n]);
+                    for (from, to) in [(a, b), (b, a)] {
+                        if ids[from] != ids[to] && mesh.positions[from].distance_squared(center) < r2 {
+                            neighbors.entry(ids[from]).or_default().insert(ids[to], mesh.positions[to]);
+                        }
                     }
                 }
             }
-            let old_positions = mesh.positions.clone();
             let smooth_factor = (settings.strength * 0.65).clamp(0.05, 0.95);
-            for (vi, adj) in neighbors {
-                if adj.is_empty() {
+            for (vi, pos) in mesh.positions.iter_mut().enumerate() {
+                let d = pos.distance(center);
+                let Some(around) = neighbors.get(&ids[vi]).filter(|_| d < radius) else {
                     continue;
-                }
-                let d = old_positions[vi].distance(center);
+                };
                 let w = brush_falloff(d / radius) * smooth_factor;
-                let avg: Vec3 = adj.iter().map(|&ni| old_positions[ni]).sum::<Vec3>() / (adj.len() as f32);
-                mesh.positions[vi] = old_positions[vi].lerp(avg, w);
+                // Summed in a fixed order, so vertices at one place end up at exactly one place.
+                let mut around: Vec<(u32, Vec3)> = around.iter().map(|(&id, &p)| (id, p)).collect();
+                around.sort_unstable_by_key(|n| n.0);
+                let avg: Vec3 = around.iter().map(|n| n.1).sum::<Vec3>() / around.len() as f32;
+                *pos = pos.lerp(avg, w);
             }
         }
         SculptBrush::Flatten => {
@@ -253,90 +314,203 @@ fn apply_single_sculpt_dab(
     }
 }
 
-/// Dynamic Topology (Dyntopo): Splits triangles/quads inside the brush sphere whose edges exceed `max_edge_len`.
-pub fn subdivide_edges_in_sphere(
-    mesh: &mut Mesh,
-    center: Vec3,
-    radius: f32,
-    max_edge_len: f32,
-) {
-    let r2 = radius * radius;
-    let max_l2 = max_edge_len.max(0.03).powi(2);
-
-    let mut midpoint_cache: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut new_faces = Vec::with_capacity(mesh.faces.len() + 32);
-
-    let mut get_mid = |positions: &mut Vec<Vec3>,
-                       normals: &mut Vec<Vec3>,
-                       colors: &mut Vec<[f32; 3]>,
-                       a: usize,
-                       b: usize|
-     -> usize {
-        let key = Mesh::canonical_edge(a, b);
-        if let Some(&idx) = midpoint_cache.get(&key) {
-            return idx;
-        }
-        let mid_pos = (positions[a] + positions[b]) * 0.5;
-        let mid_norm = (normals[a] + normals[b]).normalize_or_zero();
-        let ca = colors.get(a).copied().unwrap_or([0.78, 0.80, 0.84]);
-        let cb = colors.get(b).copied().unwrap_or([0.78, 0.80, 0.84]);
-        let mid_col = [
-            (ca[0] + cb[0]) * 0.5,
-            (ca[1] + cb[1]) * 0.5,
-            (ca[2] + cb[2]) * 0.5,
-        ];
-        let idx = positions.len();
-        positions.push(mid_pos);
-        normals.push(mid_norm);
-        colors.push(mid_col);
-        midpoint_cache.insert(key, idx);
-        idx
+/// Dynamic Topology (Dyntopo): splits the triangles the brush sphere touches until none of their
+/// edges is longer than `max_edge_len`.
+///
+/// Edges are always cut in every face that shares them, so the surface stays closed. A triangle is
+/// only ever cut through its longest edge; when the face on the other side has a longer one, that
+/// is cut first. This keeps the triangles around the brush from turning into slivers.
+pub fn subdivide_edges_in_sphere(mesh: &mut Mesh, center: Vec3, radius: f32, max_edge_len: f32) {
+    let max_len = max_edge_len.max(radius * 0.05).max(1e-6);
+    let touches = |mesh: &Mesh, face: usize| {
+        let f = &mesh.faces[face];
+        (1..f.len() - 1).any(|i| {
+            distance_to_triangle(center, [f[0], f[i], f[i + 1]].map(|v| mesh.positions[v])) < radius
+        })
     };
-
-    // Triangulate and split faces within the sphere that have long edges
-    let old_faces = std::mem::take(&mut *mesh.faces);
-    for face in old_faces {
-        if face.len() < 3 {
+    let too_long = |mesh: &Mesh, face: usize| {
+        let f = &mesh.faces[face];
+        // A diagonal of a polygon becomes an edge once it is triangulated.
+        (0..f.len()).any(|i| (0..i).any(|j| mesh.positions[f[i]].distance(mesh.positions[f[j]]) > max_len))
+    };
+    let mut queue: Vec<usize> = (0..mesh.faces.len())
+        .filter(|&f| mesh.faces[f].len() >= 3 && too_long(mesh, f) && touches(mesh, f))
+        .collect();
+    if queue.is_empty() {
+        return;
+    }
+    let mut refiner = Refiner::new(mesh);
+    let limit = refiner.mesh.faces.len() + Refiner::MAX_NEW_FACES;
+    while let Some(face) = queue.pop() {
+        if refiner.mesh.faces.len() >= limit {
+            break;
+        }
+        if refiner.mesh.faces[face].len() > 3 {
+            queue.push(face);
+            queue.extend(refiner.triangulate(face));
             continue;
         }
-        let f_center: Vec3 =
-            face.iter().map(|&vi| mesh.positions[vi]).sum::<Vec3>() / (face.len() as f32);
-        let in_sphere = f_center.distance_squared(center) < r2
-            || face
-                .iter()
-                .any(|&vi| mesh.positions[vi].distance_squared(center) < r2);
-
-        if !in_sphere {
-            new_faces.push(face);
+        if refiner.longest_edge(face).0 <= max_len || !touches(refiner.mesh, face) {
             continue;
         }
+        queue.push(face);
+        queue.extend(refiner.split_towards(face));
+    }
+}
 
-        // Fan-triangulate the polygon first, then split long triangle edges
-        let v0 = face[0];
-        for i in 1..(face.len() - 1) {
-            let a = v0;
-            let b = face[i];
-            let c = face[i + 1];
+/// A mesh being refined, with the faces around every edge.
+struct Refiner<'a> {
+    mesh: &'a mut Mesh,
+    ids: Vec<u32>,
+    next_id: u32,
+    /// Faces that share an edge, by the weld ids of its ends.
+    around: HashMap<(u32, u32), Vec<usize>>,
+}
 
-            let ab_long = mesh.positions[a].distance_squared(mesh.positions[b]) > max_l2;
-            let bc_long = mesh.positions[b].distance_squared(mesh.positions[c]) > max_l2;
-            let ca_long = mesh.positions[c].distance_squared(mesh.positions[a]) > max_l2;
+impl<'a> Refiner<'a> {
+    /// Per dab; a detail size far below the brush radius must not run away.
+    const MAX_NEW_FACES: usize = 200_000;
 
-            if ab_long || bc_long || ca_long {
-                let mab = get_mid(&mut mesh.positions, &mut mesh.normals, &mut mesh.colors, a, b);
-                let mbc = get_mid(&mut mesh.positions, &mut mesh.normals, &mut mesh.colors, b, c);
-                let mca = get_mid(&mut mesh.positions, &mut mesh.normals, &mut mesh.colors, c, a);
-                new_faces.push(vec![a, mab, mca]);
-                new_faces.push(vec![mab, b, mbc]);
-                new_faces.push(vec![mbc, c, mca]);
-                new_faces.push(vec![mab, mbc, mca]);
-            } else {
-                new_faces.push(vec![a, b, c]);
+    fn new(mesh: &'a mut Mesh) -> Self {
+        let ids = weld_ids(mesh);
+        let next_id = ids.iter().max().map_or(0, |m| m + 1);
+        if mesh.colors.len() < mesh.positions.len() {
+            mesh.colors.resize(mesh.positions.len(), [1.0; 3]);
+        }
+        if mesh.normals.len() != mesh.positions.len() {
+            mesh.recalculate_normals();
+        }
+        mesh.selected_vertices.clear();
+        mesh.selected_edges.clear();
+        let mut refiner = Self { mesh, ids, next_id, around: HashMap::new() };
+        for face in 0..refiner.mesh.faces.len() {
+            refiner.link(face);
+        }
+        refiner
+    }
+
+    fn key(&self, a: usize, b: usize) -> (u32, u32) {
+        let (a, b) = (self.ids[a], self.ids[b]);
+        (a.min(b), a.max(b))
+    }
+
+    fn edges(&self, face: usize) -> Vec<(u32, u32)> {
+        let f = &self.mesh.faces[face];
+        (0..f.len()).map(|i| self.key(f[i], f[(i + 1) % f.len()])).collect()
+    }
+
+    fn link(&mut self, face: usize) {
+        for key in self.edges(face) {
+            self.around.entry(key).or_default().push(face);
+        }
+    }
+
+    fn unlink(&mut self, face: usize) {
+        for key in self.edges(face) {
+            if let Some(faces) = self.around.get_mut(&key) {
+                faces.retain(|&f| f != face);
             }
         }
     }
 
-    mesh.faces = new_faces.into();
+    /// Put `pieces` in the place of a face. Returns the faces that were added for them.
+    fn replace(&mut self, face: usize, pieces: Vec<Vec<usize>>) -> Vec<usize> {
+        self.unlink(face);
+        let selected = self.mesh.selected_faces.contains(&face);
+        let mut added = Vec::new();
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let target = if i == 0 {
+                self.mesh.faces[face] = piece;
+                face
+            } else {
+                self.mesh.faces.push(piece);
+                added.push(self.mesh.faces.len() - 1);
+                self.mesh.faces.len() - 1
+            };
+            if selected {
+                self.mesh.selected_faces.insert(target);
+            }
+            self.link(target);
+        }
+        added
+    }
+
+    fn triangulate(&mut self, face: usize) -> Vec<usize> {
+        let f = self.mesh.faces[face].clone();
+        let normal = self.mesh.face_normal(face);
+        let across = normal.any_orthonormal_vector();
+        let up = normal.cross(across);
+        let flat: Vec<glam::Vec2> = f
+            .iter()
+            .map(|&v| glam::Vec2::new(self.mesh.positions[v].dot(across), self.mesh.positions[v].dot(up)))
+            .collect();
+        let pieces = crate::modeling_ops::triangulate_polygon(&flat);
+        self.replace(face, pieces.into_iter().map(|t| t.map(|i| f[i]).to_vec()).collect())
+    }
+
+    /// Length and place of a triangle's longest edge. Equal lengths are ordered by the edge's ends,
+    /// so both sides of an edge agree on which one is longer.
+    fn longest_edge(&self, face: usize) -> (f32, (u32, u32)) {
+        let f = &self.mesh.faces[face];
+        (0..f.len())
+            .map(|i| {
+                let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                (self.mesh.positions[a].distance(self.mesh.positions[b]), self.key(a, b))
+            })
+            .max_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)))
+            .unwrap_or((0.0, (0, 0)))
+    }
+
+    /// Cut one edge on the way to cutting the longest edge of `face`. Returns the added faces.
+    fn split_towards(&mut self, mut face: usize) -> Vec<usize> {
+        loop {
+            let (length, key) = self.longest_edge(face);
+            let mut longer = None;
+            for &other in &self.around[&key] {
+                if self.mesh.faces[other].len() > 3 {
+                    return self.triangulate(other);
+                }
+                let theirs = self.longest_edge(other);
+                if theirs.1 != key && theirs.0.total_cmp(&length).then(theirs.1.cmp(&key)).is_gt() {
+                    longer = Some(other);
+                }
+            }
+            match longer {
+                Some(other) => face = other,
+                None => return self.cut(key),
+            }
+        }
+    }
+
+    /// Cut an edge in the middle, in every triangle that has it.
+    fn cut(&mut self, key: (u32, u32)) -> Vec<usize> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut middles: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut place = None;
+        let mut added = Vec::new();
+        for face in self.around.get(&key).cloned().unwrap_or_default() {
+            let f = self.mesh.faces[face].clone();
+            let Some(i) = (0..3).find(|&i| self.key(f[i], f[(i + 1) % 3]) == key) else {
+                continue;
+            };
+            let (a, b, c) = (f[i], f[(i + 1) % 3], f[(i + 2) % 3]);
+            // Each side of a hard edge or colour border gets its own vertex, at the same place.
+            let m = *middles.entry(Mesh::canonical_edge(a, b)).or_insert_with(|| {
+                let mesh = &mut *self.mesh;
+                let position = *place.get_or_insert((mesh.positions[a] + mesh.positions[b]) * 0.5);
+                let normal = (mesh.normals[a] + mesh.normals[b]).normalize_or_zero();
+                let color = (Vec3::from_array(mesh.colors[a]) + Vec3::from_array(mesh.colors[b])) * 0.5;
+                mesh.positions.push(position);
+                mesh.normals.push(normal);
+                mesh.colors.push(color.to_array());
+                self.ids.push(id);
+                mesh.positions.len() - 1
+            });
+            added.extend(self.replace(face, vec![vec![a, m, c], vec![m, b, c]]));
+        }
+        added
+    }
 }
 
 // =============================================================================
@@ -946,4 +1120,136 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let v = vb * denom;
     let w = vc * denom;
     a + ab * v + ac * w
+}
+
+#[cfg(test)]
+mod sculpt_tests {
+    use super::*;
+    use crate::modeling::{append, transformed};
+    use crate::modeling_ops::{Rng, check_mesh, subdivide_smooth};
+    use glam::Mat4;
+
+    fn settings(brush: SculptBrush, radius: f32) -> SculptSettings {
+        SculptSettings { brush, radius, strength: 1.0, ..Default::default() }
+    }
+
+    /// Every face with its own corners, as imported and flat-shaded parts have.
+    fn separate_faces(mesh: &Mesh) -> Mesh {
+        let mut positions = Vec::new();
+        let faces = mesh
+            .faces
+            .iter()
+            .map(|f| {
+                let first = positions.len();
+                positions.extend(f.iter().map(|&v| mesh.positions[v]));
+                (first..positions.len()).collect()
+            })
+            .collect();
+        Mesh::new(positions, faces)
+    }
+
+    fn closed(mesh: &Mesh) -> bool {
+        let report = check_mesh(mesh);
+        report.watertight && !report.inside_out && report.inconsistent_edges == 0
+    }
+
+    #[test]
+    fn dynamic_topology_never_opens_the_surface() {
+        let mut rng = Rng::new(11);
+        let mut rounded = Mesh::cube(1.6);
+        subdivide_smooth(&mut rounded, 2).unwrap();
+        for (name, source) in [
+            ("cube", Mesh::cube(1.6)),
+            ("separate cube", separate_faces(&Mesh::cube(1.6))),
+            ("ball", Mesh::sphere(1.0, 12, 16)),
+            ("separate rounded cube", separate_faces(&rounded)),
+        ] {
+            for brush in [SculptBrush::Draw, SculptBrush::Inflate, SculptBrush::Smooth, SculptBrush::Crease] {
+                let mut mesh = source.clone();
+                for _ in 0..6 {
+                    let toward = Vec3::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0));
+                    let hit = toward.normalize_or(Vec3::Y) * 0.8;
+                    let (_, normal) = surface_normal_at(&mesh, hit).unwrap();
+                    let mut s = settings(brush, rng.range(0.2, 0.6));
+                    s.strength = 0.5;
+                    s.dyntopo_enabled = true;
+                    s.dyntopo_detail_size = s.radius * 0.3;
+                    s.symmetry_x = rng.next_f32() > 0.5;
+                    apply_sculpt_stroke(&mut mesh, hit, normal, Vec3::ZERO, &s);
+                }
+                assert!(mesh.faces.len() > source.faces.len(), "{name} {brush:?}");
+                assert!(closed(&mesh), "{name} {brush:?}: {:?}", check_mesh(&mesh));
+            }
+        }
+    }
+
+    #[test]
+    fn refining_reaches_the_detail_size_without_slivers() {
+        let mut mesh = Mesh::cube(2.0);
+        mesh.selected_faces = [4].into_iter().collect(); // the top
+        let center = Vec3::new(0.3, 1.0, 0.2);
+        subdivide_edges_in_sphere(&mut mesh, center, 0.3, 0.06);
+        assert!(closed(&mesh));
+        let sides = |f: &Vec<usize>| [0, 1, 2].map(|i| mesh.positions[f[i]].distance(mesh.positions[f[(i + 1) % 3]]));
+        for (fi, f) in mesh.faces.iter().enumerate().filter(|(_, f)| f.len() == 3) {
+            let sides = sides(f);
+            let longest = sides.iter().copied().fold(0.0, f32::max);
+            if mesh.face_center(fi).distance(center) < 0.28 {
+                assert!(longest <= 0.0601, "{longest}");
+            }
+            // Right triangles cut in halves stay right triangles: height is half the base.
+            assert!(mesh.face_area(fi) / (longest * longest) > 0.12, "sliver: {sides:?}");
+        }
+        // The selection still covers the top and nothing else.
+        let area: f32 = mesh.selected_faces.iter().map(|&f| mesh.face_area(f)).sum();
+        assert!((area - 4.0).abs() < 1e-3, "{area}");
+        assert!(mesh.selected_faces.iter().all(|&f| mesh.face_normal(f).y > 0.99));
+        // Where the edges are short enough already, nothing changes.
+        let faces = mesh.faces.len();
+        subdivide_edges_in_sphere(&mut mesh, center, 0.2, 0.1);
+        assert_eq!(mesh.faces.len(), faces);
+    }
+
+    #[test]
+    fn brushes_move_faces_that_meet_at_hard_edges_together() {
+        let mut rounded = Mesh::cube(1.0);
+        subdivide_smooth(&mut rounded, 2).unwrap();
+        let source = separate_faces(&rounded);
+        for &brush in SculptBrush::all() {
+            let mut mesh = source.clone();
+            let hit = Vec3::new(0.1, source.bounds().1.y, 0.1);
+            let touched = apply_sculpt_stroke(&mut mesh, hit, Vec3::Y, Vec3::new(0.0, 0.1, 0.05), &settings(brush, 0.4));
+            assert!(touched > 0 && mesh.positions.to_vec() != source.positions.to_vec(), "{brush:?}");
+            assert!(closed(&mesh), "{brush:?}: {:?}", check_mesh(&mesh));
+        }
+    }
+
+    #[test]
+    fn a_stroke_on_the_mirror_plane_is_not_doubled() {
+        let bump = |symmetry: bool, x: f32| {
+            let mut mesh = Mesh::plane(4.0, 40);
+            let mut s = settings(SculptBrush::Draw, 0.5);
+            s.symmetry_x = symmetry;
+            apply_sculpt_stroke(&mut mesh, Vec3::new(x, 0.0, 0.0), Vec3::Y, Vec3::ZERO, &s);
+            mesh
+        };
+        let (plain, mirrored) = (bump(false, 0.0), bump(true, 0.0));
+        assert!((plain.bounds().1.y - mirrored.bounds().1.y).abs() < 1e-5);
+        let both = bump(true, 1.0);
+        let raised = |x: f32| both.positions.iter().filter(|p| (p.x - x).abs() < 0.4 && p.y > 0.01).count();
+        assert!(raised(1.0) > 0 && raised(1.0) == raised(-1.0));
+    }
+
+    #[test]
+    fn the_surface_normal_comes_from_the_closest_faces() {
+        let mut mesh = Mesh::cube(1.0);
+        append(&mut mesh, &transformed(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0))));
+        let at = |p: Vec3| surface_normal_at(&mesh, p).unwrap();
+        assert!(at(Vec3::new(5.1, 0.6, 0.2)).1.distance(Vec3::Y) < 1e-4);
+        assert!((at(Vec3::new(5.1, 0.6, 0.2)).0 - 0.1).abs() < 1e-5);
+        assert!(at(Vec3::new(4.5, 0.0, 0.0)).1.distance(Vec3::NEG_X) < 1e-4);
+        // On an edge: halfway between the two sides.
+        assert!(at(Vec3::new(0.5, 0.5, 0.1)).1.distance(Vec3::new(1.0, 1.0, 0.0).normalize()) < 1e-4);
+        assert!(surface_normal_at(&Mesh::default(), Vec3::ZERO).is_none());
+    }
 }
