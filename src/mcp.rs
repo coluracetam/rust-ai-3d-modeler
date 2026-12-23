@@ -241,7 +241,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "edit_mesh",
-            "description": "Perform polygonal mesh modeling operations: select faces by index or normal direction, extrude faces, inset faces, bevel (chamfer) the border of the selected region by `width`, loop-cut/subdivide, or translate/rotate/scale/delete selected faces. Also: bridge (join exactly two selected faces of equal corner count with a tube of quads), fill_holes (cap open boundaries), weld (merge duplicate vertices within `tolerance`), flip_normals (selected faces, or all), smooth (relax selected vertices: `strength`, `iterations`), subdivide_smooth (Catmull-Clark rounding, `levels` 1-4), decimate (keep `ratio` of the detail), and invert_selection / grow_selection / shrink_selection (`steps`).",
+            "description": "Perform polygonal mesh modeling operations: select faces by index or normal direction, extrude faces, inset faces, bevel (chamfer) the border of the selected region by `width`, loop-cut/subdivide, or translate/rotate/scale/delete selected faces. Also: bridge (join exactly two selected faces of equal corner count with a tube of quads), fill_holes (cap open boundaries), weld (merge duplicate vertices within `tolerance`), flip_normals (selected faces, or all), smooth (relax selected vertices: `strength`, `iterations`), subdivide_smooth (Catmull-Clark rounding, `levels` 1-4), decimate (thin the part to `ratio` of its triangles or to a number of `triangles`, keeping corners, silhouette and painted borders), and invert_selection / grow_selection / shrink_selection (`steps`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -323,7 +323,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "strength": { "type": "number", "description": "0..1 for 'smooth' (default 0.5)." },
                     "iterations": { "type": "integer", "description": "Passes for 'smooth' (default 2)." },
                     "levels": { "type": "integer", "description": "Rounds of 'subdivide_smooth' (default 1, max 4)." },
-                    "ratio": { "type": "number", "description": "Fraction of detail to keep for 'decimate' (default 0.5)." },
+                    "ratio": { "type": "number", "description": "Fraction of the triangles to keep for 'decimate' (default 0.5)." },
+                    "triangles": { "type": "integer", "description": "Number of triangles to reduce to for 'decimate', instead of `ratio`. The result says how few the shape needs." },
                     "steps": { "type": "integer", "description": "Rings for grow_selection / shrink_selection (default 1)." }
                 },
                 "required": ["operation"]

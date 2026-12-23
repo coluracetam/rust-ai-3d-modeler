@@ -481,82 +481,17 @@ fn catmull_clark_once(mesh: &mut Mesh) {
     mesh.faces = faces.into();
 }
 
-/// Reduce detail by merging vertices that fall in the same grid cell.
-/// `ratio` is the fraction of vertices to keep (0.05..1.0). Returns (faces before, faces after).
-pub fn decimate(mesh: &mut Mesh, ratio: f32) -> (usize, usize) {
-    let before = mesh.faces.len();
-    weld(mesh, 1e-5);
-    let target = ((mesh.positions.len() as f32) * ratio.clamp(0.02, 1.0)).max(4.0);
-    let area: f32 = (0..mesh.faces.len()).map(|i| mesh.face_area(i)).sum();
-    if area <= 0.0 || ratio >= 0.999 {
-        return (before, mesh.faces.len());
+/// Reduce a part to about `target` triangles while keeping its shape and paint. A part that has no
+/// more than that is left alone.
+pub fn decimate(mesh: &mut Mesh, target: usize) -> crate::bake::Simplified {
+    let triangles = mesh.faces.iter().map(|f| f.len().saturating_sub(2)).sum::<usize>();
+    let target = target.max(4);
+    if triangles <= target {
+        return crate::bake::Simplified { mesh: mesh.clone(), triangles_before: triangles, triangles, faithful: 0 };
     }
-    let mut cell = (area / target).sqrt();
-    // Clustering removes more than the estimate on curved parts; tighten until close.
-    for _ in 0..6 {
-        let mut probe = mesh.clone();
-        cluster(&mut probe, cell);
-        if (probe.positions.len() as f32) >= target * 0.8 {
-            *mesh = probe;
-            mesh.recalculate_normals();
-            mesh.bump_version();
-            return (before, mesh.faces.len());
-        }
-        cell *= 0.75;
-    }
-    cluster(mesh, cell);
-    mesh.recalculate_normals();
-    mesh.bump_version();
-    (before, mesh.faces.len())
-}
-
-fn cluster(mesh: &mut Mesh, cell: f32) {
-    ensure_colors(mesh);
-    let key = |p: Vec3| {
-        (
-            (p.x / cell).floor() as i64,
-            (p.y / cell).floor() as i64,
-            (p.z / cell).floor() as i64,
-        )
-    };
-    let mut cells: HashMap<(i64, i64, i64), usize> = HashMap::new();
-    let mut sums: Vec<(Vec3, Vec3, f32)> = Vec::new();
-    let mut remap = vec![0usize; mesh.positions.len()];
-    for (i, &p) in mesh.positions.iter().enumerate() {
-        let id = *cells.entry(key(p)).or_insert_with(|| {
-            sums.push((Vec3::ZERO, Vec3::ZERO, 0.0));
-            sums.len() - 1
-        });
-        sums[id].0 += p;
-        sums[id].1 += Vec3::from_array(mesh.colors[i]);
-        sums[id].2 += 1.0;
-        remap[i] = id;
-    }
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
-    let mut faces = Vec::new();
-    for face in &mesh.faces {
-        let mut f: Vec<usize> = Vec::new();
-        for &vi in face {
-            let v = remap[vi];
-            if !f.contains(&v) {
-                f.push(v);
-            }
-        }
-        if f.len() < 3 {
-            continue;
-        }
-        let mut sorted = f.clone();
-        sorted.sort_unstable();
-        if seen.insert(sorted) {
-            faces.push(f);
-        }
-    }
-    mesh.positions = sums.iter().map(|s| s.0 / s.2).collect();
-    mesh.colors = sums.iter().map(|s| (s.1 / s.2).to_array()).collect();
-    mesh.faces = faces.into();
-    mesh.selected_faces.clear();
-    mesh.selected_vertices.clear();
-    mesh.selected_edges.clear();
+    let result = crate::bake::simplify(mesh, target);
+    *mesh = result.mesh.clone();
+    result
 }
 
 /// Relax the selected faces' vertices toward their neighbours (whole mesh when nothing is selected).
@@ -986,8 +921,8 @@ mod tests {
         assert!(v > 2.4 && v < 4.5, "{v}");
 
         let mut sphere = Mesh::sphere(1.0, 24, 32);
-        let (before, after) = decimate(&mut sphere, 0.3);
-        assert!(after < before && after > 20, "{before} -> {after}");
+        let result = decimate(&mut sphere, 400);
+        assert!(result.triangles <= 400 && result.triangles > 380, "{}", result.triangles);
 
         let mut bar = extrude_profile(
             &[Vec2::new(-0.2, -0.2), Vec2::new(0.2, -0.2), Vec2::new(0.2, 0.2), Vec2::new(-0.2, 0.2)],
@@ -1039,5 +974,81 @@ mod tests {
             let p = m.transform_point3(Vec3::ZERO);
             assert!(p.y.abs() < 1e-4 && p.x.abs() <= 2.001 && p.z.abs() <= 2.001);
         }
+    }
+}
+
+#[cfg(test)]
+mod decimate_tests {
+    use super::*;
+    use crate::modeling::signed_volume;
+
+    fn triangles(mesh: &Mesh) -> usize {
+        mesh.faces.iter().map(|f| f.len() - 2).sum()
+    }
+
+    fn dense_box() -> Mesh {
+        let mut mesh = Mesh::cube(1.0);
+        for _ in 0..4 {
+            mesh.selected_faces = (0..mesh.faces.len()).collect();
+            mesh.subdivide_or_loop_cut();
+        }
+        mesh
+    }
+
+    #[test]
+    fn decimation_keeps_the_shape_and_stays_closed() {
+        for (name, mesh, tolerance) in [
+            ("box", dense_box(), 1e-4),
+            ("ball", Mesh::sphere(1.0, 48, 64), 0.01),
+            ("torus", Mesh::torus(1.0, 0.3, 64, 32), 0.02),
+        ] {
+            let target = triangles(&mesh) / 10;
+            let mut thin = mesh.clone();
+            let result = decimate(&mut thin, target);
+            assert_eq!(result.triangles, triangles(&thin));
+            assert!(result.triangles <= target && result.triangles > target * 9 / 10, "{name}: {}", result.triangles);
+            assert!(result.faithful < target, "{name}: {}", result.faithful);
+            let report = check_mesh(&thin);
+            assert!(report.watertight && report.inconsistent_edges == 0, "{name}: {report:?}");
+            assert!((signed_volume(&thin) / signed_volume(&mesh) - 1.0).abs() < tolerance, "{name}");
+        }
+        // Nothing to do: the part and its quads are left alone.
+        let mut cube = Mesh::cube(1.0);
+        decimate(&mut cube, 12);
+        assert_eq!(cube.faces.len(), 6);
+    }
+
+    #[test]
+    fn decimation_goes_below_what_the_shape_needs_only_when_asked() {
+        let mut ball = Mesh::sphere(1.0, 48, 64);
+        let result = decimate(&mut ball, 40);
+        assert!(result.triangles <= 40 && result.triangles < result.faithful, "{} {}", result.triangles, result.faithful);
+        assert!(check_mesh(&ball).watertight);
+    }
+
+    #[test]
+    fn decimation_keeps_painted_borders_crisp_and_gradients_close() {
+        let area = |mesh: &Mesh, colour: [f32; 3]| -> f32 {
+            let same = |c: [f32; 3]| Vec3::from_array(c).distance(Vec3::from_array(colour)) < 0.01;
+            (0..mesh.faces.len()).filter(|&f| mesh.faces[f].iter().all(|&v| same(mesh.colors[v]))).map(|f| mesh.face_area(f)).sum()
+        };
+        let red = [1.0, 0.0, 0.0];
+        let mut banded = dense_box();
+        let band: HashSet<usize> = (0..banded.faces.len()).filter(|&f| banded.face_center(f).y.abs() < 0.13).collect();
+        paint_faces(&mut banded, &band, red, 1.0);
+        let before = area(&banded, red);
+        decimate(&mut banded, 100);
+        assert!((area(&banded, red) - before).abs() < 1e-3, "{before} -> {}", area(&banded, red));
+        assert!((area(&banded, red) + area(&banded, [1.0; 3]) - 6.0).abs() < 1e-3, "no blended faces in between");
+
+        let shade = |p: Vec3| p.y * 0.5 + 0.5;
+        let mut ball = Mesh::sphere(1.0, 48, 64);
+        let colors: Vec<[f32; 3]> = ball.positions.iter().map(|&p| [shade(p); 3]).collect();
+        ball.colors = colors.into();
+        decimate(&mut ball, 600);
+        let worst = ball.positions.iter().zip(ball.colors.iter()).map(|(&p, c)| (c[0] - shade(p)).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.06, "{worst}");
+        // One vertex per place: a gradient is not split into facets.
+        assert_eq!(weld(&mut ball.clone(), 1e-5), 0);
     }
 }
