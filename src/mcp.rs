@@ -379,7 +379,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "voxel_brush",
-            "description": "Apply volumetric SDF Voxel CSG operations (add_sphere, subtract_sphere, add_box, subtract_box, smooth_field, paint_color) and extract either Smooth Surface Nets or Blocky Voxel geometry.",
+            "description": "Apply volumetric SDF Voxel CSG operations (add_sphere, subtract_sphere, add_box, subtract_box, smooth_field, paint_color) and extract either Smooth Surface Nets or Blocky Voxel geometry. A mesh part is converted into voxels first, keeping its shape and colours; the grid grows when an added shape reaches past it. Check `warnings` in the result for detail that was too thin.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -409,20 +409,21 @@ pub fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["smooth", "blocky"],
                         "description": "Surface extraction mode: 'smooth' (Dual Surface Nets) or 'blocky' (Minecraft/MagicaVoxel cubes)."
-                    }
+                    },
+                    "resolution": { "type": "integer", "description": "Voxels along the longest side when a mesh part is converted, 12..128 (default 48). Ignored for parts that already are voxels." }
                 },
                 "required": ["operation"]
             }
         },
         {
             "name": "voxel_remesh",
-            "description": "Remesh an object into a uniform quad mesh at a given voxel grid resolution using Dual Surface Nets.",
+            "description": "Remesh an object into one closed, uniform quad mesh at a given voxel grid resolution using Dual Surface Nets. Overlapping pieces are merged, small holes are closed and vertex colours are kept. Features thinner than a voxel are lost: check `warnings` in the result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object_id": { "type": "integer" },
                     "name": { "type": "string" },
-                    "resolution": { "type": "integer", "description": "Grid resolution in 12..64 (default 32)." }
+                    "resolution": { "type": "integer", "description": "Grid resolution in 12..128 (default 32)." }
                 }
             }
         },

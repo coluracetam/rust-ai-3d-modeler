@@ -616,6 +616,7 @@ impl Scene {
                         || grid.sdf.len() != grid.colors.len()
                         || !grid.voxel_size.is_finite()
                         || grid.voxel_size <= 0.0
+                        || !grid.center.is_finite()
                     {
                         return Err("Invalid voxel grid".into());
                     }

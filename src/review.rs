@@ -73,6 +73,9 @@ pub fn object_hash(object: &SceneObject) -> u64 {
     if let Some(g) = &object.voxel_grid {
         g.dims.hash(&mut h);
         hash_floats(&mut h, [g.voxel_size]);
+        if g.center != glam::Vec3::ZERO {
+            hash_floats(&mut h, g.center.to_array());
+        }
         hash_floats(&mut h, g.sdf.iter().copied());
         hash_floats(&mut h, g.colors.iter().flatten().copied());
         format!("{:?}", g.meshing_mode).hash(&mut h);

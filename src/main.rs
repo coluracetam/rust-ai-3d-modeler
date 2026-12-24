@@ -4,6 +4,7 @@ mod agent_tools;
 mod autosave;
 mod bake;
 mod box_select;
+mod bvh;
 pub mod codec;
 pub mod camera;
 pub mod gizmo;
@@ -1926,7 +1927,7 @@ mod tests {
         assert!(!sculpted_mesh.faces.is_empty());
 
         // Test Voxel Remesher
-        let remeshed = voxel_remesh(&sculpted_mesh, 18);
+        let remeshed = voxel_remesh(&sculpted_mesh, 18).unwrap().mesh;
         assert!(!remeshed.positions.is_empty());
         assert!(!remeshed.faces.is_empty());
     }
