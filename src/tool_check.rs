@@ -46,7 +46,7 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
     if schemas().get(listed).is_some_and(|p| !p["object_id"].is_null()) {
         check_part(scene, args)?;
     }
-    Ok(())
+    crate::tool_effect::check(tool, args, scene)
 }
 
 /// The part of `check` that needs no scene.
@@ -288,6 +288,8 @@ mod tests {
             "deform_object" => json!({"mode": "bend"}),
             "select_faces" => json!({"mode": "all"}),
             "set_texture" => json!({"text": "A", "side": "front"}),
+            "sculpt_stroke" => json!({"point": [1, 1, 1]}),
+            "voxel_brush" => json!({"center": [1, 1, 1]}),
             "export_model" => json!({"path": file}),
             "library_export" => json!({"directory": std::env::temp_dir()}),
             _ => json!({}),

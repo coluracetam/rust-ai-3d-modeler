@@ -1089,7 +1089,7 @@ fn voxel_tools_keep_the_part_they_are_used_on() {
     let before = h.scene.objects.iter().find(|o| o.id == sheet).unwrap().mesh.faces.len();
     for (tool, args) in [
         ("voxel_remesh", json!({"object_id": sheet})),
-        ("voxel_brush", json!({"object_id": sheet, "operation": "add_sphere"})),
+        ("voxel_brush", json!({"object_id": sheet, "operation": "add_sphere", "center": [0, 0, 0]})),
     ] {
         let refused = h.call(tool, args);
         assert!(!refused.ok && refused.message.contains("fill_holes"), "{}", refused.message);

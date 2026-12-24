@@ -1712,6 +1712,9 @@ fn dispatch(
                 }
             }
             obj.rebuild_voxel_mesh();
+            if obj.mesh.faces.is_empty() {
+                return IpcResponse::error(format!("That would leave nothing of '{}'; use delete_object to remove it", obj.name));
+            }
             if !complete {
                 warnings.push(
                     "The shape reaches past the largest voxel grid allowed and was cut off there; add a separate part for it".into(),

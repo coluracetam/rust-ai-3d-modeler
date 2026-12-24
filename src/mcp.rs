@@ -422,7 +422,7 @@ fn tool_definitions() -> Value {
                     "center": {
                         "type": "array",
                         "items": { "type": "number" },
-                        "description": "Local 3D center [x, y, z] for the voxel operation."
+                        "description": "Local 3D center [x, y, z] for the voxel operation. Pass this or centers."
                     },
                     "centers": {
                         "type": "array",
