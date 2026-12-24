@@ -18,6 +18,16 @@ fn scene() -> Scene {
     s
 }
 
+fn workspace(scene: &Scene) -> crate::Workspace {
+    crate::Workspace {
+        scene: scene.clone(),
+        camera: OrbitCamera::default(),
+        shading: ViewportShading::StudioLit,
+        wireframe: false,
+        grid: true,
+    }
+}
+
 struct Editor {
     scene: Scene,
     camera: OrbitCamera,
@@ -403,7 +413,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
         reply,
         tool: "voxel_remesh".into(),
         started: std::time::Instant::now(),
-        selected_id: Some(app.scene.objects[0].id),
+        before: workspace(&app.scene),
     });
     assert!(app.cancel_operation().ok);
     assert!(!reply_rx.recv().unwrap().ok);
@@ -412,7 +422,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
     assert!(
         tx.send(crate::BackgroundResult {
             response: crate::ipc::IpcResponse::success("Finished late", json!({})),
-            scene: changed,
+            after: workspace(&changed),
             history: UndoHistory::default()
         })
         .is_err()
@@ -432,7 +442,7 @@ fn background_export_keeps_inspection_changes() {
         reply,
         tool: "export_model".into(),
         started: std::time::Instant::now(),
-        selected_id: app.scene.active_object().map(|object| object.id),
+        before: workspace(&app.scene),
     });
     app.scene.objects[0].mesh.selected_faces.insert(0);
     assert!(!app.cancel_operation().ok);
@@ -440,7 +450,7 @@ fn background_export_keeps_inspection_changes() {
     assert!(!crate::ipc::allowed_during_operation("library_export"));
     tx.send(crate::BackgroundResult {
         response: crate::ipc::IpcResponse::success("Exported model", json!({})),
-        scene: snapshot,
+        after: workspace(&snapshot),
         history: UndoHistory::default(),
     }).unwrap();
     app.poll_operation();

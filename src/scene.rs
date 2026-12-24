@@ -310,7 +310,7 @@ impl SelectionVolume {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommentTargetSection {
     /// Name the user gave this region (e.g. "left tower roof"); empty when unnamed.
     #[serde(default)]
@@ -349,7 +349,7 @@ impl CommentStatus {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommentReply {
     pub author: String,
     pub text: String,
@@ -371,7 +371,7 @@ fn default_units() -> String {
     "m".into()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpatialComment {
     #[serde(default)]
     pub status: CommentStatus,

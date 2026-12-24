@@ -12,6 +12,7 @@ pub mod history;
 pub mod io;
 pub mod ipc;
 pub mod library;
+mod live_merge;
 pub mod mcp;
 pub mod mesh;
 pub mod modeling;
@@ -66,9 +67,19 @@ struct GpuContext {
     renderer_3d: Renderer3D,
 }
 
+/// Everything a command can change: copied for the worker, and kept to see what it changed.
+#[derive(Clone)]
+struct Workspace {
+    scene: Scene,
+    camera: OrbitCamera,
+    shading: ViewportShading,
+    wireframe: bool,
+    grid: bool,
+}
+
 struct BackgroundResult {
     response: IpcResponse,
-    scene: Scene,
+    after: Workspace,
     history: UndoHistory,
 }
 struct BackgroundOperation {
@@ -76,7 +87,7 @@ struct BackgroundOperation {
     reply: mpsc::Sender<IpcResponse>,
     tool: String,
     started: std::time::Instant,
-    selected_id: Option<u64>,
+    before: Workspace,
 }
 
 impl BackgroundOperation {
@@ -89,12 +100,16 @@ impl BackgroundOperation {
         gpu: Option<&GpuContext>,
     ) -> Self {
         let IpcEvent { request, reply_tx } = event;
-        let selected_id = scene.active_object().map(|o| o.id);
-        let (mut scene, mut camera, mut history) = (scene.clone(), camera.clone(), history.clone());
+        let before = Workspace {
+            scene: scene.clone(),
+            camera: camera.clone(),
+            shading: gpu.map_or(ViewportShading::StudioLit, |g| g.renderer_3d.shading),
+            wireframe: gpu.is_some_and(|g| g.renderer_3d.show_wireframe_overlay),
+            grid: gpu.is_none_or(|g| g.renderer_3d.show_grid),
+        };
+        let mut after = before.clone();
+        let mut history = history.clone();
         let mut state = ui_state.clone();
-        let mut shading = gpu.map_or(ViewportShading::StudioLit, |g| g.renderer_3d.shading);
-        let mut wire = gpu.is_some_and(|g| g.renderer_3d.show_wireframe_overlay);
-        let mut grid = gpu.is_none_or(|g| g.renderer_3d.show_grid);
         let (tx, receiver) = mpsc::channel();
         let started = std::time::Instant::now();
         let tool = request.tool.clone();
@@ -107,13 +122,13 @@ impl BackgroundOperation {
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_ipc_command(
                     &request,
-                    &mut scene,
-                    &mut camera,
+                    &mut after.scene,
+                    &mut after.camera,
                     &mut history,
                     &mut state,
-                    &mut shading,
-                    &mut wire,
-                    &mut grid,
+                    &mut after.shading,
+                    &mut after.wireframe,
+                    &mut after.grid,
                 )
             }))
             .unwrap_or_else(|_| {
@@ -121,7 +136,7 @@ impl BackgroundOperation {
             });
             let _ = tx.send(BackgroundResult {
                 response,
-                scene,
+                after,
                 history,
             });
         });
@@ -130,7 +145,7 @@ impl BackgroundOperation {
             reply: reply_tx,
             tool,
             started,
-            selected_id,
+            before,
         }
     }
 }
@@ -226,30 +241,34 @@ impl ModelerApp {
             .background
             .as_ref()
             .and_then(|op| op.receiver.try_recv().ok());
-        let Some(mut result) = result else {
+        let Some(result) = result else {
             return;
         };
         let operation = self.background.take().unwrap();
         self.ui_state.busy_operation = None;
         let scene_changed = result.response.ok && !ipc::is_read_only(&operation.tool);
         if scene_changed {
-            // Keep feedback and inspection changes made while geometry was computed.
-            let current_id = self.scene.active_object().map(|o| o.id);
-            let selected_id = if current_id == operation.selected_id {
-                result.scene.active_object().map(|o| o.id)
-            } else {
-                current_id
-            };
-            for object in &mut result.scene.objects {
-                if let Some(current) = self.scene.objects.iter().find(|o| o.id == object.id) {
-                    object.visible = current.visible;
-                    object.locked = current.locked;
+            let (before, after) = (&operation.before, result.after);
+            let switched = live_merge::merge(&mut self.scene, &before.scene, after.scene);
+            if switched {
+                ipc::reset_project_ui(&mut self.ui_state);
+            }
+            if switched || after.camera != before.camera {
+                // The window keeps its own proportions.
+                self.camera = OrbitCamera { aspect: self.camera.aspect, ..after.camera };
+            }
+            if let Some(gpu) = &mut self.gpu {
+                let view = &mut gpu.renderer_3d;
+                if after.shading != before.shading {
+                    view.shading = after.shading;
+                }
+                if after.wireframe != before.wireframe {
+                    view.show_wireframe_overlay = after.wireframe;
+                }
+                if after.grid != before.grid {
+                    view.show_grid = after.grid;
                 }
             }
-            self.scene.objects = result.scene.objects;
-            self.scene.next_id = self.scene.next_id.max(result.scene.next_id);
-            self.scene.selected_object =
-                selected_id.and_then(|id| self.scene.objects.iter().position(|o| o.id == id));
             self.history = result.history;
             self.ui_state.hover_preview_faces.clear();
             self.ui_state.hover_preview_obj_id = None;
