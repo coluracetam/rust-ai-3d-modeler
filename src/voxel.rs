@@ -1,5 +1,5 @@
 use crate::bvh::{Bvh, Winding};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, Shared};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -389,10 +389,11 @@ pub struct VoxelGrid {
     pub dims: [usize; 3],
     pub voxel_size: f32,
     /// Signed distance / density values (`< 0.0` is inside/solid, `> 0.0` is outside/empty).
-    #[serde(with = "crate::codec::f32s")]
-    pub sdf: Vec<f32>,
-    #[serde(with = "crate::codec::rgbs")]
-    pub colors: Vec<[f32; 3]>,
+    /// Shared like the arrays of a `Mesh`: take one `&mut` before a loop, not one per voxel.
+    #[serde(serialize_with = "crate::codec::f32s::serialize", deserialize_with = "crate::mesh::de_f32s")]
+    pub sdf: Shared<Vec<f32>>,
+    #[serde(serialize_with = "crate::codec::rgbs::serialize", deserialize_with = "crate::mesh::de_rgbs")]
+    pub colors: Shared<Vec<[f32; 3]>>,
     pub meshing_mode: VoxelMeshingMode,
     /// Middle of the grid in the part's local space.
     #[serde(default)]
@@ -402,7 +403,7 @@ pub struct VoxelGrid {
 impl VoxelGrid {
     /// Finest grid a part can be converted to, along its longest side.
     pub const MAX_RESOLUTION: usize = 128;
-    /// A grid stops growing here; every undo step holds a copy of it (16 bytes per voxel).
+    /// A grid stops growing here; every undo step that changes it holds a copy (up to 16 bytes per voxel).
     const MAX_CELLS: usize = 2_000_000;
     /// Empty voxels kept around a converted part, so its surface stays closed.
     const PAD: usize = 2;
@@ -411,14 +412,13 @@ impl VoxelGrid {
         let res = resolution.clamp(8, 96);
         let voxel_size = world_size / (res as f32);
         let total = res * res * res;
-        let sdf = vec![1.0; total];
-        let colors = vec![[0.82, 0.76, 0.70]; total];
+        let mut sdf = vec![1.0; total];
 
         let mut grid = Self {
             dims: [res, res, res],
             voxel_size,
-            sdf,
-            colors,
+            sdf: Shared::default(),
+            colors: vec![[0.82, 0.76, 0.70]; total].into(),
             meshing_mode: VoxelMeshingMode::SmoothSurfaceNets,
             center: Vec3::ZERO,
         };
@@ -428,10 +428,11 @@ impl VoxelGrid {
                 for x in 0..res {
                     let p = grid.cell_pos(x, y, z);
                     let idx = grid.idx(x, y, z);
-                    grid.sdf[idx] = p.length() - radius;
+                    sdf[idx] = p.length() - radius;
                 }
             }
         }
+        grid.sdf = sdf.into();
         grid
     }
 
@@ -456,8 +457,8 @@ impl VoxelGrid {
         let mut grid = Self {
             dims,
             voxel_size,
-            sdf: Vec::new(),
-            colors: Vec::new(),
+            sdf: Shared::default(),
+            colors: Shared::default(),
             meshing_mode: VoxelMeshingMode::SmoothSurfaceNets,
             center: (surface.min + surface.max) * 0.5,
         };
@@ -475,10 +476,9 @@ impl VoxelGrid {
             }
             layer
         });
-        for (distance, color) in cells.into_iter().flatten() {
-            grid.sdf.push(distance);
-            grid.colors.push(color);
-        }
+        let (sdf, colors): (Vec<_>, Vec<_>) = cells.into_iter().flatten().unzip();
+        grid.sdf = sdf.into();
+        grid.colors = colors.into();
         if !grid.sdf.iter().any(|&d| d < 0.0) {
             return Err(format!(
                 "nothing would be left of the part: it is either an open surface without an inside, or thinner than one voxel ({voxel_size:.4}) at resolution {resolution}. Close it with edit_mesh fill_holes, or use a higher resolution (up to {})",
@@ -522,8 +522,8 @@ impl VoxelGrid {
         let shift = Vec3::from_array([0, 1, 2].map(|k| above[k] as f32 - below[k] as f32));
         self.center += shift * 0.5 * self.voxel_size;
         self.dims = dims;
-        self.sdf = sdf;
-        self.colors = colors;
+        self.sdf = sdf.into();
+        self.colors = colors.into();
         true
     }
 
@@ -595,8 +595,13 @@ impl VoxelGrid {
         let r = self.brush_radius(radius);
         let [nx, ny, nz] = self.dims;
 
+        // Taken out so that the loops can write to them, and only the ones this brush changes:
+        // the others stay shared with the undo steps.
         if op == VoxelBrushOp::SmoothField {
-            let old = self.sdf.clone();
+            let before = self.sdf.clone();
+            let old: &[f32] = &before;
+            let mut field = std::mem::take(&mut self.sdf);
+            let sdf: &mut [f32] = &mut field;
             let r2 = (r * 1.25).powi(2);
             for z in 1..(nz.saturating_sub(1)) {
                 for y in 1..(ny.saturating_sub(1)) {
@@ -611,13 +616,20 @@ impl VoxelGrid {
                                 + old[self.idx(x, y, z + 1)])
                                 / 6.0;
                             let id = self.idx(x, y, z);
-                            self.sdf[id] = old[id] * 0.4 + avg * 0.6;
+                            sdf[id] = old[id] * 0.4 + avg * 0.6;
                         }
                     }
                 }
             }
+            self.sdf = field;
             return;
         }
+
+        let paints = matches!(op, VoxelBrushOp::AddSphere | VoxelBrushOp::AddBox | VoxelBrushOp::PaintColor);
+        let mut field = std::mem::take(&mut self.sdf);
+        let mut paint = std::mem::take(&mut self.colors);
+        let sdf: &mut [f32] = if op == VoxelBrushOp::PaintColor { &mut [] } else { &mut field };
+        let colors: &mut [[f32; 3]] = if paints { &mut paint } else { &mut [] };
 
         // Keep a 1-voxel border empty so surfaces remain closed
         for z in 1..(nz.saturating_sub(1)) {
@@ -628,33 +640,33 @@ impl VoxelGrid {
                     match op {
                         VoxelBrushOp::AddSphere => {
                             let d = p.distance(center) - r;
-                            if d < self.sdf[id] {
-                                self.sdf[id] = d;
-                                self.colors[id] = brush_color;
+                            if d < sdf[id] {
+                                sdf[id] = d;
+                                colors[id] = brush_color;
                             }
                         }
                         VoxelBrushOp::SubtractSphere => {
                             let d = p.distance(center) - r;
-                            self.sdf[id] = self.sdf[id].max(-d);
+                            sdf[id] = sdf[id].max(-d);
                         }
                         VoxelBrushOp::AddBox => {
                             let q = (p - center).abs() - Vec3::splat(r * 0.85);
                             let d = q.max(Vec3::ZERO).length() + q.max_element().min(0.0);
-                            if d < self.sdf[id] {
-                                self.sdf[id] = d;
-                                self.colors[id] = brush_color;
+                            if d < sdf[id] {
+                                sdf[id] = d;
+                                colors[id] = brush_color;
                             }
                         }
                         VoxelBrushOp::SubtractBox => {
                             let q = (p - center).abs() - Vec3::splat(r * 0.85);
                             let d = q.max(Vec3::ZERO).length() + q.max_element().min(0.0);
-                            self.sdf[id] = self.sdf[id].max(-d);
+                            sdf[id] = sdf[id].max(-d);
                         }
                         VoxelBrushOp::PaintColor => {
                             let d = p.distance(center);
                             if d <= r {
                                 let w = brush_falloff(d / r) * 0.5;
-                                let c = &mut self.colors[id];
+                                let c = &mut colors[id];
                                 c[0] = c[0] * (1.0 - w) + brush_color[0] * w;
                                 c[1] = c[1] * (1.0 - w) + brush_color[1] * w;
                                 c[2] = c[2] * (1.0 - w) + brush_color[2] * w;
@@ -665,6 +677,8 @@ impl VoxelGrid {
                 }
             }
         }
+        self.sdf = field;
+        self.colors = paint;
     }
 
     pub fn extract_mesh(&self) -> Mesh {
