@@ -100,9 +100,7 @@ pub struct Section {
 
 /// Library folder: `$RUST_MODELER_LIBRARY`, else `library` in the app's data folder.
 pub fn root() -> PathBuf {
-    std::env::var_os("RUST_MODELER_LIBRARY")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    crate::project::env_folder("RUST_MODELER_LIBRARY")
         .unwrap_or_else(|| crate::project::data_dir().join("library"))
 }
 
@@ -962,10 +960,6 @@ pub fn dispatch(
     }
 }
 
-/// Tests that point `RUST_MODELER_LIBRARY` at a temporary folder hold this while they run.
-#[cfg(test)]
-pub static TEST_ROOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,8 +1063,7 @@ mod tests {
     #[test]
     fn tools_save_insert_and_undo() {
         let root = temp_root("tools");
-        let _guard = TEST_ROOT.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("RUST_MODELER_LIBRARY", &root) };
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
         let mut scene = chair_scene();
         let mut camera = OrbitCamera::default();
         let mut history = UndoHistory::default();
@@ -1156,7 +1149,6 @@ mod tests {
         assert!(!result.ok);
         assert!(result.message.contains("both export to"));
         assert!(!collision_out.exists());
-        unsafe { std::env::remove_var("RUST_MODELER_LIBRARY") };
         let _ = fs::remove_dir_all(&root);
     }
 
