@@ -44,6 +44,8 @@ impl SmartSelectMode {
 }
 
 mod feedback;
+#[cfg(test)]
+mod preview;
 
 #[derive(Clone)]
 pub struct BusyOperation {
@@ -60,6 +62,8 @@ pub struct UiState {
     pub last_agent_activity: Option<std::time::Instant>,
     /// Last time an agent polled `wait_for_feedback`.
     pub agent_listening: Option<std::time::Instant>,
+    /// The `feedback_batch` an agent last read the comments at.
+    pub agent_read: Option<u64>,
     pub activity: Vec<String>,
     pub project_dialog: Option<String>,
     pub project_file: String,
@@ -121,6 +125,8 @@ pub struct UiState {
     pub collapsed_groups: HashSet<String>,
     /// World point the camera should centre on next frame.
     pub frame_point: Option<Vec3>,
+    /// Show what a revision changed on the next frame: all of it, or one part.
+    pub frame_changes: Option<(u64, Option<u64>)>,
     /// Last face picked in Face mode: (object id, face index).
     pub last_face_pick: Option<(u64, usize)>,
     /// Free-flight navigation is active (cursor captured, WASD moves).
@@ -177,6 +183,8 @@ pub struct Toast {
     pub shown: std::time::Instant,
     /// History entry that the Undo button can restore.
     pub undo_id: Option<u64>,
+    /// A deleted comment that the Undo button puts back. Comments are not part of the history.
+    pub deleted: Option<Box<SpatialComment>>,
 }
 
 /// Follow-up for a command the user ran from the GUI: confirm what happened where it can be
@@ -196,6 +204,7 @@ pub fn after_action(
             text: text.to_string(),
             shown: std::time::Instant::now(),
             undo_id,
+            deleted: None,
         })
     };
     match request.tool.as_str() {
@@ -212,6 +221,26 @@ pub fn after_action(
             state.scene_tab = 0;
         }
         "delete_object" => state.toast = toast(&response.message),
+        "delete_comment" => {
+            state.toast = toast(&response.message).map(|t| Toast { deleted: state.feedback.deleted.take(), ..t });
+        }
+        // The verdict is in: go back to the comments, where the next thing to do is on top.
+        "accept_revision" | "revert_revision" | "request_changes" => {
+            state.toast = toast(if request.tool == "request_changes" { "Sent your notes to the agent" } else { &response.message });
+            state.review_tab = 0;
+            state.feedback.composing = false;
+        }
+        "update_comment" => {
+            let id = request.args["comment_id"].as_u64().unwrap_or(0);
+            let text = if request.args["reply"].is_string() {
+                "Sent your reply to the agent".to_string()
+            } else if request.args["status"] == "accepted" {
+                format!("Comment #{id:02} is done")
+            } else {
+                format!("Sent comment #{id:02} to the agent again")
+            };
+            state.toast = toast(&text);
+        }
         "new_project" if request.args["asset"].is_string() => {
             state.scene_tab = 0;
         }
@@ -294,6 +323,7 @@ impl Default for UiState {
             last_error: None,
             last_agent_activity: None,
             agent_listening: None,
+            agent_read: None,
             activity: Vec::new(),
             project_dialog: None,
             project_file: "project.spatial.json".into(),
@@ -344,6 +374,7 @@ impl Default for UiState {
             face_path: false,
             collapsed_groups: HashSet::new(),
             frame_point: None,
+            frame_changes: None,
             last_face_pick: None,
             fly_active: false,
             fly_toggle_requested: false,
@@ -499,29 +530,12 @@ const DANGER_BG: Color32 = Color32::from_rgb(64, 35, 41);
 
 use egui_phosphor::regular as icon;
 
-fn comment_status_color(status: CommentStatus) -> Color32 {
-    match status {
-        CommentStatus::Open => WARN,
-        CommentStatus::InProgress => INFO,
-        CommentStatus::ReadyForReview => READY,
-        CommentStatus::Accepted => SUBTLE,
-    }
-}
-
 fn revision_status(status: RevisionStatus) -> (&'static str, Color32) {
     match status {
         RevisionStatus::InProgress => ("In progress", INFO),
         RevisionStatus::ReadyForReview => ("Ready for review", READY),
         RevisionStatus::Accepted => ("Accepted", SUBTLE),
         RevisionStatus::Reverted => ("Reverted", DANGER),
-    }
-}
-
-fn effective_status(c: &SpatialComment) -> CommentStatus {
-    if c.resolved {
-        CommentStatus::Accepted
-    } else {
-        c.status
     }
 }
 
@@ -1067,9 +1081,21 @@ fn ago(elapsed: std::time::Duration) -> String {
         format!("{s}s ago")
     } else if s < 3600 {
         format!("{}m ago", s / 60)
-    } else {
+    } else if s < 86_400 {
         format!("{}h ago", s / 3600)
+    } else {
+        format!("{}d ago", s / 86_400)
     }
+}
+
+/// How long ago something was said; nothing when an older project does not say.
+fn when(at: u64) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    let s = crate::scene::now_seconds().saturating_sub(at);
+    // Counting seconds would need a redraw every second.
+    if s < 60 { "just now".into() } else { ago(std::time::Duration::from_secs(s)) }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1419,6 +1445,59 @@ pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
 // Main UI
 // ---------------------------------------------------------------------------
 
+impl UiState {
+    /// Open a revision that waits for the user: before and after side by side, with everything
+    /// it changed in view.
+    fn start_review(&mut self, id: u64) {
+        self.compare_split = Some(0.5);
+        action(self, "preview_revision", serde_json::json!({"revision_id": id, "before": false}));
+        self.frame_changes = Some((id, None));
+        // It would cover the labels of the two sides.
+        self.toast = None;
+        self.show_review(id);
+    }
+
+    fn show_review(&mut self, id: u64) {
+        self.review_tab = 1;
+        self.feedback.composing = false;
+        self.feedback.scroll_to_revision = Some(id);
+    }
+
+    /// Open the box for what should be different about a revision.
+    fn ask_for_changes(&mut self, id: u64) {
+        self.show_review(id);
+        self.request_changes_for = Some(id);
+        self.feedback.focus_notes = true;
+    }
+}
+
+fn leave_comparison(scene: &mut Scene, state: &mut UiState) {
+    scene.preview_revision = None;
+    state.compare_split = None;
+}
+
+/// Space flips between before and after, F shows what changed, Escape goes back to the scene.
+/// Returns whether the picture changed.
+fn comparison_keys(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState) -> bool {
+    let Some((id, before)) = scene.preview_revision else {
+        return false;
+    };
+    let pressed = |key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.any());
+    if pressed(egui::Key::F) {
+        state.frame_changes = Some((id, None));
+    }
+    if pressed(egui::Key::Space) {
+        // From the split view, the first press shows what it was like before.
+        scene.preview_revision = Some((id, state.compare_split.take().is_some() || !before));
+        return true;
+    }
+    if pressed(egui::Key::Escape) {
+        leave_comparison(scene, state);
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_ui(
     ctx: &egui::Context,
@@ -1434,6 +1513,7 @@ pub fn draw_ui(
     if !comparing {
         state.compare_split = None;
     }
+    let modal = state.modal_open();
     let busy = state.busy_operation.is_some();
     let in_progress = busy
         || scene.revisions.iter().any(|r| {
@@ -1469,6 +1549,14 @@ pub fn draw_ui(
             state.scene_dirty_for_disk = true;
         }
     }
+    if comparing && !modal && !ctx.wants_keyboard_input() {
+        view_changed |= comparison_keys(ctx, scene, state);
+    }
+    if let Some((id, part)) = state.frame_changes.take()
+        && let Some(bounds) = scene.changed_bounds(id, part)
+    {
+        crate::agent_tools::frame_camera(camera, bounds, 1.5);
+    }
     if view_changed {
         scene.invalidate_mesh_caches();
         renderer.invalidate_cache();
@@ -1500,7 +1588,7 @@ pub fn draw_ui(
     draw_library_view(ctx, scene, camera, state, comparing);
     draw_projects_view(ctx, scene, state, comparing);
     let can_undo = !comparing && !in_progress;
-    draw_toast(ctx, state, if can_undo { history.undo_id() } else { None });
+    draw_toast(ctx, scene, state, if can_undo { history.undo_id() } else { None });
     draw_command_palette(ctx, scene, camera, renderer, history, state, comparing, in_progress);
     // The toolbar, the Inspect tab and the palette all switch the cut, so apply it once here.
     scene.clip_plane = state.section_plane();
@@ -1700,19 +1788,37 @@ fn draw_header(
                     }
                     ui.add_space(8.0);
                     // Keep command search centred when the agent comes and goes.
-                    let (activity, color, busy) = agent_presence(scene, state);
+                    let (mut activity, mut color, busy) = agent_presence(scene, state);
+                    let ready = if busy { None } else { feedback::ready_revision(scene) };
+                    // A question waits in a thread the user may not be looking at.
+                    let replied = if busy || ready.is_some() { None } else { feedback::latest_reply(scene) };
+                    if let Some(c) = replied {
+                        activity = format!("The agent wrote in comment #{:02}", c.id);
+                        color = READY;
+                    }
                     if color != SUBTLE {
-                        let ready = activity.starts_with("Revision");
                         let label = if ui.available_width() < 420.0 {
                             icon::ROBOT.into()
                         } else {
-                            icon_text(icon::ROBOT, if ready { "Review ready" } else if busy { "Agent working" } else { "Listening" })
+                            icon_text(icon::ROBOT, match () {
+                                _ if ready.is_some() => "Review ready",
+                                _ if replied.is_some() => "Agent replied",
+                                _ if busy => "Agent working",
+                                _ => "Listening",
+                            })
                         };
                         if ui.add(egui::Button::new(RichText::new(label).font(medium_font(13.0)).color(color))
                             .fill(color.gamma_multiply(0.10)).stroke(egui::Stroke::NONE))
                             .on_hover_text(activity).clicked() {
-                            state.review_tab = usize::from(ready);
-                            state.feedback.composing = false;
+                            match (ready, replied) {
+                                (Some(r), _) if comparing => state.show_review(r.id),
+                                (Some(r), _) => state.start_review(r.id),
+                                (_, Some(c)) => state.show_thread(scene, c.id),
+                                _ => {
+                                    state.review_tab = 0;
+                                    state.feedback.composing = false;
+                                }
+                            }
                         }
                     }
                     let space = ui.available_rect_before_wrap();
@@ -3295,7 +3401,7 @@ fn library_asset_card(
     library_asset_actions(ui, state, root, asset, insert_at, comparing, add, pressed == Some(1), armed)
 }
 
-fn draw_toast(ctx: &egui::Context, state: &mut UiState, undo_id: Option<u64>) {
+fn draw_toast(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState, undo_id: Option<u64>) {
     const SECONDS: f32 = 8.0;
     let Some(toast) = state.toast.clone() else {
         return;
@@ -3317,7 +3423,15 @@ fn draw_toast(ctx: &egui::Context, state: &mut UiState, undo_id: Option<u64>) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon::CHECK_CIRCLE).size(16.0).color(ACCENT));
                     ui.label(RichText::new(&toast.text).color(TEXT));
-                    if let Some(id) = toast.undo_id.filter(|id| Some(*id) == undo_id)
+                    if let Some(c) = &toast.deleted {
+                        if ui.button(icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo")).clicked() {
+                            let at = scene.comments.partition_point(|x| x.id < c.id);
+                            scene.comments.insert(at, (**c).clone());
+                            state.scene_dirty_for_disk = true;
+                            state.show_thread(scene, c.id);
+                            state.toast = None;
+                        }
+                    } else if let Some(id) = toast.undo_id.filter(|id| Some(*id) == undo_id)
                         && ui
                             .button(icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo"))
                             .on_hover_text(command_key("Z"))
@@ -4022,6 +4136,11 @@ fn draw_review_panel(
         .width_range(320.0..=500.0)
         .frame(egui::Frame::new().fill(PANEL).inner_margin(16))
         .show(ctx, |ui| {
+            state.feedback.hovered = None;
+            // "2m ago" has to count on while nothing else happens.
+            if !scene.comments.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(60));
+            }
             let to_review = scene.revisions.iter().any(|r| r.status == RevisionStatus::ReadyForReview);
             let show_new = !comparing && !scene.comments.is_empty()
                 && (state.review_tab != 0 || !state.feedback.composing);
@@ -4043,7 +4162,7 @@ fn draw_review_panel(
             });
             let revision_label = format!("Revisions   {}{}", scene.revisions.len(), if to_review { "  ●" } else { "" });
             panel_tabs(ui, &mut state.review_tab, &[
-                (icon_text(icon::CHAT_TEXT, &format!("Comments   {}", scene.comments.len())), "Feedback anchored in 3D"),
+                (icon_text(icon::CHAT_TEXT, &format!("Comments   {}{}", scene.comments.len(), if feedback::latest_reply(scene).is_some() { "  ●" } else { "" })), "Feedback anchored in 3D"),
                 (icon_text(icon::GIT_DIFF, &revision_label), "Compare agent changes before accepting"),
             ]);
             ui.add_space(4.0);
@@ -4366,15 +4485,15 @@ fn revisions_tab(
         }
         if comparing {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary(ui, "Back to live", true) {
-                    scene.preview_revision = None;
-                    state.compare_split = None;
+                if ui.button("Back to live").on_hover_text("Close the comparison and decide later  (Esc)").clicked() {
+                    leave_comparison(scene, state);
                     *view_changed = true;
                 }
             });
         }
     });
     let mut go_to_comment = None;
+    let scroll_to = state.feedback.scroll_to_revision.take();
     egui::ScrollArea::vertical()
         .id_salt("revision_scroll")
         .auto_shrink([false, false])
@@ -4399,7 +4518,7 @@ fn revisions_tab(
                 let r = scene.revisions.iter().find(|r| r.id == rid).unwrap();
                 let previewing = scene.preview_revision.filter(|(id, _)| *id == rid);
                 let (status_text, status_color) = revision_status(r.status);
-                card()
+                let shown = card()
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         if previewing.is_some() {
@@ -4416,9 +4535,11 @@ fn revisions_tab(
                             eyebrow(ui, &format!("Revision {:02}", r.id));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 pill(ui, status_text, status_color);
+                                ui.label(RichText::new(when(r.at)).small().color(SUBTLE));
                             });
                         });
                         ui.label(semibold(&r.label, 17.0).line_height(Some(23.0)));
+                        let several = r.comment_ids().nth(1).is_some();
                         for id in r.comment_ids() {
                             if let Some(c) = scene.comments.iter().find(|c| c.id == id) {
                                 egui::Frame::new().fill(FIELD).corner_radius(6).inner_margin(9).show(ui, |ui| {
@@ -4428,7 +4549,12 @@ fn revisions_tab(
                                         .on_hover_text("Open the full thread").clicked() {
                                         go_to_comment = Some(id);
                                     }
-                                    clamped_text(ui, &c.comment, 14.0, 20.0, MUTED, 3, false);
+                                    clamped_text(ui, &c.comment, 14.0, 20.0, MUTED, if several { 1 } else { 3 }, false);
+                                    // What was done for this one, when the agent said so.
+                                    let done = c.agent_reply.as_deref().filter(|t| *t != r.summary && r.status == RevisionStatus::ReadyForReview);
+                                    if let Some(done) = done {
+                                        clamped_text(ui, &format!("{}  {done}", icon::ROBOT), 14.0, 20.0, TEXT, 2, false);
+                                    }
                                 });
                             } else {
                                 ui.label(small_muted(format!("Comment #{id:02} was deleted")));
@@ -4438,12 +4564,7 @@ fn revisions_tab(
                             clamped_text(ui, &r.summary, 14.5, 21.0, TEXT, usize::MAX, true);
                         }
                         if r.status != RevisionStatus::InProgress {
-                            let names: Vec<String> = changed
-                                .iter()
-                                .filter_map(|id| scene.objects.iter().find(|o| o.id == *id).map(|o| o.name.clone()))
-                                .collect();
-                            ui.label(RichText::new(plural(changed.len(), "changed part", "changed parts")).small().color(ACCENT))
-                                .on_hover_text(if names.is_empty() { "No parts changed".into() } else { names.join("\n") });
+                            changed_parts(ui, &scene.objects, state, r, &changed);
                         }
                         ui.add_space(2.0);
                         if r.geometry_pruned {
@@ -4467,6 +4588,9 @@ fn revisions_tab(
                                     ],
                                 ) {
                                     state.compare_split = (choice == 3).then_some(0.5);
+                                    if previewing.is_none() {
+                                        state.frame_changes = Some((rid, None));
+                                    }
                                     match choice {
                                         0 => scene.preview_revision = None,
                                         n => action(state, "preview_revision", json!({"revision_id": rid, "before": n == 1})),
@@ -4488,22 +4612,20 @@ fn revisions_tab(
                         }
                         if r.status == RevisionStatus::ReadyForReview {
                             if state.request_changes_for == Some(rid) {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut state.request_notes)
-                                        .hint_text(hint("What should be different? The agent gets this as a reply."))
-                                        .margin(egui::vec2(8.0, 6.0))
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.horizontal(|ui| {
-                                    if primary(ui, "Revert & send notes", !state.request_notes.trim().is_empty()) {
+                                use feedback::Edited;
+                                let focus = std::mem::take(&mut state.feedback.focus_notes);
+                                match feedback::inline_editor(ui, &mut state.request_notes, focus, "What should be different? The agent gets this as a reply.", "Revert & send notes") {
+                                    Edited::Submit => {
                                         action(state, "request_changes", json!({"revision_id": rid, "notes": state.request_notes.trim()}));
                                         *view_changed = true;
                                     }
-                                    if ui.button("Cancel").clicked() {
+                                    Edited::Cancel => {
                                         state.request_changes_for = None;
+                                        state.request_notes.clear();
                                     }
-                                });
+                                    Edited::Close => state.request_changes_for = None,
+                                    Edited::No => {}
+                                }
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     if primary(ui, &icon_text(icon::CHECK, "Accept"), true) {
@@ -4515,15 +4637,14 @@ fn revisions_tab(
                                         .on_hover_text("Revert this revision and tell the agent what to change")
                                         .clicked()
                                     {
-                                        state.request_changes_for = Some(rid);
-                                        state.request_notes.clear();
+                                        state.ask_for_changes(rid);
                                     }
                                     if ui
                                         .button(icon::ARROW_U_UP_LEFT)
                                         .on_hover_text("Revert without notes")
                                         .clicked()
                                     {
-                                        action(state, "revert_revision", json!({"revision_id": rid}));
+                                        action(state, "revert_revision", json!({"revision_id": rid, "author": "You"}));
                                         *view_changed = true;
                                     }
                                 });
@@ -4571,12 +4692,57 @@ fn revisions_tab(
                             });
                         }
                     });
+                if scroll_to == Some(rid) {
+                    shown.response.scroll_to_me(Some(egui::Align::TOP));
+                }
                 ui.add_space(8.0);
             }
         });
     if let Some(id) = go_to_comment {
         state.show_thread(scene, id);
     }
+}
+
+/// The parts a revision touched; a click shows one of them.
+fn changed_parts(ui: &mut egui::Ui, live: &[crate::scene::SceneObject], state: &mut UiState, r: &crate::review::Revision, changed: &[u64]) {
+    const SHOWN: usize = 8;
+    if changed.is_empty() {
+        ui.label(small_muted("No parts changed"));
+        return;
+    }
+    let find = |parts: &[crate::scene::SceneObject], id: u64| parts.iter().find(|o| o.id == id).map(|o| o.name.clone());
+    let after = r.after.as_deref().unwrap_or(live);
+    let parts: Vec<(u64, String, &str)> = changed
+        .iter()
+        .filter_map(|&id| {
+            Some(match (find(&r.before, id), find(after, id)) {
+                (Some(_), Some(name)) => (id, name, ""),
+                (None, Some(name)) => (id, name, "new"),
+                (Some(name), None) => (id, name, "removed"),
+                (None, None) => (id, find(live, id)?, ""),
+            })
+        })
+        .collect();
+    ui.label(RichText::new(plural(changed.len(), "changed part", "changed parts")).small().color(ACCENT));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
+        ui.spacing_mut().interact_size.y = 24.0;
+        for (id, name, note) in parts.iter().take(SHOWN) {
+            let short = name.rsplit('/').next().unwrap_or(name);
+            let text = if note.is_empty() { short.to_string() } else { format!("{short} · {note}") };
+            let shown = ui
+                .add_enabled(!r.geometry_pruned, egui::Button::new(RichText::new(text).size(13.0)).stroke(egui::Stroke::NONE).truncate())
+                .on_hover_text(format!("{name}\nClick to look at it"));
+            if shown.clicked() {
+                state.frame_changes = Some((r.id, Some(*id)));
+            }
+        }
+        if parts.len() > SHOWN {
+            let rest: Vec<&str> = parts[SHOWN..].iter().take(40).map(|p| p.1.as_str()).collect();
+            ui.label(small_muted(format!("+ {} more", parts.len() - SHOWN))).on_hover_text(rest.join("\n"));
+        }
+    });
 }
 
 fn attachments_dir(scene: &Scene) -> std::path::PathBuf {
@@ -4655,15 +4821,21 @@ fn draw_viewport(
         // Comparison banner (top-centre)
         let mut top = rect.top() + 14.0;
         if let Some((rid, before)) = scene.preview_revision {
-            let label = scene
+            let narrow = rect.width() < 640.0;
+            let (label, ready) = scene
                 .revisions
                 .iter()
                 .find(|r| r.id == rid)
-                .map(|r| r.label.clone())
+                .map(|r| (r.label.clone(), r.status == RevisionStatus::ReadyForReview))
                 .unwrap_or_default();
             let resp = egui::Area::new("compare_banner".into())
                 .pivot(egui::Align2::CENTER_TOP)
-                .fixed_pos(egui::pos2(rect.center().x, rect.top() + 76.0))
+                // In a small window the view controls take two rows, next to the tool strip.
+                .fixed_pos(if narrow {
+                    egui::pos2(rect.center().x + 26.0, rect.top() + 106.0)
+                } else {
+                    egui::pos2(rect.center().x, rect.top() + 76.0)
+                })
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(OVERLAY)
@@ -4672,7 +4844,7 @@ fn draw_viewport(
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if rect.width() >= 730.0 {
+                                if rect.width() >= if ready { 940.0 } else { 730.0 } {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
                                         eyebrow(ui, &format!("Comparing revision {rid:02} · read-only"));
@@ -4690,9 +4862,9 @@ fn draw_viewport(
                                     ui,
                                     &mut choice,
                                     &[
-                                        (0, "Before".into(), "Geometry before the revision"),
-                                        (1, icon_text(icon::SQUARE_HALF, "Split"), "Drag the divider to wipe between before and after"),
-                                        (2, "After".into(), "Geometry after the revision"),
+                                        (0, "Before".into(), "Geometry before the revision  (Space flips)"),
+                                        (1, if narrow { icon::SQUARE_HALF.into() } else { icon_text(icon::SQUARE_HALF, "Split") }, "Split · drag the divider to wipe between before and after"),
+                                        (2, "After".into(), "Geometry after the revision  (Space flips)"),
                                     ],
                                 ) {
                                     state.compare_split = (choice == 1).then_some(0.5);
@@ -4701,9 +4873,18 @@ fn draw_viewport(
                                     }
                                     *view_changed = true;
                                 }
-                                if primary(ui, "Back to live", true) {
-                                    scene.preview_revision = None;
-                                    state.compare_split = None;
+                                if ready && state.request_changes_for != Some(rid) {
+                                    if primary(ui, &icon_text(icon::CHECK, "Accept"), true) {
+                                        action(state, "accept_revision", json!({"revision_id": rid}));
+                                        *view_changed = true;
+                                    }
+                                    let text = if narrow { icon::CHAT_TEXT.into() } else { icon_text(icon::CHAT_TEXT, "Request changes") };
+                                    if ui.button(text).on_hover_text("Revert this revision and tell the agent what to change").clicked() {
+                                        state.ask_for_changes(rid);
+                                    }
+                                }
+                                if quiet_button(ui, icon::X, "Back to the live scene  (Esc)") {
+                                    leave_comparison(scene, state);
                                     *view_changed = true;
                                 }
                             });
@@ -4795,13 +4976,16 @@ fn draw_viewport(
                 let active_in = list.iter().position(|c| scene.active_comment_id == Some(c.id));
                 let lead = list[active_in.unwrap_or(0)];
                 let active = active_in.is_some();
-                let color = if active { ACCENT } else { comment_status_color(lead.status) };
+                let hovered = list.iter().any(|c| state.feedback.hovered == Some(c.id));
+                let color = if active || hovered { ACCENT } else { feedback::Stage::of(lead).badge().1 };
                 egui::Area::new(egui::Id::new(("comment_pin", list[0].id)))
                     .pivot(egui::Align2::CENTER_BOTTOM)
                     .fixed_pos(*pos - egui::vec2(0.0, 7.0))
                     .show(ctx, |ui| {
                         ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
                         ui.spacing_mut().interact_size.y = 25.0;
+                        // An area is as wide as it was before a second comment joined the badge.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         let label = if list.len() > 1 {
                             format!("#{:02} +{}", lead.id, list.len() - 1)
                         } else {
@@ -4814,7 +4998,7 @@ fn draw_viewport(
                             .add(
                                 egui::Button::new(text)
                                     .fill(if active { ACCENT } else { OVERLAY })
-                                    .stroke(egui::Stroke::new(1.2_f32, color))
+                                    .stroke(egui::Stroke::new(if hovered { 2.4_f32 } else { 1.2 }, color))
                                     .corner_radius(8)
                                     .min_size(egui::vec2(0.0, 25.0)),
                             )
@@ -4822,8 +5006,8 @@ fn draw_viewport(
                                 ui.set_max_width(300.0);
                                 for c in list.iter().take(6) {
                                     ui.horizontal_wrapped(|ui| {
-                                        let status = if c.draft { "Draft" } else { c.status.label() };
-                                        ui.label(semibold(format!("#{:02} · {status}", c.id), 13.0).color(comment_status_color(c.status)));
+                                        let (status, color) = feedback::Stage::of(c).badge();
+                                        ui.label(semibold(format!("#{:02} · {status}", c.id), 13.0).color(color));
                                         let (target, detail) = comment_targets(c);
                                         truncated(ui, small_muted(target), &detail);
                                     });
@@ -4901,7 +5085,7 @@ fn draw_viewport(
                 scene.units
             )
         } else if comparing {
-            "Comparison is read-only · go back to live to select".to_string()
+            "Space flips before and after · F frames the changes · Esc goes back".to_string()
         } else if state.measure_active {
             "Measure · click surfaces to place points".to_string()
         } else {
@@ -5825,8 +6009,7 @@ fn draw_command_palette(
             state.library.scanned = None;
         }
         Cmd::BackToLive => {
-            scene.preview_revision = None;
-            state.compare_split = None;
+            leave_comparison(scene, state);
             scene.invalidate_mesh_caches();
             renderer.invalidate_cache();
         }
@@ -6062,6 +6245,14 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                             ("Scroll", "Zoom"),
                             ("F", "Frame selection"),
                             ("`  (backtick)", "Enter / leave fly mode"),
+                        ][..],
+                    ),
+                    (
+                        "Review",
+                        &[
+                            ("Space", "Flip between before and after"),
+                            ("F", "Frame what changed"),
+                            ("Esc", "Back to the live scene"),
                         ][..],
                     ),
                     (
@@ -6345,7 +6536,7 @@ mod library_view_tests {
             };
             let _ = ctx.run(input, |ctx| {
                 draw_projects_view(ctx, scene, state, false);
-                draw_toast(ctx, state, Some(1));
+                draw_toast(ctx, &mut scene.clone(), state, Some(1));
             });
         };
         state.library.open = false;

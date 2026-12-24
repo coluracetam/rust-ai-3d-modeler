@@ -282,6 +282,8 @@ pub fn is_geometry_tool(tool: &str) -> bool {
 /// when a different project replaces the scene.
 pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.toast = None;
+    ui_state.agent_read = None;
+    ui_state.frame_changes = None;
     ui_state.hover_preview_faces.clear();
     ui_state.hover_preview_obj_id = None;
     ui_state.hover_preview_seed_face = None;
@@ -692,6 +694,18 @@ fn dispatch(
             let before = scene.clone();
             match scene.review_revision(id, req.tool == "accept_revision") {
                 Ok(()) => {
+                    ui_state.request_changes_for = None;
+                    ui_state.request_notes.clear();
+                    let r = scene.revisions.iter().find(|r| r.id == id).unwrap();
+                    let (label, answered) = (r.label.clone(), r.comment_ids().collect::<Vec<_>>());
+                    // The user threw it away without a word: leave that in the threads, so the
+                    // agent sees what became of its work.
+                    let by_user = args.get("author").and_then(|v| v.as_str()).is_some_and(crate::scene::is_user);
+                    if req.tool == "revert_revision" && by_user {
+                        for c in scene.comments.iter_mut().filter(|c| answered.contains(&c.id)) {
+                            c.replies.push(crate::scene::CommentReply::new("You", format!("Reverted revision #{id:02} without notes.")));
+                        }
+                    }
                     if req.tool != "accept_revision" {
                         history.record("Revert revision", &before);
                     }
@@ -699,7 +713,12 @@ fn dispatch(
                     if req.tool != "cancel_revision" {
                         scene.wake_agent();
                     }
-                    IpcResponse::success("Revision reviewed", json!({"revision_id":id}))
+                    let done = match req.tool.as_str() {
+                        "accept_revision" => "Accepted",
+                        "revert_revision" => "Reverted",
+                        _ => "Cancelled",
+                    };
+                    IpcResponse::success(format!("{done} “{label}”"), json!({"revision_id":id}))
                 }
                 Err(e) => IpcResponse::error(e),
             }
@@ -771,7 +790,7 @@ fn dispatch(
             if scene.active_comment_id == Some(id) {
                 scene.active_comment_id = None;
             }
-            IpcResponse::success("Comment deleted", json!({}))
+            IpcResponse::success(format!("Deleted comment #{id:02}"), json!({}))
         }
         "reattach_comment" => {
             let id = args.get("comment_id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2080,6 +2099,7 @@ fn dispatch(
         }
 
         "get_comments" => {
+            ui_state.agent_read = Some(scene.feedback_batch);
             let include_resolved = args
                 .get("include_resolved")
                 .and_then(|v| v.as_bool())
@@ -2125,7 +2145,7 @@ fn dispatch(
                         "replies": c.replies,
                         "resolved": c.resolved,
                         "agent_reply": c.agent_reply,
-                        "awaits_agent": !c.draft && !c.resolved && c.replies.last().is_none_or(|r| r.by_user()),
+                        "awaits_agent": c.awaits_agent(),
                         "draft": c.draft,
                         "attachments": c.attachments,
                     })
