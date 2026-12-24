@@ -1191,6 +1191,8 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
 
         let win_attrs = Window::default_attributes()
             .with_title("Spatial Studio · AI 3D Review")
+            .with_maximized(true)
+            // The size it takes when the user restores it.
             .with_inner_size(PhysicalSize::new(1440, 960))
             .with_min_inner_size(PhysicalSize::new(1100, 700));
 
