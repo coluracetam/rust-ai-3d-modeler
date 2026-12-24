@@ -215,7 +215,9 @@ pub fn faces_in_rect(
                     continue;
                 }
             }
-            let poly = clip_near(&face.iter().map(|&v| clip[v]).collect::<Vec<_>>());
+            let start = obj.mesh.bent_fan_start(face).unwrap_or(0);
+            let corners = face.iter().cycle().skip(start).take(face.len());
+            let poly = clip_near(&corners.map(|&v| clip[v]).collect::<Vec<_>>());
             if poly.len() < 3 {
                 continue;
             }

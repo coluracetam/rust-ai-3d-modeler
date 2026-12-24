@@ -557,6 +557,39 @@ impl Mesh {
         (p1 - p0).cross(p2 - p0).normalize_or_zero()
     }
 
+    /// The triangles that stand for `face` wherever it is drawn, picked, cut or exported, as
+    /// places in `face`: a fan from its first corner, or from the second when `bent_fan_start`
+    /// says so.
+    pub fn face_triangles(&self, face: &[usize]) -> impl Iterator<Item = [usize; 3]> + use<> {
+        let n = face.len();
+        let start = self.bent_fan_start(face).unwrap_or(0);
+        (1..n.max(2) - 1).map(move |i| [start, (start + i) % n, (start + i + 1) % n])
+    }
+
+    /// Where to start the fan of a four-sided face that is not flat; None for every other face.
+    ///
+    /// The two ways to split a bent face are different surfaces. Going by the order of the corners
+    /// would split the two sides of a thin sheet differently, and the underside would show through
+    /// the top. The diagonal further out, along the way the face points, keeps them apart.
+    pub fn bent_fan_start(&self, face: &[usize]) -> Option<usize> {
+        let &[a, b, c, d] = face else { return None };
+        let [a, b, c, d] = [a, b, c, d].map(|v| self.positions[v]);
+        let (ac, bd) = (c - a, d - b);
+        // Square to both diagonals, so each of them lies at one height along it.
+        let out = ac.cross(bd);
+        let bend = (b - a).dot(out);
+        let size = ac.length().max(bd.length());
+        if !(bend.abs() > 1e-4 * size * out.length()) {
+            return None;
+        }
+        // Next to an inward or straight corner only one diagonal gives two proper triangles.
+        let proper = |t: [Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).dot(out) > 0.01 * out.length_squared();
+        let from_first = proper([a, b, c]) && proper([a, c, d]);
+        let from_second = proper([b, c, d]) && proper([b, d, a]);
+        let second = if from_first == from_second { bend > 0.0 } else { from_second };
+        Some(second as usize)
+    }
+
     pub fn face_center(&self, face_idx: usize) -> Vec3 {
         let face = &self.faces[face_idx];
         if face.is_empty() {
@@ -1686,10 +1719,8 @@ impl Mesh {
                 if face.len() < 3 {
                     continue;
                 }
-                let v0 = self.positions[face[0]];
-                for i in 1..(face.len() - 1) {
-                    let v1 = self.positions[face[i]];
-                    let v2 = self.positions[face[i + 1]];
+                for corners in self.face_triangles(face) {
+                    let [v0, v1, v2] = corners.map(|c| self.positions[face[c]]);
                     if let Some((t, normal)) = Self::ray_triangle_intersect(local_ray, v0, v1, v2) {
                         if visible(local_ray.at(t))
                             && closest.as_ref().map_or(true, |c| t < c.distance)
@@ -1932,8 +1963,8 @@ impl Mesh {
             let is_face_selected = self.selected_faces.contains(&fi);
             let face_n = self.face_normal(fi);
 
-            for i in 1..(face.len() - 1) {
-                for corner in [0, i, i + 1] {
+            for corners in self.face_triangles(face) {
+                for corner in corners {
                     let vi = face[corner];
                     let pos = self.positions[vi].to_array();
                     let norm = normals.as_ref().map_or(face_n, |n| n[slot + corner]).to_array();
@@ -2282,12 +2313,8 @@ mod cache_tests {
     fn brute_force(mesh: &Mesh, ray: &Ray) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
         for (fi, face) in mesh.faces.iter().enumerate() {
-            for i in 1..face.len() - 1 {
-                let (a, b, c) = (
-                    mesh.positions[face[0]],
-                    mesh.positions[face[i]],
-                    mesh.positions[face[i + 1]],
-                );
+            for corners in mesh.face_triangles(face) {
+                let [a, b, c] = corners.map(|c| mesh.positions[face[c]]);
                 if let Some((t, _)) = Mesh::ray_triangle_intersect(ray, a, b, c) {
                     if best.is_none_or(|(_, bt)| t < bt) {
                         best = Some((fi, t));
@@ -2359,6 +2386,105 @@ mod cache_tests {
         mesh.invalidate_caches();
         assert!(clone.bounds().0.x > -10.0);
         assert!(mesh.bounds().0.x <= -50.0);
+    }
+}
+
+#[cfg(test)]
+mod bent_face_tests {
+    use super::*;
+
+    const CELLS: usize = 10;
+    const THICKNESS: f32 = 0.0009;
+
+    /// A sheet of paper whose corners curl up. The underside lists its corners the other way
+    /// round, beginning `turn` corners further on.
+    fn curled_sheet(turn: usize) -> Mesh {
+        let row = CELLS + 1;
+        let top = (0..row * row).map(|i| {
+            let [x, z] = [i / row, i % row].map(|k| 0.304 * (k as f32 / CELLS as f32 - 0.5));
+            let far = (x.hypot(z) - 0.15).max(0.0);
+            Vec3::new(x, 0.1 * far + 0.45 * far.powf(1.4), z)
+        });
+        let mut positions: Vec<Vec3> = top.collect();
+        positions.extend(positions.clone().iter().map(|p| *p - Vec3::Y * THICKNESS));
+        let cells = (0..CELLS * CELLS).map(|i| (i / CELLS) * row + i % CELLS);
+        let mut faces: Vec<Vec<usize>> = cells.map(|a| vec![a, a + 1, a + row + 1, a + row]).collect();
+        for i in 0..faces.len() {
+            let mut under: Vec<usize> = faces[i].iter().rev().map(|v| v + row * row).collect();
+            under.rotate_left(turn);
+            faces.push(under);
+        }
+        Mesh::new(positions, faces)
+    }
+
+    #[test]
+    fn the_underside_of_a_thin_bent_sheet_stays_under_it() {
+        for turn in 0..4 {
+            let mesh = curled_sheet(turn);
+            let drawn = mesh.build_gpu_triangles([1.0; 3], None);
+            for cell in 0..CELLS * CELLS {
+                // Just beside the middle, where no edge of a triangle runs.
+                let middle = mesh.face_center(cell) + Vec3::new(1e-4, 1.0, 3e-5);
+                let ray = Ray { origin: middle, direction: Vec3::NEG_Y };
+                // What is drawn there, from above.
+                let mut heights: Vec<f32> = drawn
+                    .chunks_exact(3)
+                    .filter_map(|t| {
+                        let [a, b, c] = [t[0], t[1], t[2]].map(|v| Vec3::from_array(v.position));
+                        Mesh::ray_triangle_intersect(&ray, a, b, c).map(|(t, _)| ray.at(t).y)
+                    })
+                    .collect();
+                heights.sort_by(|a, b| b.total_cmp(a));
+                heights.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+                assert_eq!(heights.len(), 2, "cell {cell}, turn {turn}");
+                assert!(heights[0] - heights[1] > THICKNESS - 1e-6, "cell {cell}, turn {turn}: {heights:?}");
+                // And a click there lands on the top, where it is drawn.
+                let hit = mesh.ray_intersect(&ray).unwrap();
+                assert_eq!(hit.face_idx, cell);
+                assert!((hit.point.y - heights[0]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bent_face_splits_the_same_way_from_any_corner() {
+        let points = [Vec3::ZERO, Vec3::new(0.0, 0.2, 1.0), Vec3::new(1.0, 0.0, 1.0), Vec3::new(1.0, 0.1, 0.0)];
+        let diagonal = |points: [Vec3; 4], turn: usize, reverse: bool| {
+            let mut face: Vec<usize> = (0..4).collect();
+            if reverse {
+                face.reverse();
+            }
+            face.rotate_left(turn);
+            let mesh = Mesh::new(points.to_vec(), vec![face.clone()]);
+            let tris: Vec<[usize; 3]> = mesh.face_triangles(&face).map(|t| t.map(|c| face[c])).collect();
+            assert_eq!(tris.len(), 2);
+            let mut shared: Vec<usize> = tris[0].into_iter().filter(|v| tris[1].contains(v)).collect();
+            shared.sort();
+            shared
+        };
+        // An arrowhead: only the diagonal at its inward corner (2) stays inside it.
+        let arrow = [Vec3::ZERO, Vec3::new(1.0, 0.1, 2.0), Vec3::new(1.0, 0.0, 0.6), Vec3::new(2.0, 0.0, 0.0)];
+        for turn in 0..4 {
+            assert_eq!(diagonal(points, turn, false), [1, 3], "the ridge, seen from above");
+            assert_eq!(diagonal(points, turn, true), [0, 2], "the ridge, seen from below");
+            for reverse in [false, true] {
+                assert_eq!(diagonal(arrow, turn, reverse), [0, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn other_faces_fan_from_their_first_corner() {
+        let mut mesh = Mesh::cube(1.0);
+        for face in mesh.faces.iter() {
+            assert!(mesh.face_triangles(face).eq([[0, 1, 2], [0, 2, 3]]));
+        }
+        mesh.positions[0].y -= 0.3;
+        assert!(mesh.face_triangles(&[0, 1, 2]).eq([[0, 1, 2]]));
+        assert!(mesh.face_triangles(&[0, 1, 2, 3, 7]).eq([[0, 1, 2], [0, 2, 3], [0, 3, 4]]));
+        for short in [&[][..], &[0], &[0, 1]] {
+            assert_eq!(mesh.face_triangles(short).count(), 0);
+        }
     }
 }
 

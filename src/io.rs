@@ -52,7 +52,9 @@ pub fn export_obj_string(scene: &Scene) -> String {
                 continue;
             }
             faces.push('f');
-            for (corner, &vi) in face.iter().enumerate() {
+            // Most programs split a face from its first corner, so begin where the app does.
+            let start = obj.mesh.bent_fan_start(face).unwrap_or(0);
+            for (corner, &vi) in face.iter().enumerate().cycle().skip(start).take(face.len()) {
                 let n = corner_normals.as_ref().map_or_else(|| obj.mesh.face_normal(fi), |n| n[slot + corner]);
                 let normal = *written.entry(n.to_array().map(f32::to_bits)).or_insert_with(|| {
                     let wn = normal_mat.transform_vector3(n).normalize_or_zero();
@@ -160,10 +162,8 @@ pub fn export_stl_file(scene: &Scene, path: &Path) -> Result<(), String> {
             if face.len() < 3 {
                 continue;
             }
-            let p0 = model.transform_point3(obj.mesh.positions[face[0]]);
-            for i in 1..(face.len() - 1) {
-                let p1 = model.transform_point3(obj.mesh.positions[face[i]]);
-                let p2 = model.transform_point3(obj.mesh.positions[face[i + 1]]);
+            for corners in obj.mesh.face_triangles(face) {
+                let [p0, p1, p2] = corners.map(|c| model.transform_point3(obj.mesh.positions[face[c]]));
                 let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
                 tris.push((n.to_array(), [p0, p1, p2]));
             }
