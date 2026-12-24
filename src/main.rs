@@ -30,6 +30,8 @@ mod comment_loop_tests;
 pub mod scene;
 pub mod texture;
 mod tool_check;
+#[cfg(test)]
+mod coat_tests;
 pub mod ui;
 mod viewport_input;
 pub mod voxel;

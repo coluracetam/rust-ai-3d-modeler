@@ -1171,16 +1171,7 @@ pub fn dispatch(
                 return Some(IpcResponse::error("No faces to paint: pass faces or select some first (select_faces, select_comment_region)"));
             }
             let color = parse_color(&args["color"], [1.0; 3]);
-            // Vertex colours multiply the part's base colour; divide it out so the result is exact.
-            let vertex_color = if bool_arg(args, "exact", true) {
-                [
-                    color[0] / obj.color[0].max(0.02),
-                    color[1] / obj.color[1].max(0.02),
-                    color[2] / obj.color[2].max(0.02),
-                ]
-            } else {
-                color
-            };
+            let vertex_color = if bool_arg(args, "exact", true) { obj.vertex_color(color) } else { color };
             history.record("MCP: paint_faces", scene);
             let obj = &mut scene.objects[idx];
             let painted = ops::paint_faces(&mut obj.mesh, &faces, vertex_color, f32_arg(args, "blend", 1.0));

@@ -188,6 +188,11 @@ const MIN_SCALE: f32 = 1e-8;
 const FLAT_SCALE: f32 = 0.001;
 
 impl SceneObject {
+    /// The vertex colour that shows as `color`: vertex colours multiply the part's own colour.
+    pub fn vertex_color(&self, color: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|i| color[i] / self.color[i].max(0.02))
+    }
+
     /// Whether the position, rotation and scale can be saved and opened again.
     pub fn check_placement(&self) -> Result<(), String> {
         let t = &self.transform;
