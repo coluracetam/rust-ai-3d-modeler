@@ -490,7 +490,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "export_model",
-            "description": "Export the scene to a file (.obj, .stl, or .glb). .glb is the game-ready format for Godot and Blender: named nodes ('Group/Part' names become parent nodes), PBR materials, vertex colours and flat or smooth normals. For Godot, write it inside the project folder (the response then includes its res:// path) and consider merge and collision. The options below apply to .glb only.",
+            "description": "Export the scene, or the parts chosen with object_ids, names, group or selection, to a file (.glb, .obj or .stl). .glb is the game-ready format for Godot and Blender: named nodes ('Group/Part' names become parent nodes), PBR materials, vertex colours and flat or smooth normals. For Godot, write it inside the project folder (the response then includes its res:// path) and consider merge and collision. .obj keeps part names and colours (written after each vertex), .stl only the shape, for 3D printing; both take scale and origin, while merge, collision, max_triangles and bake_texture need a .glb.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -1972,30 +1972,30 @@ mod tests {
         scene.add_mesh_object("Torus", Mesh::torus(1.0, 0.3, 16, 12), [0.8, 0.7, 0.9]);
         assert_eq!(scene.objects.len(), 2);
 
-        let obj_text = io::export_obj_string(&scene);
-        let imported = io::import_obj_str(&obj_text).expect("OBJ import should succeed");
-        assert!(!imported.positions.is_empty());
-        assert!(!imported.faces.is_empty());
-
         history.undo(&mut scene);
         assert_eq!(scene.objects.len(), 1);
         history.redo(&mut scene);
         assert_eq!(scene.objects.len(), 2);
 
-        // Test STL & GLB export/import roundtrips
-        let stl_path = std::env::temp_dir().join("test_modeler_roundtrip.stl");
-        io::export_stl_file(&scene, &stl_path).expect("STL export should succeed");
-        let stl_mesh = io::import_stl_file(&stl_path).expect("STL import should succeed");
-        assert!(!stl_mesh.positions.is_empty());
-        assert!(!stl_mesh.faces.is_empty());
-        let _ = std::fs::remove_file(&stl_path);
-
-        let glb_path = std::env::temp_dir().join("test_modeler_roundtrip.glb");
-        io::export_glb_file(&scene, &glb_path).expect("GLB export should succeed");
-        let glb_mesh = io::import_glb_file(&glb_path).expect("GLB import should succeed");
-        assert!(!glb_mesh.positions.is_empty());
-        assert!(!glb_mesh.faces.is_empty());
-        let _ = std::fs::remove_file(&glb_path);
+        // Test export/import roundtrips
+        let parts: Vec<&crate::scene::SceneObject> = scene.objects.iter().collect();
+        let options = crate::gltf::GltfOptions::default();
+        for ext in ["obj", "stl", "glb"] {
+            let path = std::env::temp_dir().join(format!("test_modeler_roundtrip.{ext}"));
+            let mesh = match ext {
+                "glb" => {
+                    crate::gltf::export_glb(&parts, &path, &options).expect("GLB export should succeed");
+                    io::import_glb_file(&path)
+                }
+                _ => {
+                    io::export_plain(&parts, &path, &options).expect("export should succeed");
+                    if ext == "obj" { io::import_obj_file(&path) } else { io::import_stl_file(&path) }
+                }
+            }
+            .expect("import should succeed");
+            assert!(!mesh.positions.is_empty() && !mesh.faces.is_empty(), "{ext}");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

@@ -1,43 +1,103 @@
+use crate::gltf::GltfOptions;
 use crate::mesh::Mesh;
-use crate::scene::Scene;
-use glam::Vec3;
+use crate::scene::{ProceduralPattern, SceneObject};
+use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 // =============================================================================
-// WAVEFRONT OBJ IMPORT / EXPORT
+// WAVEFRONT OBJ AND STL EXPORT
 // =============================================================================
 
-pub fn export_obj_string(scene: &Scene) -> String {
+/// What an `.obj` or `.stl` export wrote.
+#[derive(Clone, Debug, Default)]
+pub struct PlainExport {
+    pub parts: usize,
+    pub triangles: usize,
+    /// Size of the exported model, after scaling.
+    pub size: [f32; 3],
+    pub warnings: Vec<String>,
+}
+
+/// Writes `objects` as `.obj` or `.stl`, whichever `path` ends in. Of the options only `scale`
+/// and `center_base` apply; the rest belong to `.glb`.
+pub fn export_plain(objects: &[&SceneObject], path: &Path, options: &GltfOptions) -> Result<PlainExport, String> {
+    if !(options.scale.is_finite() && options.scale > 0.0) {
+        return Err("Scale must be a positive number".into());
+    }
+    let corners = |placement: Mat4| {
+        objects.iter().flat_map(move |obj| {
+            let matrix = placement * obj.transform.matrix();
+            obj.mesh.faces.iter().filter(|f| f.len() >= 3).flatten()
+                .map(move |&vi| matrix.transform_point3(obj.mesh.positions[vi]))
+        })
+    };
+    let bounds = |placement: Mat4| {
+        corners(placement).fold(None, |b: Option<(Vec3, Vec3)>, p| {
+            Some(b.map_or((p, p), |(min, max)| (min.min(p), max.max(p))))
+        })
+    };
+    let mut placement = Mat4::from_scale(Vec3::splat(options.scale));
+    let (min, max) = bounds(placement).ok_or("There is no geometry to export")?;
+    if options.center_base {
+        let base = Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5);
+        placement = Mat4::from_translation(-base) * placement;
+    }
+
+    let stl = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    let bytes = if stl { stl_bytes(objects, placement)? } else { obj_text(objects, placement).into_bytes() };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    crate::project::atomic_write(path, &bytes, false)?;
+
+    let mut warnings = Vec::new();
+    let count = |lost: fn(&SceneObject) -> bool| objects.iter().filter(|o| lost(o)).count();
+    let (layered, patterned) =
+        (count(|o| !o.textures.is_empty()), count(|o| o.pattern != ProceduralPattern::None));
+    if !stl && layered + patterned > 0 {
+        warnings.push(format!(
+            "OBJ keeps part and painted colours only: {layered} part(s) lose image layers and {patterned} part(s) a procedural pattern. A .glb with bake_texture keeps image layers."
+        ));
+    }
+    Ok(PlainExport {
+        parts: objects.iter().filter(|o| o.mesh.faces.iter().any(|f| f.len() >= 3)).count(),
+        triangles: objects.iter().flat_map(|o| o.mesh.faces.iter()).map(|f| f.len().saturating_sub(2)).sum(),
+        size: (max - min).to_array(),
+        warnings,
+    })
+}
+
+/// Every part as an `o` block with its colours as the viewport shows them (vertex colour times
+/// part colour) after each vertex, and its normals.
+fn obj_text(objects: &[&SceneObject], placement: Mat4) -> String {
     let mut out = String::from("# Exported by Rust 3D Modeler\n");
     let mut v_offset = 1usize;
     let mut vn_offset = 1usize;
 
-    for obj in &scene.objects {
-        if !obj.visible {
-            continue;
-        }
-        out.push_str(&format!("\no {}\n", obj.name.replace(' ', "_")));
-        let model = obj.transform.matrix();
+    for obj in objects {
+        let name = obj.name.split_whitespace().collect::<Vec<_>>().join("_");
+        out.push_str(&format!("\no {name}\n"));
+        let model = placement * obj.transform.matrix();
         let normal_mat = model.inverse().transpose();
+        // A mirrored part needs its faces turned to stay outward-facing.
+        let mirrored = model.determinant() < 0.0;
 
+        let color = |i: usize| {
+            let c = obj.mesh.colors.get(i).copied().unwrap_or([1.0; 3]);
+            [0, 1, 2].map(|k| c[k] * obj.color[k])
+        };
+        let colored = (0..obj.mesh.positions.len())
+            .any(|i| color(i).iter().any(|c| (c - 1.0).abs() > 1e-4));
         for (i, &p) in obj.mesh.positions.iter().enumerate() {
             let wp = model.transform_point3(p);
-            if let Some(&c) = obj.mesh.colors.get(i) {
-                if (c[0] - 1.0).abs() > 1e-4
-                    || (c[1] - 1.0).abs() > 1e-4
-                    || (c[2] - 1.0).abs() > 1e-4
-                {
-                    out.push_str(&format!(
-                        "v {:.6} {:.6} {:.6} {:.4} {:.4} {:.4}\n",
-                        wp.x, wp.y, wp.z, c[0], c[1], c[2]
-                    ));
-                    continue;
-                }
+            out.push_str(&format!("v {:.6} {:.6} {:.6}", wp.x, wp.y, wp.z));
+            if colored {
+                let [r, g, b] = color(i);
+                out.push_str(&format!(" {r:.4} {g:.4} {b:.4}"));
             }
-            out.push_str(&format!("v {:.6} {:.6} {:.6}\n", wp.x, wp.y, wp.z));
+            out.push('\n');
         }
 
         // Normals as shown: per corner, each different one written once.
@@ -54,7 +114,9 @@ pub fn export_obj_string(scene: &Scene) -> String {
             faces.push('f');
             // Most programs split a face from its first corner, so begin where the app does.
             let start = obj.mesh.bent_fan_start(face).unwrap_or(0);
-            for (corner, &vi) in face.iter().enumerate().cycle().skip(start).take(face.len()) {
+            for step in 0..face.len() {
+                let step = if mirrored { face.len() - step } else { step };
+                let corner = (start + step) % face.len();
                 let n = corner_normals.as_ref().map_or_else(|| obj.mesh.face_normal(fi), |n| n[slot + corner]);
                 let normal = *written.entry(n.to_array().map(f32::to_bits)).or_insert_with(|| {
                     let wn = normal_mat.transform_vector3(n).normalize_or_zero();
@@ -62,7 +124,7 @@ pub fn export_obj_string(scene: &Scene) -> String {
                     vn_offset += 1;
                     vn_offset - 1
                 });
-                faces.push_str(&format!(" {}//{}", vi + v_offset, normal));
+                faces.push_str(&format!(" {}//{}", face[corner] + v_offset, normal));
             }
             faces.push('\n');
         }
@@ -74,10 +136,36 @@ pub fn export_obj_string(scene: &Scene) -> String {
     out
 }
 
-pub fn export_obj_file(scene: &Scene, path: &Path) -> Result<(), String> {
-    let content = export_obj_string(scene);
-    fs::write(path, content).map_err(|e| format!("Failed to write OBJ: {e}"))
+fn stl_bytes(objects: &[&SceneObject], placement: Mat4) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; 84];
+    let title = b"Binary STL exported by Rust 3D Modeler";
+    out[..title.len()].copy_from_slice(title);
+    let mut count = 0u32;
+    for obj in objects {
+        let model = placement * obj.transform.matrix();
+        let mirrored = model.determinant() < 0.0;
+        for face in obj.mesh.faces.iter().filter(|f| f.len() >= 3) {
+            for corners in obj.mesh.face_triangles(face) {
+                let [p0, mut p1, mut p2] = corners.map(|c| model.transform_point3(obj.mesh.positions[face[c]]));
+                if mirrored {
+                    std::mem::swap(&mut p1, &mut p2);
+                }
+                let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                for value in [n, p0, p1, p2].iter().flat_map(|v| v.to_array()) {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                out.extend_from_slice(&0u16.to_le_bytes());
+                count = count.checked_add(1).ok_or("Too many triangles for an STL file")?;
+            }
+        }
+    }
+    out[80..84].copy_from_slice(&count.to_le_bytes());
+    Ok(out)
 }
+
+// =============================================================================
+// WAVEFRONT OBJ IMPORT
+// =============================================================================
 
 pub fn import_obj_str(content: &str) -> Result<Mesh, String> {
     let mut positions = Vec::new();
@@ -147,56 +235,8 @@ pub fn import_obj_file(path: &Path) -> Result<Mesh, String> {
 }
 
 // =============================================================================
-// STL IMPORT / EXPORT (BINARY & ASCII)
+// STL IMPORT (BINARY & ASCII)
 // =============================================================================
-
-pub fn export_stl_file(scene: &Scene, path: &Path) -> Result<(), String> {
-    let mut tris: Vec<([f32; 3], [Vec3; 3])> = Vec::new();
-
-    for obj in &scene.objects {
-        if !obj.visible {
-            continue;
-        }
-        let model = obj.transform.matrix();
-        for face in &obj.mesh.faces {
-            if face.len() < 3 {
-                continue;
-            }
-            for corners in obj.mesh.face_triangles(face) {
-                let [p0, p1, p2] = corners.map(|c| model.transform_point3(obj.mesh.positions[face[c]]));
-                let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-                tris.push((n.to_array(), [p0, p1, p2]));
-            }
-        }
-    }
-
-    let mut file =
-        fs::File::create(path).map_err(|e| format!("Failed to create STL file: {e}"))?;
-    let mut header = [0u8; 80];
-    let title = b"Binary STL exported by Rust 3D Modeler";
-    header[..title.len()].copy_from_slice(title);
-    file.write_all(&header)
-        .map_err(|e| format!("Failed to write STL header: {e}"))?;
-
-    let count = tris.len() as u32;
-    file.write_all(&count.to_le_bytes())
-        .map_err(|e| format!("Failed to write STL count: {e}"))?;
-
-    for (n, verts) in tris {
-        for c in n {
-            file.write_all(&c.to_le_bytes()).map_err(|e| e.to_string())?;
-        }
-        for v in verts {
-            for c in v.to_array() {
-                file.write_all(&c.to_le_bytes()).map_err(|e| e.to_string())?;
-            }
-        }
-        file.write_all(&0u16.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(())
-}
 
 pub fn import_stl_file(path: &Path) -> Result<Mesh, String> {
     let bytes = fs::read(path).map_err(|e| format!("Failed to read STL: {e}"))?;
@@ -292,19 +332,13 @@ fn parse_ascii_stl(text: &str) -> Result<Mesh, String> {
 }
 
 // =============================================================================
-// GLTF 2.0 BINARY (.GLB) IMPORT / EXPORT
+// GLTF 2.0 BINARY (.GLB) IMPORT
 // =============================================================================
-
-/// Exports the visible parts as a binary glTF with named nodes, materials and colours.
-pub fn export_glb_file(scene: &Scene, path: &Path) -> Result<(), String> {
-    let parts: Vec<&crate::scene::SceneObject> = scene.objects.iter().filter(|o| o.visible).collect();
-    crate::gltf::export_glb(&parts, path, &crate::gltf::GltfOptions::default()).map(|_| ())
-}
 
 /// Reads every mesh of a binary glTF into one mesh, applying node transforms and keeping
 /// vertex colours. Godot collision-hint nodes (`-colonly`, `-convcolonly`) are skipped.
 pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
-    use glam::{Mat4, Quat};
+    use glam::Quat;
     use serde_json::Value;
     let data = fs::read(path).map_err(|e| format!("Failed to read GLB: {e}"))?;
     if data.len() < 20 {
@@ -527,6 +561,11 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Scene;
+
+    fn parts(scene: &Scene) -> Vec<&SceneObject> {
+        scene.objects.iter().collect()
+    }
 
     #[test]
     fn obj_normals_match_the_viewport_and_round_trip() {
@@ -534,7 +573,7 @@ mod tests {
         scene.add_mesh_object("Smooth", Mesh::cube(1.0), [1.0; 3]);
         scene.add_mesh_object("Flat", Mesh::cube(1.0), [1.0; 3]);
         scene.objects[1].flat_shading = true;
-        let text = export_obj_string(&scene);
+        let text = obj_text(&parts(&scene), Mat4::IDENTITY);
         let normals: Vec<Vec3> = text
             .lines()
             .filter_map(|l| l.strip_prefix("vn "))
@@ -554,5 +593,59 @@ mod tests {
         }
         assert_eq!(faces, 12);
         assert_eq!(import_obj_str(&text).unwrap().faces.len(), 12);
+    }
+
+    /// Mirrored parts came out inside out, and parts lost the colour they have in the viewport.
+    #[test]
+    fn exports_face_outwards_and_carry_the_part_colour() {
+        let mut scene = Scene::empty();
+        for (name, x) in [("Plain", 1.0), ("Mirrored", -1.0)] {
+            // A box with one corner pulled out has bent faces, which split along one diagonal.
+            let mut mesh = Mesh::cube(1.0);
+            mesh.positions[2] += Vec3::splat(0.4);
+            let i = scene.add_mesh_object(name, mesh, [0.5, 0.25, 1.0]);
+            scene.objects[i].transform.scale = Vec3::new(x, 2.0, 1.0);
+        }
+        scene.objects[1].mesh.colors[0] = [0.5, 1.0, 0.0];
+        let volumes: Vec<f32> = parts(&scene).iter().map(|part| {
+            let obj = import_obj_str(&obj_text(&[part], Mat4::IDENTITY)).unwrap();
+            assert!((Vec3::from(obj.colors[1]) - Vec3::new(0.5, 0.25, 1.0)).length() < 1e-3);
+            let bytes = stl_bytes(&[part], Mat4::IDENTITY).unwrap();
+            let stl = parse_binary_stl(&bytes[84..], (bytes.len() - 84) / 50).unwrap();
+            // As other programs read a file: every face split from its first corner.
+            let volume = |mesh: &Mesh| -> f32 {
+                let fan = |f: &Vec<usize>| (2..f.len()).map(|i| [f[0], f[i - 1], f[i]]).collect::<Vec<_>>();
+                mesh.faces.iter().flat_map(fan)
+                    .map(|t| t.map(|v| mesh.positions[v]))
+                    .map(|[a, b, c]| a.dot(b.cross(c)) / 6.0)
+                    .sum()
+            };
+            let (a, b) = (volume(&obj), volume(&stl));
+            assert!((a - b).abs() < 1e-3, "{}: .obj {a}, .stl {b}", part.name);
+            a
+        }).collect();
+        assert!(volumes[0] > 2.0 && (volumes[0] - volumes[1]).abs() < 1e-3, "{volumes:?}");
+        let painted = import_obj_str(&obj_text(&[&scene.objects[1]], Mat4::IDENTITY)).unwrap();
+        assert_eq!(painted.colors[0], [0.25, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn plain_exports_follow_scale_and_origin() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Box", Mesh::cube(1.0), [1.0; 3]);
+        scene.objects[0].transform.translation = Vec3::new(5.0, 3.0, -2.0);
+        let folder = std::env::temp_dir().join(format!("rust_modeler_plain_{}", std::process::id()));
+        let options = GltfOptions { scale: 10.0, center_base: true, ..Default::default() };
+        for name in ["made/for/it/box.obj", "box.STL"] {
+            let path = folder.join(name);
+            let report = export_plain(&parts(&scene), &path, &options).unwrap();
+            assert_eq!((report.parts, report.triangles, report.size), (1, 12, [10.0; 3]));
+            let back = if name.ends_with("obj") { import_obj_file(&path) } else { import_stl_file(&path) };
+            let (min, max) = back.unwrap().bounds();
+            assert!((min - Vec3::new(-5.0, 0.0, -5.0)).length() < 1e-4, "{name}: {min}");
+            assert!((max - Vec3::new(5.0, 10.0, 5.0)).length() < 1e-4, "{name}: {max}");
+        }
+        assert!(export_plain(&[], &folder.join("empty.obj"), &options).is_err());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
