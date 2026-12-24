@@ -823,6 +823,25 @@ fn face_paths_inversion_similarity_and_region_names() {
     assert_eq!(c.targets[0].label, "north wall");
 }
 
+/// These once left an empty part or did nothing, and still counted as done.
+#[test]
+fn mesh_edits_that_cannot_work_are_refused() {
+    let mut h = Editor::new();
+    let id = h.call("add_primitive", json!({"shape": "cube", "size": 1.0, "name": "Block"})).data["object_id"].clone();
+    for (args, reason) in [
+        (json!({"operation": "extrude", "select_faces": [0, 1, 2, 3, 4, 5]}), "no open border"),
+        (json!({"operation": "bevel", "select_faces": [0], "width": 5.0}), "up to 0.49 fits"),
+        (json!({"operation": "weld", "tolerance": 3.0}), "leave nothing"),
+    ] {
+        let mut args = args;
+        args["object_id"] = id.clone();
+        let refused = h.call("edit_mesh", args);
+        assert!(!refused.ok && refused.message.contains(reason), "{}", refused.message);
+    }
+    let block = h.scene.objects.last().unwrap();
+    assert_eq!((block.mesh.faces.len(), block.mesh.positions.len()), (6, 8));
+}
+
 #[test]
 fn agent_tools_build_query_select_and_verify() {
     let mut e = Editor::new();

@@ -396,8 +396,14 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
         "bridge" => ops::bridge_selected(mesh).map(|n| format!("bridged with {n} quads")),
         "fill_holes" | "fill" => Ok(format!("filled {} hole(s)", ops::fill_holes(mesh))),
         "weld" | "merge_vertices" => {
-            let removed = ops::weld(mesh, f32_arg(args, "tolerance", 1e-4));
-            Ok(format!("merged {removed} duplicate vertices"))
+            let tolerance = f32_arg(args, "tolerance", 1e-4);
+            let had_faces = !mesh.faces.is_empty();
+            let removed = ops::weld(mesh, tolerance);
+            if had_faces && mesh.faces.is_empty() {
+                Err(format!("A weld tolerance of {tolerance} is larger than the part and would leave nothing of it"))
+            } else {
+                Ok(format!("merged {removed} duplicate vertices"))
+            }
         }
         "flip_normals" => {
             let selected = mesh.selected_faces.clone();
