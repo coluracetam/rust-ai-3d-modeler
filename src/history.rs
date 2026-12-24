@@ -1,4 +1,5 @@
 use crate::scene::Scene;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug)]
@@ -8,10 +9,11 @@ pub struct HistoryEntry {
     pub scene_snapshot: Scene,
 }
 
+/// Entries never change once recorded, so copies of the history share them.
 #[derive(Clone)]
 pub struct UndoHistory {
-    pub undo_stack: Vec<HistoryEntry>,
-    pub redo_stack: Vec<HistoryEntry>,
+    pub undo_stack: Vec<Arc<HistoryEntry>>,
+    pub redo_stack: Vec<Arc<HistoryEntry>>,
     pub max_entries: usize,
 }
 
@@ -38,23 +40,23 @@ impl UndoHistory {
         if self.undo_stack.len() >= self.max_entries {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(HistoryEntry {
+        self.undo_stack.push(Arc::new(HistoryEntry {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             label: label.into(),
             scene_snapshot: current_scene.clone(),
-        });
+        }));
         self.redo_stack.clear();
         trim_memory(&mut self.undo_stack);
     }
 
     pub fn undo(&mut self, current_scene: &mut Scene) -> Option<String> {
-        let entry = self.undo_stack.pop()?;
+        let entry = Arc::unwrap_or_clone(self.undo_stack.pop()?);
         let action_label = entry.label.clone();
-        self.redo_stack.push(HistoryEntry {
+        self.redo_stack.push(Arc::new(HistoryEntry {
             id: entry.id,
             label: action_label.clone(),
             scene_snapshot: current_scene.clone(),
-        });
+        }));
         restore(current_scene, entry.scene_snapshot);
         trim_memory(&mut self.undo_stack);
         trim_memory(&mut self.redo_stack);
@@ -62,13 +64,13 @@ impl UndoHistory {
     }
 
     pub fn redo(&mut self, current_scene: &mut Scene) -> Option<String> {
-        let entry = self.redo_stack.pop()?;
+        let entry = Arc::unwrap_or_clone(self.redo_stack.pop()?);
         let action_label = entry.label.clone();
-        self.undo_stack.push(HistoryEntry {
+        self.undo_stack.push(Arc::new(HistoryEntry {
             id: entry.id,
             label: action_label.clone(),
             scene_snapshot: current_scene.clone(),
-        });
+        }));
         restore(current_scene, entry.scene_snapshot);
         trim_memory(&mut self.undo_stack);
         trim_memory(&mut self.redo_stack);
@@ -138,7 +140,7 @@ fn restore(current: &mut Scene, mut restored: Scene) {
 }
 
 // Snapshot histories include voxel grids and revision geometry; bound retained memory too.
-fn trim_memory(stack: &mut Vec<HistoryEntry>) {
+fn trim_memory(stack: &mut Vec<Arc<HistoryEntry>>) {
     fn objects_size(objects: &[crate::scene::SceneObject]) -> usize {
         objects
             .iter()

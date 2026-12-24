@@ -332,16 +332,33 @@ pub fn execute_ipc_command(
     show_grid: &mut bool,
 ) -> IpcResponse {
     let start = std::time::Instant::now();
-    let response = dispatch(
-        req,
-        scene,
-        camera,
-        history,
-        ui_state,
-        shading,
-        show_wireframe,
-        show_grid,
-    );
+    // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
+    let before = (is_geometry_tool(&req.tool) || req.tool == "batch")
+        .then(|| (scene.clone(), history.clone()));
+    let mut response = match crate::tool_check::check(&req.tool, &req.args, scene) {
+        Ok(()) => dispatch(
+            req,
+            scene,
+            camera,
+            history,
+            ui_state,
+            shading,
+            show_wireframe,
+            show_grid,
+        ),
+        Err(e) => IpcResponse::error(e),
+    };
+    if let Some((scene_before, history_before)) = before {
+        if response.ok
+            && let Err(e) = check_changed_parts(scene, &scene_before)
+        {
+            response = IpcResponse::error(e);
+        }
+        if !response.ok {
+            *scene = scene_before;
+            *history = history_before;
+        }
+    }
     if !is_read_only(&req.tool) {
         // Some commands replace meshes or edit them without bumping their versions.
         ui_state.target_sections = None;
@@ -363,6 +380,39 @@ pub fn execute_ipc_command(
         ui_state.last_error = Some(response.message.clone());
     }
     response
+}
+
+/// Refuses a result that could be saved but not opened again. Parts whose geometry is still the
+/// one in `before` are only checked for their placement, so this stays cheap in long batches.
+fn check_changed_parts(scene: &Scene, before: &Scene) -> Result<(), String> {
+    scene.objects.iter().try_for_each(|o| o.check_placement())?;
+    let known: std::collections::HashMap<_, _> =
+        before.objects.iter().map(|o| (o.id, o.mesh.geometry_stamp())).collect();
+    let changed = |o: &&crate::scene::SceneObject| known.get(&o.id) != Some(&o.mesh.geometry_stamp());
+    let mut edited = Scene::empty();
+    edited.objects = scene.objects.iter().filter(changed).cloned().collect();
+    edited.validate()
+}
+
+/// The `shading`, `wireframe_overlay` and `show_grid` arguments, or what is set now.
+fn view_args(
+    args: &Value,
+    shading: ViewportShading,
+    wireframe: bool,
+    grid: bool,
+) -> Result<(ViewportShading, bool, bool), String> {
+    let shading = match args["shading"].as_str().map(|s| s.trim().to_lowercase()).as_deref() {
+        None => shading,
+        Some("lit" | "studio") => ViewportShading::StudioLit,
+        Some("clay" | "sculpt") => ViewportShading::SculptClay,
+        Some("wire" | "wireframe") => ViewportShading::WireframeOnly,
+        Some(other) => return Err(format!("Unknown shading '{other}'. Use lit, clay or wireframe.")),
+    };
+    Ok((
+        shading,
+        args["wireframe_overlay"].as_bool().unwrap_or(wireframe),
+        args["show_grid"].as_bool().unwrap_or(grid),
+    ))
 }
 
 /// Executes an MCP tool command against the scene and state.
@@ -903,6 +953,9 @@ fn dispatch(
             if !offset.is_finite() || !rot.is_finite() || !(step_scale.is_finite() && step_scale > 0.0) {
                 return IpcResponse::error("Array offset, rotation and scale must be finite");
             }
+            if merge && scene.objects[idx].mesh.faces.len() * count > 3_000_000 {
+                return IpcResponse::error("That array would have more than 3,000,000 faces; lower count or decimate the part");
+            }
             history.record("MCP: Array", scene);
             let step = crate::modeling::array_step(offset, rot, step_scale);
             let mut ids = vec![scene.objects[idx].id];
@@ -1117,7 +1170,10 @@ fn dispatch(
                 obj.flat_shading = flat;
             }
             if let Some(pat_str) = args.get("pattern").and_then(|v| v.as_str()) {
-                obj.pattern = ProceduralPattern::from_name(pat_str);
+                obj.pattern = match ProceduralPattern::parse(pat_str) {
+                    Ok(pattern) => pattern,
+                    Err(e) => return IpcResponse::error(e),
+                };
             }
             if !args["secondary_color"].is_null() {
                 obj.secondary_color = parse_color(&args["secondary_color"], obj.secondary_color);
@@ -1130,6 +1186,10 @@ fn dispatch(
             }
             if let Some(em_s) = args.get("emission_strength").and_then(|v| v.as_f64()) {
                 obj.emission_strength = (em_s as f32).clamp(0.0, 5.0);
+            }
+
+            if args["reset_vertex_colors"].as_bool().unwrap_or(false) {
+                obj.mesh.reset_vertex_colors([1.0; 3]);
             }
 
             if args
@@ -1463,7 +1523,11 @@ fn dispatch(
                 "grab" => SculptBrush::Grab,
                 "pinch" => SculptBrush::Pinch,
                 "crease" => SculptBrush::Crease,
-                _ => SculptBrush::Draw,
+                other => {
+                    return IpcResponse::error(format!(
+                        "Unknown brush '{other}'. Use draw, inflate, smooth, flatten, grab, pinch or crease."
+                    ));
+                }
             };
 
             let settings = SculptSettings {
@@ -1576,7 +1640,11 @@ fn dispatch(
                 "subtract_box" | "carve_box" => VoxelBrushOp::SubtractBox,
                 "smooth" | "smooth_field" => VoxelBrushOp::SmoothField,
                 "paint" | "paint_color" => VoxelBrushOp::PaintColor,
-                _ => VoxelBrushOp::AddSphere,
+                other => {
+                    return IpcResponse::error(format!(
+                        "Unknown voxel_brush operation '{other}'. Use add_sphere, subtract_sphere, add_box, subtract_box, smooth_field or paint_color."
+                    ));
+                }
             };
 
             let center = parse_vec3(&args["center"], Vec3::ZERO);
@@ -1594,10 +1662,14 @@ fn dispatch(
             let mut complete = true;
             if let Some(grid) = &mut obj.voxel_grid {
                 if let Some(mode_str) = args.get("meshing_mode").and_then(|v| v.as_str()) {
-                    grid.meshing_mode = if mode_str.eq_ignore_ascii_case("blocky") {
-                        VoxelMeshingMode::BlockyVoxels
-                    } else {
-                        VoxelMeshingMode::SmoothSurfaceNets
+                    grid.meshing_mode = match mode_str.trim().to_lowercase().as_str() {
+                        "smooth" => VoxelMeshingMode::SmoothSurfaceNets,
+                        "blocky" => VoxelMeshingMode::BlockyVoxels,
+                        other => {
+                            return IpcResponse::error(format!(
+                                "Unknown meshing_mode '{other}'. Use smooth or blocky."
+                            ));
+                        }
                     };
                 }
                 if let Some(centers) = args.get("centers").and_then(|v| v.as_array()) {
@@ -1668,6 +1740,31 @@ fn dispatch(
         }
 
         "set_camera_and_viewport" => {
+            // Read every option first, so a wrong one leaves the view as it is.
+            let view = match view_args(args, *shading, *show_wireframe, *show_grid) {
+                Ok(view) => view,
+                Err(e) => return IpcResponse::error(e),
+            };
+            let preset = args["preset"].as_str().map(|s| s.trim().to_lowercase());
+            if let Some(other) =
+                preset.as_deref().filter(|p| !matches!(*p, "front" | "right" | "top"))
+            {
+                return IpcResponse::error(format!("Unknown preset '{other}'. Use front, right or top."));
+            }
+            let mode = match args["mode"].as_str().map(|s| s.trim().to_lowercase()).as_deref() {
+                None => scene.mode,
+                Some("object") => InteractionMode::Object,
+                Some("edit" | "edit_mesh" | "face") => InteractionMode::EditMesh(EditElementMode::Face),
+                Some("vertex") => InteractionMode::EditMesh(EditElementMode::Vertex),
+                Some("edge") => InteractionMode::EditMesh(EditElementMode::Edge),
+                Some("sculpt") => InteractionMode::Sculpt,
+                Some("voxel") => InteractionMode::Voxel,
+                Some(other) => {
+                    return IpcResponse::error(format!(
+                        "Unknown mode '{other}'. Use object, edit_mesh, sculpt or voxel."
+                    ));
+                }
+            };
             if !args["target"].is_null() {
                 camera.target = parse_vec3(&args["target"], camera.target);
             }
@@ -1696,41 +1793,14 @@ fn dispatch(
                 let look_at = parse_vec3(&args["look_at"], camera.target);
                 camera.look_from(camera.eye(), look_at);
             }
-            if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
-                match preset.to_lowercase().as_str() {
-                    "front" => camera.set_view_front(),
-                    "right" => camera.set_view_right(),
-                    "top" => camera.set_view_top(),
-                    _ => {}
-                }
+            match preset.as_deref() {
+                Some("front") => camera.set_view_front(),
+                Some("right") => camera.set_view_right(),
+                Some("top") => camera.set_view_top(),
+                _ => {}
             }
-            if let Some(sh) = args.get("shading").and_then(|v| v.as_str()) {
-                match sh.to_lowercase().as_str() {
-                    "lit" | "studio" => *shading = ViewportShading::StudioLit,
-                    "clay" | "sculpt" => *shading = ViewportShading::SculptClay,
-                    "wire" | "wireframe" => *shading = ViewportShading::WireframeOnly,
-                    _ => {}
-                }
-            }
-            if let Some(wf) = args.get("wireframe_overlay").and_then(|v| v.as_bool()) {
-                *show_wireframe = wf;
-            }
-            if let Some(gr) = args.get("show_grid").and_then(|v| v.as_bool()) {
-                *show_grid = gr;
-            }
-            if let Some(mode_str) = args.get("mode").and_then(|v| v.as_str()) {
-                scene.mode = match mode_str.to_lowercase().as_str() {
-                    "object" => InteractionMode::Object,
-                    "edit" | "edit_mesh" | "face" => {
-                        InteractionMode::EditMesh(EditElementMode::Face)
-                    }
-                    "vertex" => InteractionMode::EditMesh(EditElementMode::Vertex),
-                    "edge" => InteractionMode::EditMesh(EditElementMode::Edge),
-                    "sculpt" => InteractionMode::Sculpt,
-                    "voxel" => InteractionMode::Voxel,
-                    _ => scene.mode,
-                };
-            }
+            (*shading, *show_wireframe, *show_grid) = view;
+            scene.mode = mode;
 
             IpcResponse::success(
                 "Updated camera and viewport settings",
@@ -1960,13 +2030,17 @@ fn dispatch(
                 snap_cam.pitch = (pitch as f32).to_radians().clamp(-max_p, max_p);
             }
 
+            let (shading, wireframe, grid) = match view_args(args, *shading, *show_wireframe, *show_grid) {
+                Ok(view) => view,
+                Err(e) => return IpcResponse::error(e),
+            };
             let path = Path::new(path_str);
             match render_scene_headless_to_png(
                 &snap_cam,
                 scene,
-                *shading,
-                *show_wireframe,
-                *show_grid,
+                shading,
+                wireframe,
+                grid,
                 width,
                 height,
                 path,
@@ -2313,6 +2387,6 @@ fn dispatch(
             show_grid,
         )
         .or_else(|| crate::library::dispatch(req, scene, history, ui_state))
-        .unwrap_or_else(|| IpcResponse::error(format!("Unknown MCP tool '{other}'"))),
+        .unwrap_or_else(|| IpcResponse::error(crate::tool_check::unknown_tool(other))),
     }
 }

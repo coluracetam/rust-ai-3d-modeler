@@ -1047,8 +1047,11 @@ fn voxel_tools_keep_the_part_they_are_used_on() {
     // A part without an inside is refused, and the refusal is not an undo step.
     let sheet = h.call("add_primitive", json!({"shape": "plane", "size": 1.0, "name": "Sheet"})).data["object_id"].as_u64().unwrap();
     let before = h.scene.objects.iter().find(|o| o.id == sheet).unwrap().mesh.faces.len();
-    for tool in ["voxel_remesh", "voxel_brush"] {
-        let refused = h.call(tool, json!({"object_id": sheet, "operation": "add_sphere"}));
+    for (tool, args) in [
+        ("voxel_remesh", json!({"object_id": sheet})),
+        ("voxel_brush", json!({"object_id": sheet, "operation": "add_sphere"})),
+    ] {
+        let refused = h.call(tool, args);
         assert!(!refused.ok && refused.message.contains("fill_holes"), "{}", refused.message);
     }
     assert_eq!(h.scene.objects.iter().find(|o| o.id == sheet).unwrap().mesh.faces.len(), before);

@@ -106,8 +106,9 @@ impl ProceduralPattern {
         }
     }
 
-    pub fn from_name(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s.trim().to_lowercase().as_str() {
+            "" | "none" | "solid" | "plain" => ProceduralPattern::None,
             "checker" | "tiles" | "checkerboard" => ProceduralPattern::Checker,
             "brick" | "bricks" | "masonry" => ProceduralPattern::Bricks,
             "stone" | "stone_blocks" | "ashlar" | "cobble" => ProceduralPattern::StoneBlocks,
@@ -115,8 +116,12 @@ impl ProceduralPattern {
             "marble" | "marble_veins" | "veins" => ProceduralPattern::MarbleVeins,
             "hex" | "hex_grid" | "hexagon" => ProceduralPattern::HexGrid,
             "rune" | "circuit" | "rune_circuit" | "tech" => ProceduralPattern::RuneCircuit,
-            _ => ProceduralPattern::None,
-        }
+            other => {
+                return Err(format!(
+                    "Unknown pattern '{other}'. Use none, checker, bricks, stone_blocks, wood_grain, marble, hex_grid or rune_circuit."
+                ));
+            }
+        })
     }
 
     pub fn all() -> &'static [ProceduralPattern] {
@@ -169,7 +174,27 @@ pub struct SceneObject {
     pub textures: Vec<crate::texture::TextureLayer>,
 }
 
+/// Smallest scale a part can have on an axis; below it the part cannot be placed or picked.
+const MIN_SCALE: f32 = 1e-8;
+/// What a scale of 0 becomes when an older file is opened: thin enough to look flat.
+const FLAT_SCALE: f32 = 0.001;
+
 impl SceneObject {
+    /// Whether the position, rotation and scale can be saved and opened again.
+    pub fn check_placement(&self) -> Result<(), String> {
+        let t = &self.transform;
+        if !t.rotation_deg.is_finite() || !t.translation.is_finite() || !t.scale.is_finite() {
+            return Err(format!("The position, rotation or scale of '{}' is not a finite number", self.name));
+        }
+        if t.scale.abs().min_element() < MIN_SCALE {
+            return Err(format!(
+                "The scale of '{}' is 0 on an axis, which leaves no shape. Use a small value such as {FLAT_SCALE} to flatten it",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new_mesh(id: u64, name: impl Into<String>, mesh: Mesh, color: [f32; 3]) -> Self {
         Self {
             id,
@@ -569,7 +594,23 @@ impl Scene {
         }
     }
 
+    /// Older versions saved parts scaled to nothing on an axis and then refused to open the file.
+    fn unflatten_parts(&mut self) {
+        let revisions = self.revisions.iter_mut();
+        let snapshots = revisions.flat_map(|r| std::iter::once(&mut r.before).chain(r.after.as_mut()));
+        for o in std::iter::once(&mut self.objects).chain(snapshots).flatten() {
+            let scale = &mut o.transform.scale;
+            for axis in 0..3 {
+                if scale[axis].abs() < MIN_SCALE {
+                    scale[axis] = FLAT_SCALE;
+                }
+            }
+        }
+    }
+
+    /// Checks a scene read from a file and repairs what can be repaired.
     pub fn validate(&mut self) -> Result<(), String> {
+        self.unflatten_parts();
         fn check(objects: &[SceneObject]) -> Result<(), String> {
             let mut ids = std::collections::HashSet::new();
             for o in objects {

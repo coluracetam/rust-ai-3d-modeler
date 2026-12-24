@@ -704,7 +704,14 @@ pub fn dispatch(
         "select_faces" => {
             let (additive, subtract) = tri!(selection_op(args));
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("indices").to_lowercase();
-            let world = args.get("space").and_then(|v| v.as_str()).unwrap_or("world") != "local";
+            let world = match args["space"].as_str().map(|s| s.trim().to_lowercase()).as_deref() {
+                None | Some("world") => true,
+                Some("local") => false,
+                Some(other) => {
+                    return Some(IpcResponse::error(format!("Unknown space '{other}'. Use world or local.")));
+                }
+            };
+            let similar_by = tri!(SimilarBy::parse(args["by"].as_str().unwrap_or("normal")));
             let has_object = args.get("object_id").is_some() || args.get("name").is_some();
             // A world box without an object selects across every visible part.
             if mode == "box" && !has_object {
@@ -794,11 +801,13 @@ pub fn dispatch(
                     (0..count).filter(|&f| obj.mesh.face_normal(f).dot(local) >= min_dot).collect()
                 }
                 "similar" => {
-                    let by = tri!(SimilarBy::parse(args.get("by").and_then(|v| v.as_str()).unwrap_or("normal")));
                     if obj.mesh.selected_faces.is_empty() {
                         return Some(IpcResponse::error("mode=similar compares against the current selection; select a face first"));
                     }
-                    obj.mesh.compute_similar(by, f32_arg(args, "tolerance", by.default_tolerance()))
+                    obj.mesh.compute_similar(
+                        similar_by,
+                        f32_arg(args, "tolerance", similar_by.default_tolerance()),
+                    )
                 }
                 "path" => {
                     let (Some(from), Some(to)) = (
@@ -1339,7 +1348,14 @@ pub fn dispatch(
                 return Some(IpcResponse::error("Give image_path (a PNG file) or text"));
             };
             // "contain" keeps the picture's proportions, centred in the rectangle.
-            if args["fit"].as_str() == Some("contain") {
+            let contain = match args["fit"].as_str().map(|s| s.trim().to_lowercase()).as_deref() {
+                None | Some("stretch") => false,
+                Some("contain") => true,
+                Some(other) => {
+                    return Some(IpcResponse::error(format!("Unknown fit '{other}'. Use stretch or contain.")));
+                }
+            };
+            if contain {
                 let (image_aspect, rect_aspect) = (image.width as f32 / image.height as f32, width / height);
                 if image_aspect > rect_aspect {
                     let keep = rect_aspect / image_aspect;
@@ -1432,12 +1448,20 @@ pub fn dispatch(
                 }
             }
             let ran = results.len();
+            let stopped = failed > 0 && stop_on_error;
+            if stopped {
+                // `execute_ipc_command` takes the whole batch back; do not report parts that are gone.
+                for result in &mut results[..ran - 1] {
+                    result["undone"] = json!(true);
+                }
+            }
             let data = json!({"ran": ran, "requested": commands.len(), "failed": failed, "results": results});
-            if failed > 0 && stop_on_error {
+            if stopped {
                 let mut r = IpcResponse::error(format!(
-                    "Batch stopped at command {} of {}: {}",
+                    "Batch stopped at command {} of {}{}: {}",
                     ran,
                     commands.len(),
+                    if ran > 1 { " and undid the ones before it" } else { "" },
                     data["results"][ran - 1]["message"].as_str().unwrap_or("")
                 ));
                 r.data = data;
