@@ -100,6 +100,16 @@ impl<T> Shared<T> {
     pub fn generation(&self) -> u64 {
         self.1
     }
+
+    /// Use the storage of `other` when the contents are equal.
+    pub fn share_with(&mut self, other: &Self)
+    where
+        T: PartialEq,
+    {
+        if self == other {
+            *self = other.clone();
+        }
+    }
 }
 
 impl<T: Default> Default for Shared<T> {
@@ -191,8 +201,12 @@ fn de_vec3s<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<Vec3>>,
     crate::codec::vec3s::deserialize(d).map(Shared::new)
 }
 
-fn de_rgbs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<[f32; 3]>>, D::Error> {
+pub(crate) fn de_rgbs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<[f32; 3]>>, D::Error> {
     crate::codec::rgbs::deserialize(d).map(Shared::new)
+}
+
+pub(crate) fn de_f32s<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<f32>>, D::Error> {
+    crate::codec::f32s::deserialize(d).map(Shared::new)
 }
 
 fn de_faces<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<Vec<usize>>>, D::Error> {
