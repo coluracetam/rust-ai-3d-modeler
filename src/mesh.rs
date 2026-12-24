@@ -557,7 +557,7 @@ impl Mesh {
         (p1 - p0).cross(p2 - p0).normalize_or_zero()
     }
 
-    /// The triangles that stand for `face` wherever it is drawn, picked, measured or exported, as
+    /// The triangles that stand for `face` wherever it is drawn, picked, cut or exported, as
     /// places in `face`: a fan from its first corner, or from the second when `bent_fan_start`
     /// says so.
     pub fn face_triangles(&self, face: &[usize]) -> impl Iterator<Item = [usize; 3]> + use<> {

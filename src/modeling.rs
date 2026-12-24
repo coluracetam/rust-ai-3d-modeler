@@ -15,16 +15,19 @@ fn quantize(p: Vec3) -> QPt {
 }
 
 /// Signed volume of a closed mesh; negative means faces are wound inside-out.
+///
+/// A bent face counts as the average of its fans from every corner, not as the triangles it is
+/// drawn with: those lie further in on an inside-out mesh, where the two sides of a thin sheet
+/// would cross and hide the wrong winding.
 pub fn signed_volume(mesh: &Mesh) -> f32 {
     let mut v = 0.0;
-    for f in &mesh.faces {
+    for (fi, f) in mesh.faces.iter().enumerate() {
         if f.len() < 3 {
             continue;
         }
-        for corners in mesh.face_triangles(f) {
-            let [a, b, c] = corners.map(|c| mesh.positions[f[c]]);
-            v += a.dot(b.cross(c));
-        }
+        let corner = |i: usize| mesh.positions[f[i % f.len()]];
+        let around: Vec3 = (0..f.len()).map(|i| corner(i).cross(corner(i + 1))).sum();
+        v += mesh.face_center(fi).dot(around);
     }
     v / 6.0
 }
@@ -1260,6 +1263,48 @@ mod tests {
 
     fn approx(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn a_thin_bent_sheet_is_noticed_when_inside_out() {
+        const CELLS: usize = 4;
+        const THICKNESS: f32 = 0.002;
+        let row = CELLS + 1;
+        // Each cell bends by eight times the thickness.
+        let top = (0..row * row).map(|i| {
+            let [x, z] = [i / row, i % row].map(|k| k as f32 / CELLS as f32 - 0.5);
+            Vec3::new(x, 0.5 * x * z, z)
+        });
+        let mut positions: Vec<Vec3> = top.collect();
+        positions.extend(positions.clone().iter().map(|p| *p - Vec3::Y * THICKNESS));
+        let under = row * row;
+        let rim: Vec<usize> = (0..CELLS)
+            .map(|i| i * row)
+            .chain((0..CELLS).map(|j| CELLS * row + j))
+            .chain((1..=CELLS).rev().map(|i| i * row + CELLS))
+            .chain((1..=CELLS).rev())
+            .collect();
+        for turn in 0..4 {
+            let mut faces = Vec::new();
+            for a in (0..CELLS * CELLS).map(|i| (i / CELLS) * row + i % CELLS) {
+                let cell = [a, a + 1, a + row + 1, a + row];
+                let mut below: Vec<usize> = cell.iter().rev().map(|v| v + under).collect();
+                below.rotate_left(turn);
+                faces.extend([cell.to_vec(), below]);
+            }
+            for (i, &a) in rim.iter().enumerate() {
+                let b = rim[(i + 1) % rim.len()];
+                faces.push(vec![a, b, b + under, a + under]);
+            }
+            let mut mesh = Mesh::new(positions.clone(), faces);
+            let report = crate::modeling_ops::check_mesh(&mesh);
+            assert!(report.watertight && !report.inside_out && report.inconsistent_edges == 0, "{report:?}");
+            assert!(approx(report.signed_volume, THICKNESS, 1e-5), "turn {turn}: {}", report.signed_volume);
+            flip_faces(&mut mesh);
+            let report = crate::modeling_ops::check_mesh(&mesh);
+            assert!(report.watertight && report.inside_out, "turn {turn}: {report:?}");
+            assert!(approx(report.signed_volume, -THICKNESS, 1e-5), "turn {turn}: {}", report.signed_volume);
+        }
     }
 
     #[test]
