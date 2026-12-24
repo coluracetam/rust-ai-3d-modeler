@@ -8,6 +8,129 @@ Instead of forcing users to manually extrude vertices or wrestle with complex 3D
 3. **Any AI Agent (Claude Code, OpenAI Codex, Google Antigravity, Cursor)** waits with `wait_for_feedback`, activates the user's exact 3D face selections via `select_comment_region`, applies the requested changes inside a revision, verifies them with `capture_viewport` / `capture_studio`, and submits the revision with `finish_revision`. The user compares (including a draggable before/after split), accepts, or requests changes—which reopens the comment and wakes the agent again.
 
 
+## How to select and comment
+
+You point at what should change and say what you want. The agent gets your words together with the exact faces you picked. Start the studio with `cargo run`, then follow the four steps below. Press `F1` in the app for every shortcut.
+
+This is the whole loop, from marking a place to accepting the result:
+
+![Marking a spot on a table with a 3D box, asking for a vase with three tulips, watching the agent build it, dragging the divider between before and after, and accepting](docs/images/guide/comment-workflow.gif)
+
+**Moving around:** middle-drag or `Alt`+drag orbits, right-drag pans, scroll zooms, and `F` frames the selection.
+
+### 1. Select what you mean
+
+Pick a tool from the strip on the left of the 3D view, or press its number. `Tab` steps through them.
+
+### ⭐ 3D box (`6`): point at anything, even empty space
+
+> [!TIP]
+> **Not sure which tool to use? Start with the 3D box.** The other tools can only pick what is already there. The 3D box also marks a place where nothing exists yet, and tells the agent how big the new thing should be.
+
+![Placing a 3D box on a table, lifting it, resizing it with the coloured dots, typing an exact size, naming it Flower vase and looking at it from above](docs/images/guide/select-3d-box.gif)
+
+| You want to | Do this |
+| :--- | :--- |
+| Place the box | Press `6` and click a surface. The box centres on that spot, so half of it starts inside the surface. |
+| Move it | Drag the **purple** dot in the centre. It follows the mouse across your view, so look from the side to lift the box and from above to slide it. |
+| Resize one side | Drag a coloured dot: **red** for width (X), **green** for height (Y), **blue** for depth (Z). The opposite side stays where it is. |
+| Set an exact size | Click **X**, **Y** or **Z** at the top of the view and type, or drag the number sideways. |
+| Name it | Fill in **Name this region**. The agent sees the name with your comment. |
+| Remove it | Click the bin next to the name, or press `Esc`. |
+
+**Two more things it is good at:**
+
+| Take everything inside | Use the same box again |
+| :--- | :--- |
+| ![Shrinking a 3D box around part of a shelf until only the books are selected, then turning the view](docs/images/guide/select-3d-box-inside.gif) | ![Clicking an armchair, the floor and a table to move the same named box between them](docs/images/guide/select-3d-box-move.gif) |
+| Shrink the box around a group to select just those<br>pieces, across several objects if you need to. | Click another surface and the box jumps over to it,<br>keeping the size and the name you gave it. |
+
+**What counts as inside.** A face is selected when its middle is inside the box. Faces hidden behind others count too, so you don't have to turn the view to reach them. Parts you have hidden are left out. The box always lines up with the X, Y and Z axes, and there is one box at a time.
+
+**What the agent gets.** The box's name, position and size in the scene, plus the exact faces inside it, or a note that the space is empty. "Put a vase here" is then a complete request. Click **Locate** on the comment later to bring its box back.
+
+### The other selection tools
+
+With the tools you click with, whatever you are about to select lights up in cyan first.
+
+| `1` Part: one connected piece | `2` Surface: up to the next sharp edge |
+| :--- | :--- |
+| ![Clicking three books adds them to the selection, and clicking one again removes it](docs/images/guide/select-part.gif) | ![Clicking the table top and the lamp shade, then lowering the crease angle so a click picks one strip](docs/images/guide/select-surface.gif) |
+| Click a piece to select it. Click it again to take it out. | Lower **Crease** to stop at gentler edges, raise it to flow over them. |
+| **`3` Layer: the whole object** | **`4` Box: everything you drag over** |
+| ![Clicking one book selects every book in the object](docs/images/guide/select-layer.gif) | ![Dragging boxes over two rows of books, then removing a few with Ctrl and drag](docs/images/guide/select-box.gif) |
+| One click takes every piece of the object. | Picks visible faces only. Turn on **Through** to include hidden ones.<br>`Ctrl+C` switches this tool on and off. |
+| **`5` Face: single polygons** | **Adjust any selection** |
+| ![Clicking floor tiles, then turning on Path to fill the tiles between clicks](docs/images/guide/select-face.gif) | ![Growing a selection on an armchair, shrinking it, inverting it, and selecting all faces that point the same way](docs/images/guide/refine-selection.gif) |
+| With **Path** on, each click also fills the faces since the last one. | Use the bar at the bottom of the view, or the keys below. |
+
+**Adding and removing.** **Add** is on by default, so each click adds to the selection, across different objects too. With **Add** off, a click starts over and `Shift`+click adds. `Ctrl`+click, or `Ctrl`+drag with Box, always removes. `Esc` clears everything.
+
+**Adjusting.** The bar at the bottom of the view shows what is selected and lets you change it:
+
+| Do this | Key | What happens |
+| :--- | :--- | :--- |
+| Grow / shrink | `]` / `[` | Adds or removes one ring of faces around the edge |
+| Invert | `I` | Swaps selected and unselected faces on the selected parts |
+| Select similar | wand button | Adds faces with a similar direction, size or colour |
+| Select all | `A` | Takes every face of the active part |
+
+### 2. Write a comment
+
+Select something, press `M` (or click **Comment** in the bottom bar), type, and press `Ctrl+Enter` (`⌘+Enter` on a Mac). The comment is saved as a draft and pinned to that spot. Nothing reaches the agent yet, so you can collect as many as you like.
+
+![Selecting a lamp shade and a table top and saving a draft comment on each](docs/images/guide/comment-draft.gif)
+
+To comment on the model as a whole, choose **Whole scene** instead of **Selection**.
+
+**Add detail when words are not enough:**
+
+- **Name or remove regions** labels each place you selected, so you can write "swap the left one and the right one".
+- **Snapshot** attaches the current view. You can also drop reference images on the window or enter an **Image path**.
+- **Dimensions & constraints** holds exact sizes, such as "opening +20 mm".
+- **Send immediately** skips the draft and sends this comment when you post it.
+
+![Naming two selected books, attaching a snapshot and sending the comment immediately](docs/images/guide/comment-details.gif)
+
+### 3. Send it and answer questions
+
+**Send all** hands your drafts to the agent (with a single draft the button says **Send to agent**), and **Send** on a card sends just that one. [Connect an agent](#connect-an-ai-coding-agent-via-mcp) and ask it to wait for your feedback. If it has a question, the comment moves to **Your turn** and you can **Reply** right there.
+
+![Sending three drafts, then answering a question from the agent](docs/images/guide/comment-send.gif)
+
+Pin colours show where each comment stands:
+
+| Pin | Meaning |
+| :--- | :--- |
+| Amber | Draft, not sent |
+| Grey | Sent |
+| Blue | The agent is working on it |
+| Teal | Your turn: a question or work to review |
+
+If a comment says **Geometry changed**, the faces it was pinned to are gone. Select the new place and click **Attach current selection**.
+
+### 4. Compare before and after
+
+When the work is ready, click **Review changes**. The view moves to what changed and splits in two: before on the left of the divider, after on the right. Drag the divider across the model to see exactly what is different.
+
+![Dragging the divider right to see the old lamp and table, then left to see the new ones, flipping with Space, and accepting](docs/images/guide/comment-review.gif)
+
+| Do this | What happens |
+| :--- | :--- |
+| Drag the divider | Wipes between before (left) and after (right) |
+| `Space` | Flips the whole view between before and after |
+| **Before** / **Split** / **After** | Shows one side only, or both with the divider |
+| Click a part under "changed parts" | Moves the view to that part |
+| `F` | Moves the view back to everything that changed |
+| `Esc` | Closes the comparison so you can decide later |
+
+You can turn, pan and zoom while comparing. Then decide:
+
+- **Accept** keeps the result and closes the comment.
+- **Request changes** undoes the work and sends your notes to the agent, which tries again. You compare the new version the same way.
+
+![Asking for yellow tulips and a smaller vase, watching the agent rebuild them, comparing again and accepting](docs/images/guide/comment-request-changes.gif)
+
 ## Spatial Studio review workspace
 
 The studio has a single slim header (project menu, command search, undo/redo, save), a searchable scene outliner with Parts/Inspect/Saved tabs and per-part colour swatches, and separate Comments and Revisions tabs. Viewport tools float over the 3D view: a vertical tool strip (selection modes, measure, fly, frame, shortcuts), a context bar with the active tool's options, view controls (shading, edges, grid, ghosting, section plane, camera), an orientation gizmo you can click to look along an axis, and a selection chip with grow / shrink / comment / clear. Selected parts glow with a teal rim and selected faces are tinted and outlined. The viewport has a studio backdrop and a soft contact shadow. Icons come from Phosphor (`egui-phosphor`); typography uses embedded Fira Sans (licence in `assets/fonts/OFL.txt`).
@@ -71,14 +194,16 @@ Included out-of-the-box in [`assets/scenes/clockwork_astral_cathedral_scene.json
 
 ### 1. 💬 AI-Driven Spatial Comment & Multi-Selection Workflow
 - **Smart Selection Modes** (Viewport tool strip & Shortcuts `1`–`6` / `Tab`):
-  - **`🧩 Sub-Part (1)`** *(Default)*: **1-click selects the entire connected 3D piece** under the cursor (e.g., a single tree, gear, column, flying buttress, crystal, step, or airship inside a multi-part layer). Uses 2mm spatial vertex welding (`Mesh::quantize_pos`) so faceted meshes with split vertices select cleanly as a single 3D piece.
-  - **`📐 Smart Surface (2)`**: **1-click flood-fills a contiguous wall, roof slope, step top, or smooth surface** bounded by sharp edges (`Crease: 5°..85°` slider).
-  - **`📦 Whole Layer (3)`**: **1-click selects all faces of the clicked object layer**.
+  - **`Part (1)`** *(Default)*: **1-click selects the entire connected 3D piece** under the cursor (e.g., a single tree, gear, column, flying buttress, crystal, step, or airship inside a multi-part layer). Uses 2mm spatial vertex welding (`Mesh::quantize_pos`) so faceted meshes with split vertices select cleanly as a single 3D piece.
+  - **`Surface (2)`**: **1-click flood-fills a contiguous wall, roof slope, step top, or smooth surface** bounded by sharp edges (`Crease: 5°..85°` slider).
+  - **`Layer (3)`**: **1-click selects all faces of the clicked object layer**.
   - **`Box (4 or Ctrl+C)`**: Drag a rectangle to select every *visible* face inside it (occlusion and the section plane are respected; enable **Select through** to include hidden faces). Drag more boxes to mark several places at once — with Multi-select on or Shift held each box adds, Ctrl+drag removes. Every separate patch becomes its own comment target, so the AI agent gets one anchor and bounding box per place. `Ctrl+C` toggles back to the previous mode.
+  - **`Face (5)`**: Click single polygons. With **Path** on, each click also selects the shortest run of faces from the previous click.
+  - **`3D box (6)`**: Place a resizable, nameable volume anywhere, **even in empty space**, to show where something new belongs and how big it should be. It selects every face whose centre is inside, hidden ones included, across all visible parts. See [how to use it](#-3d-box-6-point-at-anything-even-empty-space).
 - **Free-Fly Navigation (`` ` `` or the viewport's **Fly** button)**: Game-style noclip camera for moving through large scenes. The cursor is captured; the mouse looks around, `W A S D` / arrows move, `Q` / `E` (or `Space`) go down/up, `Shift` is fast, `Ctrl` slow, and the scroll wheel sets the speed. Click selects whatever is under the crosshair with the current selection mode. `Esc`, `` ` `` or right-click leaves fly mode, and the orbit pivot moves to the surface you were looking at.
-- **Live 3D Hover Preview**: Hovering over any part in `Sub-Part`, `Smart Surface`, or `Whole Layer` mode lights up the candidate selection in **electric cyan wireframe** before you click.
+- **Live 3D Hover Preview**: Hovering over any part in `Part`, `Surface`, or `Layer` mode lights up the candidate selection in **electric cyan wireframe** before you click.
 - **Multi-Selection for a Single Comment (`➕ Multi-Select`)**:
-  - With `➕ Multi-Select` enabled (default), clicking multiple sub-parts or surfaces—**even across completely different object layers**—accumulates them into a single selection. Clicking an already-selected sub-part toggles it off.
+  - With `➕ Multi-Select` enabled (default), clicking multiple parts or surfaces—**even across completely different object layers**—accumulates them into a single selection. Clicking an already-selected part toggles it off.
   - The composer lists selected parts. Expand **Name or remove** to label individual regions, center the camera on one, or remove it from the selection.
   - Submitting a comment creates a `SpatialComment` containing `targets: Vec<CommentTargetSection>` with exact per-object `selected_faces`, 3D `world_anchor` / `local_anchor` coordinates, `surface_normal`, and local bounding boxes (`local_bounds_min` / `local_bounds_max`).
 - **Whole scene**: Leave high-level instructions affecting the entire 3D model without pinning a specific surface.
