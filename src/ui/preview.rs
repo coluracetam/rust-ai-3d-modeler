@@ -126,10 +126,6 @@ impl Studio {
         out
     }
 
-    pub fn shows(&self, text: &str) -> bool {
-        self.texts().iter().any(|(t, _)| t.contains(text))
-    }
-
     /// The last text that matches, so a button wins over a filter or tab of the same name.
     pub fn point_at(&mut self, text: &str) -> Pos2 {
         let texts = self.texts();
