@@ -326,8 +326,7 @@ mod tests {
     use crate::mesh::Mesh;
 
     fn triangles(mesh: &Mesh) -> Vec<[u32; 3]> {
-        let fan = |f: &Vec<usize>| (1..f.len() - 1).map(|i| [f[0] as u32, f[i] as u32, f[i + 1] as u32]).collect::<Vec<_>>();
-        mesh.faces.iter().flat_map(fan).collect()
+        mesh.faces.iter().flat_map(|f| mesh.face_triangles(f).map(|t| t.map(|c| f[c] as u32))).collect()
     }
 
     #[test]

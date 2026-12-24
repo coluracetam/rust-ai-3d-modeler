@@ -132,8 +132,9 @@ pub fn surface_normal_at(mesh: &Mesh, p: Vec3) -> Option<(f32, Vec3)> {
     let mut faces = Vec::new();
     let mut best = f32::INFINITY;
     for (fi, face) in mesh.faces.iter().enumerate().filter(|(_, f)| f.len() >= 3) {
-        let distance = (1..face.len() - 1)
-            .map(|i| distance_to_triangle(p, [face[0], face[i], face[i + 1]].map(|v| mesh.positions[v])))
+        let distance = mesh
+            .face_triangles(face)
+            .map(|t| distance_to_triangle(p, t.map(|c| mesh.positions[face[c]])))
             .fold(f32::INFINITY, f32::min);
         best = best.min(distance);
         faces.push((fi, distance));
@@ -325,9 +326,7 @@ pub fn subdivide_edges_in_sphere(mesh: &mut Mesh, center: Vec3, radius: f32, max
     let max_len = max_edge_len.max(radius * 0.05).max(1e-6);
     let touches = |mesh: &Mesh, face: usize| {
         let f = &mesh.faces[face];
-        (1..f.len() - 1).any(|i| {
-            distance_to_triangle(center, [f[0], f[i], f[i + 1]].map(|v| mesh.positions[v])) < radius
-        })
+        mesh.face_triangles(f).any(|t| distance_to_triangle(center, t.map(|c| mesh.positions[f[c]])) < radius)
     };
     let too_long = |mesh: &Mesh, face: usize| {
         let f = &mesh.faces[face];
@@ -438,6 +437,10 @@ impl<'a> Refiner<'a> {
 
     fn triangulate(&mut self, face: usize) -> Vec<usize> {
         let f = self.mesh.faces[face].clone();
+        if self.mesh.bent_fan_start(&f).is_some() {
+            let pieces = self.mesh.face_triangles(&f).map(|t| t.map(|c| f[c]).to_vec()).collect();
+            return self.replace(face, pieces);
+        }
         let normal = self.mesh.face_normal(face);
         let across = normal.any_orthonormal_vector();
         let up = normal.cross(across);
@@ -1139,9 +1142,7 @@ impl Surface {
         let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
         let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         for face in mesh.faces.iter().filter(|f| f.len() >= 3) {
-            for i in 1..face.len() - 1 {
-                tris.push([face[0] as u32, face[i] as u32, face[i + 1] as u32]);
-            }
+            tris.extend(mesh.face_triangles(face).map(|t| t.map(|c| face[c] as u32)));
             for &v in face {
                 min = min.min(positions[v]);
                 max = max.max(positions[v]);

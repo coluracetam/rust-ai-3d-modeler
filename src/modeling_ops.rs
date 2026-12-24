@@ -684,10 +684,8 @@ pub fn scatter_transforms(
         if opts.min_normal_y.is_some_and(|m| n.y < m) {
             continue;
         }
-        let p0 = model.transform_point3(surface.positions[face[0]]);
-        for i in 1..face.len() - 1 {
-            let p1 = model.transform_point3(surface.positions[face[i]]);
-            let p2 = model.transform_point3(surface.positions[face[i + 1]]);
+        for corners in surface.face_triangles(face) {
+            let [p0, p1, p2] = corners.map(|c| model.transform_point3(surface.positions[face[c]]));
             let area = (p1 - p0).cross(p2 - p0).length() * 0.5;
             if area > 1e-10 {
                 total += area;

@@ -173,14 +173,14 @@ impl Source {
                 continue;
             }
             let face_normal = if obj.textures.is_empty() { Vec3::ZERO } else { mesh.face_normal(fi) };
-            for i in 1..face.len() - 1 {
-                let tri = [face[0] as u32, face[i] as u32, face[i + 1] as u32];
+            for corners in mesh.face_triangles(face) {
+                let tri = corners.map(|c| face[c] as u32);
                 let [a, b, c] = tri.map(|v| positions[v as usize]);
                 let area = (b - a).cross(c - a).length_squared();
                 if area > 0.0 && area.is_finite() {
                     tris.push(tri);
                     if !obj.textures.is_empty() {
-                        let normals = [0, i, i + 1]
+                        let normals = corners
                             .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
                         let points = tri.map(|v| mesh.positions[v as usize]);
                         let density = obj.textures.iter().map(|layer| {

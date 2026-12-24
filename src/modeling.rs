@@ -21,9 +21,9 @@ pub fn signed_volume(mesh: &Mesh) -> f32 {
         if f.len() < 3 {
             continue;
         }
-        let a = mesh.positions[f[0]];
-        for i in 1..f.len() - 1 {
-            v += a.dot(mesh.positions[f[i]].cross(mesh.positions[f[i + 1]]));
+        for corners in mesh.face_triangles(f) {
+            let [a, b, c] = corners.map(|c| mesh.positions[f[c]]);
+            v += a.dot(b.cross(c));
         }
     }
     v / 6.0
@@ -681,8 +681,8 @@ fn to_polys(mesh: &Mesh, m: DMat4, fallback: [f32; 3], first_source: u32) -> Vec
         // flat face in one colour count as one source; bent or shaded ones stay apart.
         let first = out.len();
         let one_colour = (1..f.len()).all(|i| v(i).color == v(0).color);
-        for i in 1..f.len() - 1 {
-            let mut tri = vec![v(0), v(i), v(i + 1)];
+        for corners in mesh.face_triangles(f) {
+            let mut tri = corners.map(v).to_vec();
             if flip {
                 tri.reverse();
             }

@@ -292,8 +292,8 @@ fn part_geometry(obj: &SceneObject) -> Geometry {
                 index
             })
             .collect();
-        for i in 1..corners.len() - 1 {
-            out.indices.extend([corners[0], corners[i], corners[i + 1]]);
+        for triangle in mesh.face_triangles(face) {
+            out.indices.extend(triangle.map(|c| corners[c]));
         }
     }
     out
