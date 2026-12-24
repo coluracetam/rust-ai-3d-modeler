@@ -664,7 +664,8 @@ impl ModelerApp {
             self.ui_state.status_message = "Selection drag cancelled".into();
             return;
         }
-        if self.scene.preview_revision.is_some() && code != KeyCode::KeyF {
+        // The comparison has keys of its own (`ui::comparison_keys`).
+        if self.scene.preview_revision.is_some() {
             return;
         }
         if code == KeyCode::KeyC && self.modifiers.control_key() && !self.modifiers.shift_key() {
@@ -1146,6 +1147,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             gpu.renderer_3d.show_wireframe_overlay = show_wire;
             gpu.renderer_3d.show_grid = show_grid;
             gpu.window.request_redraw();
+        }
+
+        // Work is ready or the agent asks something while the user is in another program.
+        let speaks = match event.request.tool.as_str() {
+            "finish_revision" => true,
+            "update_comment" => event.request.args["reply"].is_string(),
+            _ => false,
+        };
+        if let Some(gpu) = self.gpu.as_ref().filter(|g| resp.ok && speaks && !g.window.has_focus()) {
+            gpu.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
 
         let _ = event.reply_tx.send(resp);

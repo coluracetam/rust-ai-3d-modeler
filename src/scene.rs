@@ -389,6 +389,18 @@ impl CommentReply {
 }
 
 impl SpatialComment {
+    /// The next move is the agent's: this was sent, and the last word in it is the user's.
+    pub fn awaits_agent(&self) -> bool {
+        !self.draft
+            && !self.resolved
+            && self.replies.last().map_or(self.agent_reply.is_none(), CommentReply::by_user)
+    }
+
+    /// When the last message was written or sent (0 in older projects).
+    pub fn last_word_at(&self) -> u64 {
+        self.replies.last().map_or(0, |r| r.at).max(self.at)
+    }
+
     /// Add the agent's account of its work to the thread. `agent_reply` keeps the latest one.
     pub fn answer(&mut self, text: &str) {
         self.agent_reply = Some(text.to_string());
@@ -740,6 +752,7 @@ impl Scene {
         for c in &mut self.comments {
             if c.draft && !c.resolved && only.is_none_or(|id| id == c.id) {
                 c.draft = false;
+                c.at = now_seconds();
                 sent += 1;
             }
         }

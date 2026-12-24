@@ -541,6 +541,18 @@ impl Scene {
         Some(display)
     }
 
+    /// The space the changed parts take up, before and after together, or that of one of them.
+    pub fn changed_bounds(&self, id: u64, part: Option<u64>) -> Option<(glam::Vec3, glam::Vec3)> {
+        let changed = self.changed_objects(id);
+        let r = self.revisions.iter().find(|r| r.id == id && !r.geometry_pruned)?;
+        r.before_objects(&self.objects)
+            .iter()
+            .chain(&r.after_objects(&self.objects))
+            .filter(|o| part.map_or(changed.contains(&o.id), |p| p == o.id))
+            .filter_map(crate::agent_tools::world_bounds)
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
     pub fn display_scene(&self) -> std::borrow::Cow<'_, Scene> {
         match self
             .preview_revision

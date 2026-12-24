@@ -1,0 +1,390 @@
+//! Drives the real interface without a window: clicks, types, runs the commands the interface
+//! asks for, and saves what it looks like. `UI_PREVIEW=/some/folder cargo test ui_preview --
+//! --ignored` writes one picture per step of the comment loop.
+use super::*;
+use crate::ipc::{IpcRequest, IpcResponse, execute_ipc_command};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
+use serde_json::{Value, json};
+
+pub(super) struct Studio {
+    ctx: egui::Context,
+    pub scene: Scene,
+    pub camera: OrbitCamera,
+    pub state: UiState,
+    history: UndoHistory,
+    gizmo: GizmoState,
+    renderer: Renderer3D,
+    painter: egui_wgpu::Renderer,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    size: egui::Vec2,
+    scale: f32,
+    time: f64,
+    output: Option<egui::FullOutput>,
+}
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+impl Studio {
+    pub fn new(scene: Scene, width: f32, height: f32, scale: f32) -> Self {
+        let (device, queue) = crate::renderer::headless_device().expect("a GPU");
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        ctx.set_pixels_per_point(scale);
+        let pixels = (egui::vec2(width, height) * scale).round();
+        Self {
+            ctx,
+            scene,
+            camera: OrbitCamera::default(),
+            state: UiState::default(),
+            history: UndoHistory::default(),
+            gizmo: GizmoState::default(),
+            renderer: Renderer3D::new(&device, FORMAT, pixels.x as u32, pixels.y as u32),
+            painter: egui_wgpu::Renderer::new(&device, FORMAT, None, 1, false),
+            device,
+            queue,
+            size: egui::vec2(width, height),
+            scale,
+            time: 0.0,
+            output: None,
+        }
+    }
+
+    /// One frame with these input events, then the commands it asked for, as in `main.rs`.
+    pub fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.5;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let Self { ctx, scene, camera, state, history, gizmo, renderer, .. } = self;
+        let output = ctx.run(input, |ctx| draw_ui(ctx, scene, camera, gizmo, renderer, history, state, None));
+        for (id, delta) in &output.textures_delta.set {
+            self.painter.update_texture(&self.device, &self.queue, *id, delta);
+        }
+        self.output = Some(output);
+        for request in std::mem::take(&mut self.state.actions) {
+            let previous = self.history.undo_id();
+            let response = self.run(&request);
+            let undo_id = self.history.undo_id().filter(|id| Some(*id) != previous);
+            after_action(&mut self.state, &request, &response, &mut self.camera, undo_id);
+            self.state.status_message = response.message;
+        }
+    }
+
+    pub fn settle(&mut self) {
+        for _ in 0..4 {
+            self.frame(Vec::new());
+        }
+    }
+
+    fn run(&mut self, request: &IpcRequest) -> IpcResponse {
+        let response = execute_ipc_command(
+            request,
+            &mut self.scene,
+            &mut self.camera,
+            &mut self.history,
+            &mut self.state,
+            &mut self.renderer.shading,
+            &mut self.renderer.show_wireframe_overlay,
+            &mut self.renderer.show_grid,
+        );
+        self.scene.invalidate_mesh_caches();
+        self.renderer.invalidate_cache();
+        response
+    }
+
+    /// A tool call by the agent, which also shows up as agent activity.
+    pub fn agent(&mut self, tool: &str, args: Value) -> Value {
+        self.state.last_agent_activity = Some(std::time::Instant::now());
+        let response = self.run(&IpcRequest { tool: tool.into(), args });
+        assert!(response.ok, "{tool}: {}", response.message);
+        response.data
+    }
+
+    /// Every piece of text on screen with its centre.
+    pub fn texts(&self) -> Vec<(String, Pos2)> {
+        fn collect(shape: &Shape, clip: egui::Rect, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                Shape::Text(t) => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    if clip.contains(rect.center()) {
+                        out.push((t.galley.text().to_string(), rect.center()));
+                    }
+                }
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in self.output.iter().flat_map(|o| &o.shapes) {
+            collect(&s.shape, s.clip_rect, &mut out);
+        }
+        out
+    }
+
+    pub fn shows(&self, text: &str) -> bool {
+        self.texts().iter().any(|(t, _)| t.contains(text))
+    }
+
+    /// The last text that matches, so a button wins over a filter or tab of the same name.
+    pub fn point_at(&mut self, text: &str) -> Pos2 {
+        let texts = self.texts();
+        let pos = texts
+            .iter()
+            .rev()
+            .find(|(t, _)| t == text)
+            .or_else(|| texts.iter().rev().find(|(t, _)| t.contains(text)))
+            .unwrap_or_else(|| panic!("“{text}” is not on screen: {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>()))
+            .1;
+        self.frame(vec![Event::PointerMoved(pos)]);
+        pos
+    }
+
+    /// The topmost text that contains this.
+    pub fn click_first(&mut self, text: &str) {
+        let pos = self.texts().into_iter().filter(|(t, _)| t.contains(text)).map(|t| t.1).min_by(|a, b| a.y.total_cmp(&b.y));
+        self.click_at(pos.unwrap_or_else(|| panic!("“{text}” is not on screen")));
+    }
+
+    pub fn click(&mut self, text: &str) {
+        let pos = self.point_at(text);
+        self.click_at(pos);
+    }
+
+    pub fn click_at(&mut self, pos: Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.frame(vec![button(false)]);
+        self.frame(vec![Event::PointerGone]);
+        self.settle();
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+        self.settle();
+    }
+
+    pub fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        self.frame(vec![event(true), event(false)]);
+        self.settle();
+    }
+
+    pub fn save(&mut self, path: &std::path::Path) {
+        let (w, h) = ((self.size.x * self.scale) as u32, (self.size.y * self.scale) as u32);
+        let r = self.state.viewport_rect;
+        self.camera.aspect = r.width() / r.height().max(1.0);
+        self.frame(Vec::new());
+        self.renderer.viewport = Some([r.left(), r.top(), r.width(), r.height()].map(|v| v * self.scale));
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Preview"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.renderer.render_scene(&self.device, &self.queue, &mut encoder, &view, &self.camera, &self.scene, &self.gizmo, None, None);
+        let output = self.output.take().unwrap();
+        let triangles = self.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: output.pixels_per_point };
+        self.output = Some(output);
+        self.painter.update_buffers(&self.device, &self.queue, &mut encoder, &triangles, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Preview UI"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.painter.render(&mut pass.forget_lifetime(), &triangles, &screen);
+        }
+        crate::renderer::save_texture(&self.device, &self.queue, encoder, &texture, path).unwrap();
+    }
+}
+
+/// A small reading corner to comment on.
+pub(super) fn reading_corner() -> Scene {
+    let mut scene = Scene::empty();
+    scene.project_name = "Reading corner".into();
+    let mut part = |name: &str, size: Vec3, at: Vec3, color: [f32; 3]| {
+        let mut mesh = crate::mesh::Mesh::cube(1.0);
+        for p in mesh.positions.iter_mut() {
+            *p *= size;
+        }
+        mesh.recalculate_normals();
+        let i = scene.add_mesh_object(name, mesh, color);
+        scene.objects[i].transform.translation = at;
+    };
+    part("Floor", Vec3::new(4.0, 0.1, 3.0), Vec3::new(0.0, -0.05, 0.0), [0.55, 0.42, 0.30]);
+    part("Bookcase/Frame", Vec3::new(1.4, 2.0, 0.4), Vec3::new(-1.1, 1.0, -1.1), [0.42, 0.27, 0.16]);
+    part("Table/Top", Vec3::new(1.1, 0.08, 0.7), Vec3::new(0.9, 0.75, 0.2), [0.70, 0.52, 0.34]);
+    for (i, (x, z)) in [(0.42, -0.08), (1.38, -0.08), (0.42, 0.48), (1.38, 0.48)].into_iter().enumerate() {
+        part(&format!("Table/Leg {}", i + 1), Vec3::new(0.08, 0.71, 0.08), Vec3::new(x, 0.355, z), [0.62, 0.45, 0.29]);
+    }
+    part("Lamp", Vec3::new(0.18, 0.4, 0.18), Vec3::new(1.1, 0.99, 0.1), [0.95, 0.85, 0.55]);
+    scene
+}
+
+/// The right panel of several pictures next to each other.
+fn panel_strips(dir: &std::path::Path, scale: f32, panel: f32) {
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|f| Some(f.ok()?.path())).collect();
+    files.retain(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(|c: char| c.is_ascii_digit())));
+    files.sort();
+    for (n, group) in files.chunks(4).enumerate() {
+        let w = (panel * scale) as u32;
+        let shots: Vec<_> = group.iter().map(|f| image::open(f).unwrap().to_rgba8()).collect();
+        let mut strip = image::RgbaImage::from_pixel((w + 16) * shots.len() as u32, shots[0].height(), image::Rgba([255; 4]));
+        for (i, shot) in shots.iter().enumerate() {
+            let crop = image::imageops::crop_imm(shot, shot.width() - w, 0, w, shot.height()).to_image();
+            image::imageops::replace(&mut strip, &crop, i as i64 * (w as i64 + 16), 0);
+        }
+        strip.save(dir.join(format!("panels-{}.png", n + 1))).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "writes pictures of the comment loop to UI_PREVIEW"]
+fn ui_preview() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for old in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "png")) {
+        let _ = std::fs::remove_file(old.path());
+    }
+    let mut s = Studio::new(reading_corner(), 1440.0, 900.0, 2.0);
+    let mut n = 0;
+    let mut shot = |s: &mut Studio, name: &str| {
+        n += 1;
+        s.save(&dir.join(format!("{n:02}-{name}.png")));
+    };
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    s.settle();
+    shot(&mut s, "start");
+
+    // Pin a comment on the table top, then leave two more.
+    let table = s.scene.objects.iter().position(|o| o.name == "Table/Top").unwrap();
+    s.scene.selected_object = Some(table);
+    s.scene.objects[table].mesh.selected_faces.extend([0, 1]);
+    s.settle();
+    s.state.compose_comment();
+    s.settle();
+    s.type_text("Round the corners of the table top, it looks too sharp next to the lamp.");
+    shot(&mut s, "composer");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    shot(&mut s, "first-draft");
+    s.scene.clear_all_selections();
+    let lamp = s.scene.objects.iter().position(|o| o.name == "Lamp").unwrap();
+    s.scene.selected_object = Some(lamp);
+    s.settle();
+    s.state.compose_comment();
+    s.settle();
+    s.type_text("Make the lamp a real lamp: a round foot, a thin stem and a shade.");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    s.state.compose_comment();
+    s.state.feedback.scene_wide = true;
+    s.settle();
+    s.type_text("The whole corner feels cold. Use warmer wood tones.");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    shot(&mut s, "three-drafts");
+    s.click("Send all");
+    shot(&mut s, "sent");
+
+    // It reads them, asks about one, and works on the others together.
+    let ids: Vec<u64> = s.scene.comments.iter().map(|c| c.id).collect();
+    s.agent("get_comments", json!({}));
+    s.agent("update_comment", json!({"comment_id": ids[2], "reply": "Should the bookcase get warmer too, or only the table and the floor?"}));
+    s.settle();
+    shot(&mut s, "question");
+    s.click_first("Reply");
+    s.type_text("Everything except the lamp.");
+    shot(&mut s, "answering");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    shot(&mut s, "answered");
+    let revision = s.agent("begin_revision", json!({"label": "Rounded table top and a proper lamp", "comment_ids": ids[..2]}))["revision_id"].clone();
+    s.settle();
+    shot(&mut s, "agent-working");
+    s.agent("transform_object", json!({"name": "Table/Top", "scale": [1.05, 1.4, 1.05]}));
+    s.agent("transform_object", json!({"name": "Lamp", "scale": [0.4, 1.0, 0.4]}));
+    s.agent("add_primitive", json!({"shape": "cylinder", "name": "Lamp/Shade", "scale": [0.16, 0.1, 0.16], "position": [1.1, 1.25, 0.1]}));
+    let picture = dir.join("agent.png");
+    s.agent("capture_viewport", json!({"path": picture, "width": 960, "height": 600}));
+    s.agent("finish_revision", json!({
+        "revision_id": revision,
+        "summary": "Rounded the table top and rebuilt the lamp from three parts.",
+        "replies": [
+            {"comment_id": ids[0], "text": "Rounded the four corners with a 6 cm radius. The legs moved in by 2 cm so they stay under the top."},
+            {"comment_id": ids[1], "text": "The lamp now has a stem and a shade. I left out the foot because the table hides it."},
+        ],
+        "screenshots": [picture],
+    }));
+    s.settle();
+    shot(&mut s, "ready");
+    s.click("Review changes");
+    shot(&mut s, "review");
+    s.key(Key::Space, Modifiers::NONE);
+    shot(&mut s, "space-before");
+    s.key(Key::Space, Modifiers::NONE);
+    s.click("Shade · new");
+    shot(&mut s, "one-part");
+    s.click("Request changes");
+    s.type_text("Closer, but the radius is too big. Half of it.");
+    shot(&mut s, "request-changes");
+    s.click("Revert & send notes");
+    shot(&mut s, "changes-sent");
+    s.scene.active_comment_id = None;
+    s.click_first("Make the lamp a real");
+    shot(&mut s, "thread-open");
+
+    // The second try is accepted from the viewport.
+    s.agent("get_comments", json!({}));
+    let revision = s.agent("begin_revision", json!({"label": "Smaller radius", "comment_ids": ids[..2]}))["revision_id"].clone();
+    s.agent("transform_object", json!({"name": "Table/Top", "scale": [1.02, 1.2, 1.02]}));
+    s.agent("finish_revision", json!({"revision_id": revision, "summary": "Halved the radius to 3 cm. The lamp has a foot now."}));
+    s.settle();
+    s.click("Review ready");
+    shot(&mut s, "second-review");
+    s.click("Accept");
+    shot(&mut s, "accepted");
+    s.click("Done");
+    shot(&mut s, "done");
+    panel_strips(&dir, 2.0, 400.0);
+}
+
+/// The same loop in the smallest window the app allows.
+#[test]
+#[ignore = "writes pictures of a small window to UI_PREVIEW"]
+fn ui_preview_small_window() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder")).join("small");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = reading_corner();
+    for (i, text) in ["Warmer wood", "A thinner table top", "Taller lamp", "Add a rug under the table"].into_iter().enumerate() {
+        scene.selected_object = Some(1 + i);
+        let _ = scene.add_comment_for_selection(text, 0.3);
+    }
+    let ids: Vec<u64> = scene.comments.iter().map(|c| c.id).collect();
+    scene.comments[3].draft = true;
+    let mut s = Studio::new(scene, 1100.0, 700.0, 2.0);
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    let revision = s.agent("begin_revision", json!({"label": "Warmer and thinner", "comment_ids": ids[..2]}))["revision_id"].clone();
+    s.agent("transform_object", json!({"name": "Table/Top", "scale": [1.0, 0.6, 1.0]}));
+    s.agent("finish_revision", json!({"revision_id": revision, "summary": "Thinner top, warmer wood."}));
+    s.settle();
+    s.save(&dir.join("1-list.png"));
+    s.click("Review changes");
+    s.save(&dir.join("2-review.png"));
+}

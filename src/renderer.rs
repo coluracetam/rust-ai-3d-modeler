@@ -1813,68 +1813,80 @@ impl Renderer3D {
             ui_renderer.render(&mut pass.forget_lifetime(), &triangles, &descriptor);
         }
 
-        let unpadded_bytes_per_row = w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = (padded_bytes_per_row * h) as wgpu::BufferAddress;
-
-        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Screenshot Staging Buffer"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| format!("Failed to receive buffer map signal: {e}"))?
-            .map_err(|e| format!("Failed to map staging buffer: {e}"))?;
-
-        let data = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for row in 0..h {
-            let start = (row * padded_bytes_per_row) as usize;
-            let end = start + (unpadded_bytes_per_row as usize);
-            rgba.extend_from_slice(&data[start..end]);
-        }
-        drop(data);
-        staging_buffer.unmap();
-
-        let img = image::RgbaImage::from_raw(w, h, rgba)
-            .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())?;
-        img.save(path)
-            .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))?;
-        Ok(())
+        save_texture(device, queue, encoder, &color_tex, path)
     }
+}
+
+/// Submit `encoder` and write what it drew into `texture` (RGBA8) to a PNG file.
+pub fn save_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let (w, h) = (texture.width(), texture.height());
+    let unpadded_bytes_per_row = w * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+    let buffer_size = (padded_bytes_per_row * h) as wgpu::BufferAddress;
+
+    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Screenshot Staging Buffer"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging_buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| format!("Failed to receive buffer map signal: {e}"))?
+        .map_err(|e| format!("Failed to map staging buffer: {e}"))?;
+
+    let data = slice.get_mapped_range();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        let start = (row * padded_bytes_per_row) as usize;
+        let end = start + (unpadded_bytes_per_row as usize);
+        rgba.extend_from_slice(&data[start..end]);
+    }
+    drop(data);
+    staging_buffer.unmap();
+
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))?;
+    Ok(())
 }
 
 /// Standalone headless renderer that initializes a wgpu device and renders the scene to a PNG file.
@@ -1903,6 +1915,31 @@ pub fn render_scene_headless_to_png(
     )
 }
 
+/// A GPU device without a window.
+pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or_else(|| "Failed to find GPU adapter for headless screenshot".to_string())?;
+
+    pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("Headless Screenshot Device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    ))
+    .map_err(|e| format!("Failed to create headless wgpu device: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_headless(
     camera: &OrbitCamera,
@@ -1916,28 +1953,7 @@ pub fn render_headless(
     studio: Option<usize>,
     compare_split: Option<f32>,
 ) -> Result<(), String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok_or_else(|| "Failed to find GPU adapter for headless screenshot".to_string())?;
-
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("Headless Screenshot Device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-        },
-        None,
-    ))
-    .map_err(|e| format!("Failed to create headless wgpu device: {e}"))?;
-
+    let (device, queue) = headless_device()?;
     let mut renderer = Renderer3D::new(
         &device,
         wgpu::TextureFormat::Rgba8UnormSrgb,
