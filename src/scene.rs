@@ -203,6 +203,29 @@ impl SceneObject {
         Ok(())
     }
 
+    /// Adds the layers of a part that was joined to this one. Returns the names of those that do
+    /// not fit; layers in the same place as one already here are not needed.
+    pub fn add_layers(&mut self, layers: Vec<crate::texture::TextureLayer>) -> Vec<String> {
+        let mut left_out = Vec::new();
+        for mut layer in layers {
+            if self.textures.iter().any(|t| t.same_place(&layer)) {
+                continue;
+            }
+            if self.textures.len() >= crate::texture::MAX_LAYERS {
+                left_out.push(layer.name);
+                continue;
+            }
+            let base = layer.name.clone();
+            let mut number = 1;
+            while self.textures.iter().any(|t| t.name.eq_ignore_ascii_case(&layer.name)) {
+                number += 1;
+                layer.name = format!("{base} {number}");
+            }
+            self.textures.push(layer);
+        }
+        left_out
+    }
+
     pub fn new_mesh(id: u64, name: impl Into<String>, mesh: Mesh, color: [f32; 3]) -> Self {
         Self {
             id,
@@ -456,6 +479,18 @@ pub struct SavedView {
     pub name: String,
     pub camera: crate::camera::OrbitCamera,
 }
+/// 'Leg 12' as 'Leg' and 12. Longer numbers belong to the name.
+fn split_number(name: &str) -> (&str, Option<u32>) {
+    match name.rsplit_once(' ') {
+        Some((stem, digits))
+            if !stem.trim().is_empty() && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (stem, digits.parse().ok())
+        }
+        _ => (name, None),
+    }
+}
+
 fn default_project_name() -> String {
     "Untitled project".into()
 }
@@ -1102,14 +1137,34 @@ impl Scene {
         self.selected_object.and_then(|i| self.objects.get_mut(i))
     }
 
+    /// Numbers a part's name when another part already has it: 'Leg', 'Leg 2', 'Leg 3'. Tools can
+    /// only find a part by a name that no other part has.
+    pub fn make_name_free(&mut self, idx: usize) {
+        let others = self.objects.iter().enumerate().filter(|(i, _)| *i != idx);
+        let taken: std::collections::HashSet<String> = others.map(|(_, o)| o.name.to_lowercase()).collect();
+        let name = &self.objects[idx].name;
+        if taken.contains(&name.to_lowercase()) {
+            let (stem, number) = split_number(name);
+            let numbered = (number.unwrap_or(1) + 1..).map(|n| format!("{stem} {n}"));
+            if let Some(free) = numbered.into_iter().find(|name| !taken.contains(&name.to_lowercase())) {
+                self.objects[idx].name = free;
+            }
+        }
+    }
+
     pub fn duplicate_selected(&mut self) -> Option<usize> {
         let idx = self.selected_object?;
         let mut clone = self.objects.get(idx)?.clone();
         clone.id = self.alloc_id();
-        clone.name = format!("{} Copy", clone.name);
+        // A copy of 'Leg Copy' is 'Leg Copy 2'.
+        let is_copy = |name: &str| name.ends_with(" Copy") || split_number(name).0.ends_with(" Copy");
+        if !is_copy(&clone.name) {
+            clone.name = format!("{} Copy", clone.name);
+        }
         clone.transform.translation += Vec3::new(0.6, 0.0, 0.6);
         self.objects.push(clone);
         let new_idx = self.objects.len() - 1;
+        self.make_name_free(new_idx);
         self.selected_object = Some(new_idx);
         Some(new_idx)
     }

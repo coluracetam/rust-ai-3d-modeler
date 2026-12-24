@@ -190,6 +190,12 @@ pub fn mirrored(mesh: &Mesh, axis: usize) -> Mesh {
 
 /// Append `other` (already in this mesh's space) to `mesh`.
 pub fn append(mesh: &mut Mesh, other: &Mesh) {
+    join(mesh, other);
+    mesh.recalculate_normals();
+}
+
+/// `append` without working out the normals again, for adding many pieces in a row.
+pub fn join(mesh: &mut Mesh, other: &Mesh) {
     let base = mesh.positions.len();
     mesh.positions.extend_from_slice(&other.positions);
     mesh.normals.extend_from_slice(&other.normals);
@@ -199,7 +205,6 @@ pub fn append(mesh: &mut Mesh, other: &Mesh) {
     mesh.colors.extend(colors);
     mesh.faces
         .extend(other.faces.iter().map(|f| f.iter().map(|i| i + base).collect::<Vec<_>>()));
-    mesh.recalculate_normals();
 }
 
 pub fn transformed(mesh: &Mesh, m: Mat4) -> Mesh {

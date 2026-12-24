@@ -72,6 +72,13 @@ fn lost_detail_warning(lost: f32, voxel_size: f32) -> Option<String> {
     })
 }
 
+/// Says which texture layers a joined part has no room for.
+fn missing_labels(names: Vec<String>) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!("A part holds {} texture layers, so these were left out: {}", crate::texture::MAX_LAYERS, names.join(", "))
+    })
+}
+
 pub(crate) fn parse_color(v: &Value, default: [f32; 3]) -> [f32; 3] {
     if let Some(arr) = v.as_array() {
         if arr.len() >= 3 {
@@ -898,6 +905,9 @@ fn dispatch(
                 }
             };
 
+            if args["name"].is_null() {
+                scene.make_name_free(idx);
+            }
             if let Some(obj) = scene.objects.get_mut(idx) {
                 obj.transform.translation = pos;
                 obj.transform.rotation_deg = rot;
@@ -927,8 +937,14 @@ fn dispatch(
             let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(true);
             history.record("MCP: Mirror", scene);
             let mirrored = crate::modeling::mirrored(&scene.objects[idx].mesh, axis);
+            let mut reflection = Vec3::ONE;
+            reflection[axis] = -1.0;
+            let reflection = glam::Mat4::from_scale(reflection);
+            let labels = scene.objects[idx].textures.iter().map(|t| t.moved(reflection)).collect::<Vec<_>>();
+            let mut warnings = Vec::new();
             let id = if merge {
                 let obj = &mut scene.objects[idx];
+                warnings.extend(missing_labels(obj.add_layers(labels)));
                 crate::modeling::append(&mut obj.mesh, &mirrored);
                 obj.voxel_grid = None;
                 obj.id
@@ -942,14 +958,17 @@ fn dispatch(
                 obj.name = format!("{} (mirror)", src.name);
                 obj.transform = src.transform;
                 obj.mesh = mirrored;
+                obj.textures = labels;
                 obj.voxel_grid = None;
-                obj.id
+                let id = obj.id;
+                scene.make_name_free(new_idx);
+                id
             };
             let obj = scene.objects.iter().find(|o| o.id == id).unwrap();
             ui_state.status_message = format!("Mirrored '{}'", obj.name);
             IpcResponse::success(
                 format!("Mirrored across local {} into '{}'", ["X", "Y", "Z"][axis], obj.name),
-                json!({"object_id": id, "faces": obj.mesh.faces.len()}),
+                json!({"object_id": id, "name": obj.name, "faces": obj.mesh.faces.len(), "warnings": warnings}),
             )
         }
 
@@ -985,24 +1004,30 @@ fn dispatch(
                 let src = scene.objects[idx].clone();
                 let world = src.transform.matrix();
                 let mut m = glam::Mat4::IDENTITY;
-                for i in 1..count {
+                for _ in 1..count {
                     m = step * m;
                     let (s, r, t) = (world * m).to_scale_rotation_translation();
                     scene.selected_object = Some(idx);
                     let Some(new_idx) = scene.duplicate_selected() else { break };
                     let obj = &mut scene.objects[new_idx];
-                    obj.name = format!("{} {}", src.name, i + 1);
+                    obj.name = src.name.clone();
                     obj.transform.translation = t;
                     obj.transform.scale = s;
                     let (x, y, z) = r.to_euler(glam::EulerRot::XYZ);
                     obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
                     ids.push(obj.id);
+                    scene.make_name_free(new_idx);
                 }
+            }
+            let labels = &scene.objects[idx].textures;
+            let mut warnings = Vec::new();
+            if merge && !labels.is_empty() {
+                warnings.push("Only the first copy has the texture layers; use merge=false to have them on every copy");
             }
             ui_state.status_message = format!("Arrayed '{}' ×{count}", scene.objects[idx].name);
             IpcResponse::success(
                 format!("Created an array of {count}"),
-                json!({"object_ids": ids, "merged": merge}),
+                json!({"object_ids": ids, "merged": merge, "warnings": warnings}),
             )
         }
 
@@ -1060,6 +1085,9 @@ fn dispatch(
             let default_name = if req.tool == "add_lathe" { "Lathe" } else { "Sweep" };
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(default_name);
             let idx = scene.add_mesh_object(name, mesh, color);
+            if args["name"].is_null() {
+                scene.make_name_free(idx);
+            }
             let obj = &mut scene.objects[idx];
             obj.transform.translation = parse_vec3(&args["position"], Vec3::ZERO);
             obj.transform.rotation_deg = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
@@ -1102,9 +1130,15 @@ fn dispatch(
                 Ok(m) => m,
                 Err(e) => return IpcResponse::error(e),
             };
+            let to_target = target.transform.inverse_matrix() * tool.transform.matrix();
+            let labels = match op {
+                crate::modeling::BooleanOp::Union => tool.textures.iter().map(|t| t.moved(to_target)).collect(),
+                _ => Vec::new(),
+            };
             history.record("MCP: Boolean", scene);
             let target_id = scene.objects[idx].id;
             let obj = &mut scene.objects[idx];
+            let warnings: Vec<String> = missing_labels(obj.add_layers(labels)).into_iter().collect();
             obj.mesh = mesh;
             obj.voxel_grid = None;
             if !args.get("keep_tool").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1115,7 +1149,7 @@ fn dispatch(
             ui_state.status_message = format!("Boolean {:?} on '{}'", op, obj.name);
             IpcResponse::success(
                 format!("Applied {:?} to '{}'", op, obj.name),
-                json!({"object_id": target_id, "vertices": obj.mesh.positions.len(), "faces": obj.mesh.faces.len()}),
+                json!({"object_id": target_id, "vertices": obj.mesh.positions.len(), "faces": obj.mesh.faces.len(), "warnings": warnings}),
             )
         }
 

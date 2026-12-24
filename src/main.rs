@@ -6,6 +6,8 @@ mod bake;
 mod box_select;
 mod bvh;
 pub mod codec;
+#[cfg(test)]
+mod copy_tests;
 pub mod camera;
 pub mod gizmo;
 pub mod gltf;
