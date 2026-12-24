@@ -280,7 +280,7 @@ pub fn is_geometry_tool(tool: &str) -> bool {
 
 /// Clear per-project UI state (hover, clipping, measurements, comment focus, screenshots)
 /// when a different project replaces the scene.
-fn reset_project_ui(ui_state: &mut UiState) {
+pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.toast = None;
     ui_state.hover_preview_faces.clear();
     ui_state.hover_preview_obj_id = None;
