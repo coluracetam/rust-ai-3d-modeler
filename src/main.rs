@@ -1818,7 +1818,7 @@ fn main() {
                     let mut camera = OrbitCamera::default();
                     let mut history = UndoHistory::default();
                     let mut ui_state = UiState::default();
-                    let mut route = |req: &IpcRequest| {
+                    let resp = mcp::run_tool(&req, |req| {
                         mcp::send_to_live_gui(req).unwrap_or_else(|| {
                             mcp::execute_headless(
                                 req,
@@ -1831,12 +1831,7 @@ fn main() {
                                 &mut true,
                             )
                         })
-                    };
-                    let resp = if req.tool == "wait_for_feedback" {
-                        mcp::wait_for_feedback(&req.args, &mut route)
-                    } else {
-                        route(&req)
-                    };
+                    });
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&resp).unwrap_or_default()
