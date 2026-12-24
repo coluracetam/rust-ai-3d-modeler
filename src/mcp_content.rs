@@ -1,0 +1,181 @@
+//! What MCP clients get besides the text of an answer: the pictures a capture has taken, hints
+//! about which tools are harmless, and how to work with the app.
+use crate::ipc::IpcResponse;
+use crate::mcp::mcp_tool_definitions;
+use serde_json::{Value, json};
+use std::{fs, io};
+
+/// What an agent needs to know before its first call; the details are in each tool's description.
+pub const INSTRUCTIONS: &str = "Spatial Studio is a 3D modelling app that you control and the user reviews. \
+Units are metres and +Y is up. \
+To answer the user's feedback: get_comments (or wait_for_feedback to wait for it), select_comment_region for the exact faces they mean, begin_revision with the comment_id, edit, look at the result, finish_revision with a summary. The user then accepts it or asks for changes. \
+Look at your work: capture_views and capture_viewport return the picture itself. Call clear_selection first, because selected parts glow. \
+Before finishing, call check_mesh: it finds holes, flipped faces and parts that float or are too heavy for a game. \
+Refer to parts by object_id, name related parts Group/Part, send long build sequences through batch, and look in library_list before modelling something common.";
+
+/// Tools that change nothing at all: no scene, no project, no library and no file.
+const LOOK_ONLY: &[&str] = &[
+    "get_scene_info",
+    "get_comments",
+    "get_revisions",
+    "list_projects",
+    "library_list",
+    "query_geometry",
+    "measure",
+    "check_mesh",
+    "wait_for_feedback",
+];
+/// Tools whose effect undo does not bring back.
+const NOT_UNDOABLE: &[&str] = &["delete_comment", "library_delete_asset", "library_delete_section"];
+
+/// The tool list with hints that let a client run harmless calls without asking the user.
+pub fn tools_with_hints() -> Value {
+    let mut tools = mcp_tool_definitions();
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let name = &tool["name"].as_str().unwrap_or_default().to_string()[..];
+        let look_only = LOOK_ONLY.contains(&name);
+        let destructive = NOT_UNDOABLE.contains(&name);
+        if is_capture(name) {
+            let about = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{about} The result contains the picture, no need to open the file."));
+        }
+        tool["annotations"] = if look_only {
+            json!({ "readOnlyHint": true, "openWorldHint": false })
+        } else {
+            json!({ "readOnlyHint": false, "destructiveHint": destructive, "openWorldHint": false })
+        };
+    }
+    tools
+}
+
+/// Longest side of a picture sent to an agent. Models shrink larger ones, so more only costs time.
+const MAX_PICTURE_SIDE: u32 = 1568;
+/// Pictures sent with one batch; the files of the others are still there.
+const MAX_PICTURES: usize = 4;
+
+fn is_capture(tool: &str) -> bool {
+    matches!(tool, "capture_viewport" | "capture_views" | "capture_studio")
+}
+
+/// The pictures to send along with the answer to `tool`.
+pub fn pictures(tool: &str, response: &IpcResponse) -> Vec<Value> {
+    captured_files(tool, response).iter().filter_map(|path| picture(path)).collect()
+}
+
+/// The images a call has just written: one for a capture, the last few for a batch of them.
+fn captured_files(tool: &str, response: &IpcResponse) -> Vec<String> {
+    let path = |data: &Value| data["path"].as_str().map(String::from);
+    if is_capture(tool) && response.ok {
+        return path(&response.data).into_iter().collect();
+    }
+    if tool != "batch" {
+        return Vec::new();
+    }
+    let mut files: Vec<String> = Vec::new();
+    for result in response.data["results"].as_array().into_iter().flatten().rev() {
+        if result["ok"] == true
+            && is_capture(result["tool"].as_str().unwrap_or_default())
+            && let Some(file) = path(&result["data"])
+            // Several captures into one file: only the last one is still in it.
+            && !files.contains(&file)
+            && files.len() < MAX_PICTURES
+        {
+            files.push(file);
+        }
+    }
+    files.reverse();
+    files
+}
+
+/// An image file as MCP content, so the agent sees it without opening the file itself.
+fn picture(path: &str) -> Option<Value> {
+    use base64::Engine;
+    let mut png = fs::read(path).ok()?;
+    let image = image::load_from_memory(&png).ok()?;
+    if image.width().max(image.height()) > MAX_PICTURE_SIDE {
+        png.clear();
+        image
+            .resize(MAX_PICTURE_SIDE, MAX_PICTURE_SIDE, image::imageops::FilterType::Triangle)
+            .write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+    }
+    Some(json!({
+        "type": "image",
+        "data": base64::engine::general_purpose::STANDARD.encode(&png),
+        "mimeType": "image/png",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_png(name: &str, width: u32, height: u32) -> String {
+        let path = std::env::temp_dir().join(format!("rust_modeler_{}_{name}.png", std::process::id()));
+        image::RgbaImage::from_pixel(width, height, image::Rgba([200, 90, 40, 255])).save(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn size(content: &Value) -> (u32, u32) {
+        use base64::Engine;
+        assert_eq!((&content["type"], &content["mimeType"]), (&json!("image"), &json!("image/png")));
+        let data = content["data"].as_str().unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        let image = image::load_from_memory(&png).unwrap();
+        (image.width(), image.height())
+    }
+
+    #[test]
+    fn captures_come_back_as_pictures() {
+        let small = write_png("small", 320, 200);
+        let large = write_png("large", 3136, 1000);
+        let capture = |path: &str| IpcResponse::success("Rendered", json!({ "path": path }));
+
+        for tool in ["capture_viewport", "capture_views", "capture_studio"] {
+            assert_eq!(captured_files(tool, &capture(&small)), [small.clone()]);
+        }
+        assert_eq!(size(&picture(&small).unwrap()), (320, 200));
+        assert_eq!(size(&picture(&large).unwrap()), (1568, 500), "large pictures are shrunk");
+        assert!(picture("/nowhere/at/all.png").is_none());
+
+        // Other tools name files too, and a failed capture may leave an old picture behind.
+        assert!(captured_files("save_project", &capture(&small)).is_empty());
+        let mut failed = IpcResponse::error("No GPU");
+        failed.data = json!({ "path": small });
+        assert!(captured_files("capture_viewport", &failed).is_empty());
+
+        let done = |tool: &str, path: &str| json!({ "tool": tool, "ok": true, "data": { "path": path } });
+        let mut results = vec![
+            done("capture_viewport", &small),
+            done("save_project", "x.json"),
+            done("capture_views", &large),
+            done("capture_viewport", &small),
+        ];
+        let batch = |results: &[Value]| IpcResponse::success("Ran", json!({ "results": results }));
+        assert_eq!(captured_files("batch", &batch(&results)), [large.clone(), small.clone()]);
+        results.extend((0..9).map(|i| done("capture_viewport", &format!("{i}.png"))));
+        assert_eq!(captured_files("batch", &batch(&results)), ["5.png", "6.png", "7.png", "8.png"]);
+
+        for path in [small, large] {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn hints_name_real_tools_and_never_call_an_edit_harmless() {
+        let tools = tools_with_hints();
+        let tools = tools.as_array().unwrap();
+        for name in LOOK_ONLY.iter().chain(NOT_UNDOABLE) {
+            assert!(tools.iter().any(|t| t["name"] == *name), "{name}");
+        }
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            if tool["annotations"]["readOnlyHint"] == true {
+                assert!(crate::ipc::is_read_only(name) && !crate::ipc::is_export(name), "{name}");
+            }
+        }
+        for name in ["get_comments", "wait_for_feedback", "check_mesh", "finish_revision", "batch"] {
+            assert!(INSTRUCTIONS.contains(name) && tools.iter().any(|t| t["name"] == name), "{name}");
+        }
+    }
+}

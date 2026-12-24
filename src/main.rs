@@ -14,6 +14,7 @@ pub mod io;
 pub mod ipc;
 pub mod library;
 pub mod mcp;
+mod mcp_content;
 pub mod mesh;
 pub mod modeling;
 mod modeling_ops;

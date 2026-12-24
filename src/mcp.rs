@@ -800,7 +800,8 @@ pub fn run_mcp_stdio_server() {
                         "serverInfo": {
                             "name": "rust-modeler-mcp",
                             "version": "0.1.0"
-                        }
+                        },
+                        "instructions": crate::mcp_content::INSTRUCTIONS
                     }
                 })
             }
@@ -818,7 +819,7 @@ pub fn run_mcp_stdio_server() {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "tools": mcp_tool_definitions()
+                        "tools": crate::mcp_content::tools_with_hints()
                     }
                 })
             }
@@ -834,6 +835,7 @@ pub fn run_mcp_stdio_server() {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
+                let called = tool_name.clone();
                 let ipc_resp = if tool_name == "launch_gui_window" {
                     launch_gui_if_needed()
                 } else if tool_name == "wait_for_feedback" {
@@ -879,16 +881,14 @@ pub fn run_mcp_stdio_server() {
                 }))
                 .unwrap_or_else(|_| ipc_resp.message.clone());
 
+                let mut content = vec![json!({ "type": "text", "text": text_payload })];
+                content.extend(crate::mcp_content::pictures(&called, &ipc_resp));
+
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text_payload
-                            }
-                        ],
+                        "content": content,
                         "isError": !ipc_resp.ok
                     }
                 })
