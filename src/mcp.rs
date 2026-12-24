@@ -835,34 +835,14 @@ pub fn run_mcp_stdio_server() {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                let called = tool_name.clone();
-                let ipc_resp = if tool_name == "launch_gui_window" {
-                    launch_gui_if_needed()
-                } else if tool_name == "wait_for_feedback" {
-                    wait_for_feedback(&args, |req| {
-                        send_to_live_gui(req).unwrap_or_else(|| {
-                            execute_headless(
-                                req,
-                                &mut fallback_scene,
-                                &mut fallback_camera,
-                                &mut fallback_history,
-                                &mut fallback_ui,
-                                &mut fallback_shading,
-                                &mut fallback_wire,
-                                &mut fallback_grid,
-                            )
-                        })
-                    })
-                } else {
-                    let req = IpcRequest {
-                        tool: tool_name,
-                        args,
-                    };
-                    if let Some(live_resp) = send_to_live_gui(&req) {
-                        live_resp
-                    } else {
+                let req = IpcRequest {
+                    tool: tool_name,
+                    args,
+                };
+                let ipc_resp = run_tool(&req, |req| {
+                    send_to_live_gui(req).unwrap_or_else(|| {
                         execute_headless(
-                            &req,
+                            req,
                             &mut fallback_scene,
                             &mut fallback_camera,
                             &mut fallback_history,
@@ -871,8 +851,8 @@ pub fn run_mcp_stdio_server() {
                             &mut fallback_wire,
                             &mut fallback_grid,
                         )
-                    }
-                };
+                    })
+                });
 
                 let text_payload = serde_json::to_string_pretty(&json!({
                     "ok": ipc_resp.ok,
@@ -882,7 +862,7 @@ pub fn run_mcp_stdio_server() {
                 .unwrap_or_else(|_| ipc_resp.message.clone());
 
                 let mut content = vec![json!({ "type": "text", "text": text_payload })];
-                content.extend(crate::mcp_content::pictures(&called, &ipc_resp));
+                content.extend(crate::mcp_content::pictures(&req.tool, &ipc_resp));
 
                 json!({
                     "jsonrpc": "2.0",
@@ -907,6 +887,29 @@ pub fn run_mcp_stdio_server() {
         };
 
         write_jsonrpc_message(&mut stdout, &response, use_content_length);
+    }
+}
+
+/// Run one tool call from an agent. `--mcp` and `--cmd` both go through here, so they offer the
+/// same tools.
+///
+/// Launching the window and waiting for feedback happen in this process, since the editor's
+/// dispatcher has neither. Every other tool goes to `call`: the live editor or the headless scene.
+pub fn run_tool(req: &IpcRequest, call: impl FnMut(&IpcRequest) -> IpcResponse) -> IpcResponse {
+    run_tool_with(req, launch_gui_if_needed, call)
+}
+
+/// `run_tool` with the launcher passed in, because in a test the real one would start the test
+/// binary again.
+fn run_tool_with(
+    req: &IpcRequest,
+    launch: impl FnOnce() -> IpcResponse,
+    mut call: impl FnMut(&IpcRequest) -> IpcResponse,
+) -> IpcResponse {
+    match req.tool.as_str() {
+        "launch_gui_window" => launch(),
+        "wait_for_feedback" => wait_for_feedback(&req.args, call),
+        _ => call(req),
     }
 }
 
@@ -1177,6 +1180,38 @@ mod tests {
         fs::write(&path, "cut off").unwrap();
         assert_eq!(read_scene_or_backup(&path).unwrap().project_name, "First");
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// `--cmd` once sent `launch_gui_window` to the editor, which does not know it.
+    #[test]
+    fn the_editor_is_never_asked_to_launch_the_window_or_wait() {
+        let run = |tool: &str| {
+            let (mut launched, mut asked) = (false, Vec::new());
+            let req = IpcRequest {
+                tool: tool.into(),
+                args: json!({}),
+            };
+            let resp = run_tool_with(
+                &req,
+                || {
+                    launched = true;
+                    IpcResponse::success("launched", json!({}))
+                },
+                |req| {
+                    asked.push(req.tool.clone());
+                    IpcResponse::success("", json!({"feedback_batch": 1, "open_comments": 1}))
+                },
+            );
+            assert!(resp.ok, "{tool}: {}", resp.message);
+            (launched, asked)
+        };
+        assert_eq!(run("launch_gui_window"), (true, vec![]));
+        let polls = vec!["get_feedback_state".to_string(), "get_comments".to_string()];
+        assert_eq!(run("wait_for_feedback"), (false, polls));
+        assert_eq!(
+            run("get_scene_info"),
+            (false, vec!["get_scene_info".to_string()])
+        );
     }
 
     /// The suite must not read or write the unsaved work, projects or library of whoever runs it.
