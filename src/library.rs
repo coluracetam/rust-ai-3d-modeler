@@ -98,17 +98,12 @@ pub struct Section {
     pub subsections: Vec<Subsection>,
 }
 
-/// Library folder: `$RUST_MODELER_LIBRARY`, else `$XDG_DATA_HOME/rust_modeler/library`,
-/// else `~/.local/share/rust_modeler/library`.
+/// Library folder: `$RUST_MODELER_LIBRARY`, else `library` in the app's data folder.
 pub fn root() -> PathBuf {
-    let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(dir) = env("RUST_MODELER_LIBRARY") {
-        return dir;
-    }
-    env("XDG_DATA_HOME")
-        .or_else(|| env("HOME").map(|home| home.join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rust_modeler/library")
+    std::env::var_os("RUST_MODELER_LIBRARY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::project::data_dir().join("library"))
 }
 
 /// Section, subsection and asset names become file names, so keep them to one safe path part.

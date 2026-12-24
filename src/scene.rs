@@ -137,6 +137,10 @@ fn default_secondary_color() -> [f32; 3] {
     [0.25, 0.25, 0.28]
 }
 
+fn default_sharp_angle() -> f32 {
+    crate::mesh::DEFAULT_SHARP_ANGLE
+}
+
 fn default_texture_scale() -> f32 {
     2.5
 }
@@ -154,6 +158,10 @@ pub struct SceneObject {
     pub roughness: f32,
     pub metallic: f32,
     pub flat_shading: bool,
+    /// Edges where the surface turns by more than this many degrees are drawn sharp; at 180 the
+    /// whole part is smooth.
+    #[serde(default = "default_sharp_angle")]
+    pub sharp_angle: f32,
     #[serde(default)]
     pub pattern: ProceduralPattern,
     #[serde(default = "default_secondary_color")]
@@ -183,6 +191,7 @@ impl SceneObject {
             roughness: 0.45,
             metallic: 0.05,
             flat_shading: false,
+            sharp_angle: default_sharp_angle(),
             pattern: ProceduralPattern::None,
             secondary_color: [color[0] * 0.45, color[1] * 0.45, color[2] * 0.48],
             texture_scale: 2.5,
@@ -206,6 +215,7 @@ impl SceneObject {
             roughness: 0.55,
             metallic: 0.0,
             flat_shading: false,
+            sharp_angle: default_sharp_angle(),
             pattern: ProceduralPattern::None,
             secondary_color: [color[0] * 0.45, color[1] * 0.45, color[2] * 0.48],
             texture_scale: 2.5,
@@ -213,6 +223,16 @@ impl SceneObject {
             emission_strength: 0.0,
             textures: Vec::new(),
         }
+    }
+
+    /// How to shade the part: the angle beyond which its edges are sharp, or None for flat faces.
+    /// Smooth voxel surfaces have no edges of their own, only the grid's, so they stay smooth.
+    pub fn smoothing(&self) -> Option<f32> {
+        let voxels = self
+            .voxel_grid
+            .as_ref()
+            .is_some_and(|g| g.meshing_mode == crate::voxel::VoxelMeshingMode::SmoothSurfaceNets);
+        (!self.flat_shading).then_some(if voxels { 180.0 } else { self.sharp_angle })
     }
 
     pub fn rebuild_voxel_mesh(&mut self) {

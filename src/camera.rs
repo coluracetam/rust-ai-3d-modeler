@@ -60,6 +60,12 @@ pub struct OrbitCamera {
     pub orthographic: bool,
 }
 
+/// Closest orbit distance: a part a few millimetres across still fills the view.
+pub const MIN_DISTANCE: f32 = 0.01;
+/// The near plane never lies further out than this share of the orbit distance, so zooming in
+/// on a small part does not cut it open.
+const NEAR_SHARE: f32 = 0.05;
+
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
@@ -102,6 +108,11 @@ impl OrbitCamera {
         self.right().cross(self.forward()).normalize_or_zero()
     }
 
+    /// Near plane distance for the current zoom: `z_near`, or closer when looking at something small.
+    fn near(&self) -> f32 {
+        self.z_near.min(self.distance * NEAR_SHARE)
+    }
+
     pub fn view_matrix(&self) -> Mat4 {
         Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
     }
@@ -110,12 +121,12 @@ impl OrbitCamera {
         if self.orthographic {
             let half_h = self.distance * (self.fov_y_radians * 0.5).tan();
             let half_w = half_h * self.aspect.max(0.01);
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.z_near, self.z_far)
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near(), self.z_far)
         } else {
             Mat4::perspective_rh(
                 self.fov_y_radians,
                 self.aspect.max(0.01),
-                self.z_near,
+                self.near(),
                 self.z_far,
             )
         }
@@ -141,7 +152,7 @@ impl OrbitCamera {
 
     pub fn zoom(&mut self, scroll_delta: f32) {
         let zoom_factor = (1.0 - scroll_delta * 0.1).clamp(0.5, 2.0);
-        self.distance = (self.distance * zoom_factor).clamp(0.3, 200.0);
+        self.distance = (self.distance * zoom_factor).clamp(MIN_DISTANCE, 200.0);
     }
 
     /// First-person mouse look: the eye stays put and the view direction turns.
@@ -164,7 +175,7 @@ impl OrbitCamera {
     pub fn refocus(&mut self, distance: f32) {
         let eye = self.eye();
         let forward = self.forward();
-        self.distance = distance.clamp(0.3, 200.0);
+        self.distance = distance.clamp(MIN_DISTANCE, 200.0);
         self.target = eye + forward * self.distance;
     }
 
@@ -176,7 +187,7 @@ impl OrbitCamera {
             return;
         }
         let max_pitch = std::f32::consts::FRAC_PI_2 - 0.02;
-        self.distance = len.clamp(0.3, 200.0);
+        self.distance = len.clamp(MIN_DISTANCE, 200.0);
         self.pitch = (offset.y / len).clamp(-1.0, 1.0).asin().clamp(-max_pitch, max_pitch);
         self.yaw = offset.x.atan2(offset.z);
         self.target = eye - self.offset_dir() * self.distance;
@@ -184,7 +195,7 @@ impl OrbitCamera {
 
     /// Distance from the eye along the view axis for an NDC depth value.
     pub fn linear_depth(&self, ndc_z: f32) -> f32 {
-        let (n, f) = (self.z_near, self.z_far);
+        let (n, f) = (self.near(), self.z_far);
         if self.orthographic {
             n + ndc_z * (f - n)
         } else {
@@ -230,5 +241,43 @@ impl OrbitCamera {
         let x = (ndc.x + 1.0) * 0.5 * viewport_size.x;
         let y = (1.0 - ndc.y) * 0.5 * viewport_size.y;
         Some(Vec2::new(x, y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 2 cm part framed to fill the view lies wholly between the clip planes, in both
+    /// projections, and a point on it survives the trip to the screen and back.
+    #[test]
+    fn small_parts_are_not_cut_by_the_near_plane() {
+        let half = 0.01;
+        for orthographic in [false, true] {
+            let mut camera = OrbitCamera { orthographic, ..OrbitCamera::default() };
+            crate::agent_tools::frame_camera(&mut camera, (Vec3::splat(-half), Vec3::splat(half)), 1.2);
+            assert!(camera.distance < 0.1, "{}", camera.distance);
+            let view = Vec2::new(800.0, 500.0);
+            for corner in 0..8 {
+                let sign = |bit: usize| if corner >> bit & 1 == 0 { -half } else { half };
+                let p = Vec3::new(sign(0), sign(1), sign(2));
+                let screen = camera.world_to_screen(p, view).expect("corner is clipped");
+                let ray = camera.screen_ray(screen, view);
+                let along = (p - ray.origin).dot(ray.direction.normalize());
+                let miss = (ray.origin + ray.direction.normalize() * along).distance(p);
+                assert!(along > 0.0 && miss < 1e-4, "{orthographic} {p} {along} {miss}");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_reaches_small_parts_and_keeps_the_usual_near_plane() {
+        let mut camera = OrbitCamera::default();
+        assert_eq!(camera.near(), camera.z_near);
+        for _ in 0..200 {
+            camera.zoom(3.0);
+        }
+        assert_eq!(camera.distance, MIN_DISTANCE);
+        assert!(camera.near() < camera.distance * 0.1);
     }
 }

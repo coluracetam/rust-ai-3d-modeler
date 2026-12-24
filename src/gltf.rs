@@ -246,7 +246,7 @@ impl Geometry {
 }
 
 /// A part's triangles in its local space, with the colours the viewport shows (vertex
-/// colour times part colour) and flat or smooth normals.
+/// colour times part colour) and normals (smooth, with sharp edges, or flat).
 fn part_geometry(obj: &SceneObject) -> Geometry {
     let mesh = &obj.mesh;
     let mut out = Geometry::default();
@@ -254,31 +254,41 @@ fn part_geometry(obj: &SceneObject) -> Geometry {
         let vc = mesh.colors.get(vi).copied().unwrap_or([1.0; 3]);
         [0, 1, 2].map(|i| (vc[i] * obj.color[i]).clamp(0.0, 1.0))
     };
-    // Smooth parts share vertices between faces; only the ones a face uses are written.
-    let mut remap: Vec<u32> = vec![u32::MAX; if obj.flat_shading { 0 } else { mesh.positions.len() }];
+    // Faces share a vertex where they agree on its normal; only the ones a face uses are
+    // written. `remap` holds the first one written for a vertex, `more` those with other normals.
+    let normals = obj.smoothing().map(|angle| mesh.corner_normals(angle));
+    let mut remap: Vec<u32> = vec![u32::MAX; if normals.is_some() { mesh.positions.len() } else { 0 }];
+    let mut more: HashMap<(usize, [u32; 3]), u32> = HashMap::new();
+    let mut next_slot = 0;
     for (fi, face) in mesh.faces.iter().enumerate() {
+        let slot = next_slot;
+        next_slot += face.len();
         if face.len() < 3 || face.iter().any(|&v| v >= mesh.positions.len()) {
             continue;
         }
         let face_normal = mesh.face_normal(fi).try_normalize().unwrap_or(Vec3::Y);
         let corners: Vec<u32> = face
             .iter()
-            .map(|&vi| {
-                if !obj.flat_shading && remap[vi] != u32::MAX {
-                    return remap[vi];
-                }
+            .enumerate()
+            .map(|(corner, &vi)| {
+                let smooth = normals.as_ref().map(|n| n[slot + corner].try_normalize().unwrap_or(face_normal));
+                let normal = smooth.unwrap_or(face_normal).to_array();
                 let index = out.positions.len() as u32;
-                out.positions.push(mesh.positions[vi].to_array());
-                let normal = if obj.flat_shading {
-                    face_normal
-                } else {
-                    mesh.normals.get(vi).and_then(|n| n.try_normalize()).unwrap_or(face_normal)
-                };
-                out.normals.push(normal.to_array());
-                out.colors.push(color(vi));
-                if !obj.flat_shading {
-                    remap[vi] = index;
+                if smooth.is_some() {
+                    if remap[vi] == u32::MAX {
+                        remap[vi] = index;
+                    } else if out.normals[remap[vi] as usize] == normal {
+                        return remap[vi];
+                    } else {
+                        let shared = *more.entry((vi, normal.map(f32::to_bits))).or_insert(index);
+                        if shared != index {
+                            return shared;
+                        }
+                    }
                 }
+                out.positions.push(mesh.positions[vi].to_array());
+                out.normals.push(normal);
+                out.colors.push(color(vi));
                 index
             })
             .collect();
@@ -884,6 +894,26 @@ mod tests {
         scene
     }
 
+    /// Vertices are only repeated where a sharp edge needs two normals.
+    #[test]
+    fn sharp_edges_are_exported_and_gentle_ones_stay_shared() {
+        let part = |mesh: Mesh, angle: f32| {
+            let mut scene = Scene::empty();
+            scene.add_mesh_object("Part", mesh, [0.5; 3]);
+            scene.objects[0].sharp_angle = angle;
+            part_geometry(&scene.objects[0])
+        };
+        let cube = part(Mesh::cube(1.0), 40.0);
+        assert_eq!(cube.positions.len(), 24);
+        assert!(cube.normals.iter().all(|n| n.iter().filter(|v| v.abs() == 1.0).count() == 1));
+        assert_eq!(part(Mesh::cube(1.0), 180.0).positions.len(), 8);
+        let ball = Mesh::sphere(1.0, 24, 32);
+        let used: std::collections::HashSet<usize> = ball.faces.iter().flatten().copied().collect();
+        let smooth = part(ball, 40.0);
+        assert!(smooth.positions.len() <= used.len(), "{} from {}", smooth.positions.len(), used.len());
+        assert!(smooth.positions.iter().zip(&smooth.normals).all(|(p, n)| Vec3::from(*p).distance(Vec3::from(*n)) < 0.05));
+    }
+
     #[test]
     fn separate_parts_keep_names_groups_and_materials() {
         let scene = shelf();
@@ -897,7 +927,7 @@ mod tests {
         assert_eq!(doc["scenes"][0]["nodes"], json!([0]));
         assert_eq!(doc["nodes"][2]["translation"], json!([0.0, 2.0, 0.0]));
         assert_eq!((report.parts, report.meshes, report.materials, report.triangles), (3, 3, 3, 36));
-        // Flat shading unshares vertices (4 per quad); smooth parts keep theirs.
+        // Flat shading unshares vertices (4 per quad).
         assert_eq!(doc["accessors"][0]["count"], 24);
         // Uniform parts carry their colour in the material, not per vertex.
         assert!(doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"].is_null());

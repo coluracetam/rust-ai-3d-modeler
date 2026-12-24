@@ -199,6 +199,55 @@ fn de_faces<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<Vec<usi
     crate::codec::faces::deserialize(d).map(Shared::new)
 }
 
+/// Edges where the surface turns by more than this many degrees are drawn sharp unless a part
+/// says otherwise. Matches what baking for export does.
+pub const DEFAULT_SHARP_ANGLE: f32 = 40.0;
+
+/// One corner of a face, for `Mesh::corner_normals`.
+#[derive(Clone, Copy, Default)]
+struct Corner {
+    /// Its place among all face corners.
+    slot: u32,
+    /// The normal of its face.
+    normal: Vec3,
+    /// Its vertex, and the ones before and after it around the face.
+    at: u32,
+    before: u32,
+    after: u32,
+}
+
+/// Group the corners around one point: two faces belong together when they share an edge there
+/// across which the normal turns by no more than the angle whose cosine is `sharp`. Returns the
+/// first corner of the group each corner is in.
+fn gentle_groups(here: &[Corner], points: &[u32], sharp: f32) -> Vec<usize> {
+    fn root(groups: &mut [usize], mut i: usize) -> usize {
+        while groups[i] != i {
+            groups[i] = groups[groups[i]];
+            i = groups[i];
+        }
+        i
+    }
+    // The far ends of the edges leaving this point, with the corners beside each.
+    let mut edges: Vec<(u32, usize)> = here
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| [(points[c.before as usize], i), (points[c.after as usize], i)])
+        .collect();
+    edges.sort_unstable();
+    let mut groups: Vec<usize> = (0..here.len()).collect();
+    for beside in edges.chunk_by(|a, b| a.0 == b.0) {
+        for (k, &(_, i)) in beside.iter().enumerate() {
+            for &(_, j) in &beside[k + 1..] {
+                if here[i].normal.dot(here[j].normal) >= sharp {
+                    let (a, b) = (root(&mut groups, i), root(&mut groups, j));
+                    groups[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    (0..here.len()).map(|i| root(&mut groups, i)).collect()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mesh {
     #[serde(serialize_with = "crate::codec::vec3s::serialize", deserialize_with = "de_vec3s")]
@@ -527,6 +576,125 @@ impl Mesh {
             })
             .collect();
         self.bump_version();
+    }
+
+    /// The welded point of each vertex: vertices at exactly the same position share one. Parts
+    /// split their vertices where the colour changes, and that alone must not make an edge sharp.
+    fn welded_points(&self) -> (Vec<u32>, usize) {
+        const EMPTY: u32 = u32::MAX;
+        let size = (self.positions.len() * 2).next_power_of_two().max(16);
+        let mut slots = vec![EMPTY; size];
+        let mut firsts: Vec<Vec3> = Vec::with_capacity(self.positions.len());
+        let points = self
+            .positions
+            .iter()
+            .map(|&p| {
+                // Adding 0 turns -0 into 0, which compares equal but has other bits.
+                let [x, y, z] = (p + Vec3::ZERO).to_array().map(|v| v.to_bits() as u64);
+                let hash = (x ^ y.rotate_left(21) ^ z.rotate_left(42)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut slot = (hash >> 32) as usize & (size - 1);
+                while slots[slot] != EMPTY && firsts[slots[slot] as usize] != p {
+                    slot = (slot + 1) & (size - 1);
+                }
+                if slots[slot] == EMPTY {
+                    slots[slot] = firsts.len() as u32;
+                    firsts.push(p);
+                }
+                slots[slot]
+            })
+            .collect();
+        (points, firsts.len())
+    }
+
+    /// One shading normal per face corner, in face order: smooth across gentle edges, and
+    /// broken along edges where the surface turns by more than `sharp_angle` degrees.
+    ///
+    /// Around each point the faces are grouped by walking over its gentle edges, and every group
+    /// gets the average of its faces, weighted by the angle each has there so that it does not
+    /// matter how a flat side is divided. At 180 nothing is sharp and `normals` is used as is.
+    pub fn corner_normals(&self, sharp_angle: f32) -> Vec<Vec3> {
+        if sharp_angle >= 179.9 {
+            let normal = |&v: &usize| self.normals.get(v).copied().unwrap_or(Vec3::Y);
+            return self.faces.iter().flatten().map(normal).collect();
+        }
+        let usable = |face: &[usize]| face.len() >= 3 && face.iter().all(|&v| v < self.positions.len());
+        let (points, point_count) = self.welded_points();
+
+        // The corners at each point, back to back: point p owns starts[p]..starts[p + 1].
+        let mut starts = vec![0usize; point_count + 2];
+        for &v in self.faces.iter().filter(|f| usable(f)).flatten() {
+            starts[points[v] as usize + 2] += 1;
+        }
+        for p in 2..starts.len() {
+            starts[p] += starts[p - 1];
+        }
+        let mut corners = vec![Corner::default(); starts[point_count + 1]];
+        let mut slot = 0;
+        for (fi, face) in self.faces.iter().enumerate() {
+            if usable(face) {
+                let normal = self.face_normal(fi);
+                for (i, &v) in face.iter().enumerate() {
+                    let next = &mut starts[points[v] as usize + 1];
+                    corners[*next] = Corner {
+                        slot: (slot + i) as u32,
+                        normal,
+                        at: v as u32,
+                        before: face[if i == 0 { face.len() - 1 } else { i - 1 }] as u32,
+                        after: face[if i + 1 == face.len() { 0 } else { i + 1 }] as u32,
+                    };
+                    *next += 1;
+                }
+            }
+            slot += face.len();
+        }
+
+        let mut out = vec![Vec3::Y; slot];
+        let angle = sharp_angle.clamp(0.0, 180.0).to_radians();
+        // A hair of slack, so the edges of a nine-sided column count as the 40 degrees they are.
+        let sharp = angle.cos() - 1e-4;
+        let surely_gentle = (angle * 0.5).cos();
+        // A face without an area has no direction of its own.
+        let flat = |c: &Corner| c.normal == Vec3::ZERO;
+        let weighted = |c: &Corner| {
+            let [at, before, after] = [c.at, c.before, c.after].map(|v| self.positions[v as usize]);
+            let (a, b) = ((before - at).normalize_or_zero(), (after - at).normalize_or_zero());
+            c.normal * a.dot(b).clamp(-1.0, 1.0).acos()
+        };
+        // The average of a group; exactly the face normal when its faces are parallel.
+        let average = |group: &mut dyn Iterator<Item = &Corner>| {
+            let (mut first, mut same, mut sum) = (Vec3::ZERO, true, Vec3::ZERO);
+            for c in group.filter(|c| !flat(c)) {
+                if first == Vec3::ZERO {
+                    first = c.normal;
+                }
+                same &= c.normal == first;
+                sum += weighted(c);
+            }
+            if same { first } else { sum.normalize_or(first) }
+        };
+        for p in 0..point_count {
+            let here = &corners[starts[p]..starts[p + 1]];
+            let Some(first) = here.iter().find(|c| !flat(c)).map(|c| c.normal) else { continue };
+            // Most points lie on a flat or gently curved surface and need no grouping.
+            let all = if here.iter().all(|c| c.normal == first) { first } else { average(&mut here.iter()) };
+            if here.iter().all(|c| flat(c) || c.normal.dot(all) >= surely_gentle) {
+                here.iter().for_each(|c| out[c.slot as usize] = all);
+                continue;
+            }
+            let groups = gentle_groups(here, &points, sharp);
+            for (i, c) in here.iter().enumerate() {
+                if flat(c) {
+                    out[c.slot as usize] = all;
+                } else if groups[i] == i {
+                    let mut members = here.iter().zip(&groups).filter(|&(_, &g)| g == i).map(|(c, _)| c);
+                    let normal = average(&mut members);
+                    for (c, _) in here.iter().zip(&groups).filter(|&(c, &g)| g == i && !flat(c)) {
+                        out[c.slot as usize] = normal;
+                    }
+                }
+            }
+        }
+        out
     }
 
     // =========================================================================
@@ -1735,26 +1903,26 @@ impl Mesh {
     // GPU BUFFER GENERATION
     // =========================================================================
 
-    pub fn build_gpu_triangles(&self, base_color: [f32; 3], flat_shading: bool) -> Vec<GpuVertex> {
+    /// Triangles for drawing. `smoothing` is the sharp edge angle (see `corner_normals`), or None
+    /// to shade every face flat.
+    pub fn build_gpu_triangles(&self, base_color: [f32; 3], smoothing: Option<f32>) -> Vec<GpuVertex> {
         let mut out = Vec::with_capacity(self.faces.len() * 6);
+        let normals = smoothing.map(|angle| self.corner_normals(angle));
+        let mut next_slot = 0;
         for (fi, face) in self.faces.iter().enumerate() {
+            let slot = next_slot;
+            next_slot += face.len();
             if face.len() < 3 {
                 continue;
             }
             let is_face_selected = self.selected_faces.contains(&fi);
             let face_n = self.face_normal(fi);
 
-            let v0_idx = face[0];
             for i in 1..(face.len() - 1) {
-                let v1_idx = face[i];
-                let v2_idx = face[i + 1];
-                for &vi in &[v0_idx, v1_idx, v2_idx] {
+                for corner in [0, i, i + 1] {
+                    let vi = face[corner];
                     let pos = self.positions[vi].to_array();
-                    let norm = if flat_shading {
-                        face_n.to_array()
-                    } else {
-                        self.normals.get(vi).copied().unwrap_or(face_n).to_array()
-                    };
+                    let norm = normals.as_ref().map_or(face_n, |n| n[slot + corner]).to_array();
                     let vc = self.colors.get(vi).copied().unwrap_or([1.0, 1.0, 1.0]);
                     let mut col = [
                         vc[0] * base_color[0],
@@ -2177,5 +2345,99 @@ mod cache_tests {
         mesh.invalidate_caches();
         assert!(clone.bounds().0.x > -10.0);
         assert!(mesh.bounds().0.x <= -50.0);
+    }
+}
+
+#[cfg(test)]
+mod shading_tests {
+    use super::*;
+
+    /// (face normal, shading normal, position) of every corner.
+    fn corners(mesh: &Mesh, angle: f32) -> Vec<(Vec3, Vec3, Vec3)> {
+        let normals = mesh.corner_normals(angle);
+        let faces = mesh.faces.iter().enumerate();
+        let at = faces.flat_map(|(fi, face)| face.iter().map(move |&v| (mesh.face_normal(fi), mesh.positions[v])));
+        at.zip(normals).map(|((face, p), n)| (face, n, p)).collect()
+    }
+
+    #[test]
+    fn cube_edges_are_sharp_unless_everything_is_smooth() {
+        let cube = Mesh::cube(2.0);
+        assert!(corners(&cube, DEFAULT_SHARP_ANGLE).iter().all(|(face, n, _)| face == n));
+        // 91 degrees takes in the right angles, 180 is the plain vertex normal.
+        for angle in [91.0, 180.0] {
+            assert!(corners(&cube, angle).iter().all(|(_, n, p)| n.distance(p.normalize()) < 1e-5));
+        }
+    }
+
+    #[test]
+    fn round_sides_stay_smooth_beside_sharp_rims() {
+        for segments in [9, 32] {
+            for (face, n, p) in corners(&Mesh::cylinder(0.5, 2.0, segments), DEFAULT_SHARP_ANGLE) {
+                let expected = if face.y.abs() > 0.9 { face } else { Vec3::new(p.x, 0.0, p.z).normalize() };
+                assert!(n.distance(expected) < 1e-3, "{segments}: {n} instead of {expected}");
+            }
+        }
+        // Eight sides turn by 45 degrees each: a column with facets.
+        assert!(corners(&Mesh::cylinder(0.5, 2.0, 8), DEFAULT_SHARP_ANGLE).iter().all(|(f, n, _)| f.distance(*n) < 1e-5));
+    }
+
+    /// Painting a face splits its vertices, which must not show up as an edge.
+    #[test]
+    fn painting_does_not_break_smooth_shading() {
+        let plain = Mesh::sphere(1.0, 24, 32);
+        let mut painted = plain.clone();
+        crate::modeling_ops::paint_faces(&mut painted, &(40..90).collect(), [1.0, 0.0, 0.0], 1.0);
+        assert!(painted.positions.len() > plain.positions.len());
+        painted.recalculate_normals();
+        assert_eq!(plain.corner_normals(DEFAULT_SHARP_ANGLE), painted.corner_normals(DEFAULT_SHARP_ANGLE));
+    }
+
+    /// A hole drilled through a block: round inside, crisp rim, and flat where the cut left the
+    /// block in many pieces.
+    #[test]
+    fn boolean_cuts_shade_like_the_parts() {
+        use crate::modeling::{BooleanOp, boolean};
+        let drill = Mesh::cylinder(0.4, 3.0, 32);
+        let cut = boolean(&Mesh::cube(2.0), Mat4::IDENTITY, &drill, Mat4::IDENTITY, BooleanOp::Subtract, [1.0; 3]).unwrap();
+        for (face, n, p) in corners(&cut, DEFAULT_SHARP_ANGLE) {
+            let inside = face.y.abs() < 0.1 && Vec3::new(p.x, 0.0, p.z).length() < 0.41;
+            let expected = if inside { -Vec3::new(p.x, 0.0, p.z).normalize() } else { face };
+            assert!(n.distance(expected) < 1e-3, "{n} instead of {expected} at {p}");
+        }
+    }
+
+    #[test]
+    fn unusable_faces_keep_every_corner_in_its_place() {
+        let mut mesh = Mesh::cube(2.0);
+        let faces: &mut Vec<Vec<usize>> = &mut mesh.faces;
+        faces.insert(0, vec![0, 1]);
+        faces.insert(3, vec![0, 1, 1]);
+        faces.push(vec![0, 1, 99]);
+        let normals = mesh.corner_normals(DEFAULT_SHARP_ANGLE);
+        assert_eq!(normals.len(), 24 + 8);
+        assert_eq!(normals[2..6], [Vec3::Z; 4]);
+        assert!(normals.iter().all(|n| n.is_normalized()));
+        assert!(Mesh::default().corner_normals(DEFAULT_SHARP_ANGLE).is_empty());
+    }
+
+    /// Prints the cost on a dense mesh: `cargo test corner_normal_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement"]
+    fn corner_normal_cost() {
+        let mesh = Mesh::sphere(1.0, 700, 700);
+        let time = |label: &str, work: &dyn Fn()| {
+            let best = (0..5).map(|_| {
+                let start = std::time::Instant::now();
+                work();
+                start.elapsed()
+            });
+            println!("{label}: {:?}", best.min().unwrap());
+        };
+        println!("{} faces", mesh.faces.len());
+        time("vertex normals", &|| mesh.clone().recalculate_normals());
+        time("corner normals", &|| drop(mesh.corner_normals(DEFAULT_SHARP_ANGLE)));
+        time("triangles, all smooth", &|| drop(mesh.build_gpu_triangles([1.0; 3], Some(180.0))));
+        time("triangles, sharp edges", &|| drop(mesh.build_gpu_triangles([1.0; 3], Some(DEFAULT_SHARP_ANGLE))));
     }
 }

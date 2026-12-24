@@ -169,12 +169,13 @@ struct Source {
     scale: Vec3,
     /// Image layers (titles, labels), in the part's local space.
     layers: Vec<TextureLayer>,
+    /// For parts with layers, one per triangle.
     layer_triangles: Vec<LayerTriangle>,
-    smooth_normals: Option<crate::mesh::Shared<Vec<Vec3>>>,
 }
 
 struct LayerTriangle {
-    face_normal: Vec3,
+    /// Shading normals at the corners: a layer only shows where they face it, as in the viewport.
+    normals: [Vec3; 3],
     density: f32,
 }
 
@@ -196,8 +197,12 @@ impl Source {
             .collect();
         let mut tris = Vec::new();
         let mut layer_triangles = Vec::new();
-        let smooth_normals = (!obj.textures.is_empty() && !obj.flat_shading).then(|| mesh.normals.clone());
+        let smooth = if obj.textures.is_empty() { None } else { obj.smoothing() };
+        let corner_normals = smooth.map(|angle| mesh.corner_normals(angle));
+        let mut next_slot = 0;
         for (fi, face) in mesh.faces.iter().enumerate() {
+            let slot = next_slot;
+            next_slot += face.len();
             if face.len() < 3 || face.iter().any(|&v| v >= positions.len()) {
                 continue;
             }
@@ -209,19 +214,18 @@ impl Source {
                 if area > 0.0 && area.is_finite() {
                     tris.push(tri);
                     if !obj.textures.is_empty() {
-                        let normals = tri.map(|v| {
-                            smooth_normals.as_ref().and_then(|n| n.get(v as usize)).copied().unwrap_or(face_normal)
-                        });
+                        let normals = [0, i, i + 1]
+                            .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
                         let points = tri.map(|v| mesh.positions[v as usize]);
                         let density = obj.textures.iter().map(|layer| {
                             layer_density(layer, scale, points, normals)
                         }).fold(0.0, f32::max);
-                        layer_triangles.push(LayerTriangle { face_normal, density });
+                        layer_triangles.push(LayerTriangle { normals, density });
                     }
                 }
             }
         }
-        Self { positions, colors, tris, scale, layers: obj.textures.clone(), layer_triangles, smooth_normals }
+        Self { positions, colors, tris, scale, layers: obj.textures.clone(), layer_triangles }
     }
 }
 
@@ -282,7 +286,7 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
         mix(v.to_bits() as u64);
     }
     if !obj.textures.is_empty() {
-        mix(obj.flat_shading as u64);
+        mix(obj.smoothing().map_or(u64::MAX, |angle| angle.to_bits() as u64));
         if !obj.flat_shading {
             for n in mesh.normals.iter() {
                 for v in n.to_array() {
@@ -513,11 +517,12 @@ impl Source {
             // Layers live in local space; the source is in sized space (local times scale).
             let [la, lb, lc] = [a, b, c].map(|v| v / self.scale);
             let point = la * bary[0] + lb * bary[1] + lc * bary[2];
-            let face_normal = layer_triangle.face_normal;
-            let local_normal = self.smooth_normals.as_ref().map_or(face_normal, |normals| {
-                let [a, b, c] = tri.map(|v| normals.get(v as usize).copied().unwrap_or(face_normal));
-                (a * bary[0] + b * bary[1] + c * bary[2]).normalize_or_zero()
-            });
+            let [na, nb, nc] = layer_triangle.normals;
+            let local_normal = if na == nb && nb == nc {
+                na
+            } else {
+                (na * bary[0] + nb * bary[1] + nc * bary[2]).normalize_or_zero()
+            };
             color = apply_layers(&self.layers, color, point, local_normal);
             density = layer_triangle.density;
         }

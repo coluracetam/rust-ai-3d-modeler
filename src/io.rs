@@ -13,6 +13,7 @@ use std::path::Path;
 pub fn export_obj_string(scene: &Scene) -> String {
     let mut out = String::from("# Exported by Rust 3D Modeler\n");
     let mut v_offset = 1usize;
+    let mut vn_offset = 1usize;
 
     for obj in &scene.objects {
         if !obj.visible {
@@ -39,22 +40,31 @@ pub fn export_obj_string(scene: &Scene) -> String {
             out.push_str(&format!("v {:.6} {:.6} {:.6}\n", wp.x, wp.y, wp.z));
         }
 
-        for &n in &obj.mesh.normals {
-            let wn = normal_mat.transform_vector3(n).normalize_or_zero();
-            out.push_str(&format!("vn {:.6} {:.6} {:.6}\n", wn.x, wn.y, wn.z));
-        }
-
-        for face in &obj.mesh.faces {
+        // Normals as shown: per corner, each different one written once.
+        let corner_normals = obj.smoothing().map(|angle| obj.mesh.corner_normals(angle));
+        let mut written: HashMap<[u32; 3], usize> = HashMap::new();
+        let mut faces = String::new();
+        let mut next_slot = 0;
+        for (fi, face) in obj.mesh.faces.iter().enumerate() {
+            let slot = next_slot;
+            next_slot += face.len();
             if face.len() < 3 {
                 continue;
             }
-            out.push('f');
-            for &vi in face {
-                let idx = vi + v_offset;
-                out.push_str(&format!(" {}//{}", idx, idx));
+            faces.push('f');
+            for (corner, &vi) in face.iter().enumerate() {
+                let n = corner_normals.as_ref().map_or_else(|| obj.mesh.face_normal(fi), |n| n[slot + corner]);
+                let normal = *written.entry(n.to_array().map(f32::to_bits)).or_insert_with(|| {
+                    let wn = normal_mat.transform_vector3(n).normalize_or_zero();
+                    out.push_str(&format!("vn {:.6} {:.6} {:.6}\n", wn.x, wn.y, wn.z));
+                    vn_offset += 1;
+                    vn_offset - 1
+                });
+                faces.push_str(&format!(" {}//{}", vi + v_offset, normal));
             }
-            out.push('\n');
+            faces.push('\n');
         }
+        out.push_str(&faces);
 
         v_offset += obj.mesh.positions.len();
     }
@@ -512,4 +522,37 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
     let mut mesh = Mesh::new(positions, faces);
     mesh.colors = colors.into();
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obj_normals_match_the_viewport_and_round_trip() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Smooth", Mesh::cube(1.0), [1.0; 3]);
+        scene.add_mesh_object("Flat", Mesh::cube(1.0), [1.0; 3]);
+        scene.objects[1].flat_shading = true;
+        let text = export_obj_string(&scene);
+        let normals: Vec<Vec3> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("vn "))
+            .map(|l| Vec3::from_slice(&l.split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f32>>()))
+            .collect();
+        assert_eq!(normals.len(), 12, "six per cube");
+        let positions: Vec<Vec3> = import_obj_str(&text).unwrap().positions.to_vec();
+        let mut faces = 0;
+        for line in text.lines().filter_map(|l| l.strip_prefix("f ")) {
+            faces += 1;
+            for corner in line.split(' ') {
+                let (v, n) = corner.split_once("//").unwrap();
+                let (p, n) = (positions[v.parse::<usize>().unwrap() - 1], normals[n.parse::<usize>().unwrap() - 1]);
+                // Every corner of a cube side lies half a unit out along that side's normal.
+                assert!((p.dot(n) - 0.5).abs() < 1e-5, "{line}");
+            }
+        }
+        assert_eq!(faces, 12);
+        assert_eq!(import_obj_str(&text).unwrap().faces.len(), 12);
+    }
 }

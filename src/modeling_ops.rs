@@ -872,13 +872,19 @@ pub fn check_mesh(mesh: &Mesh) -> MeshReport {
     for (fi, face) in mesh.faces.iter().enumerate() {
         if face.len() < 3 || mesh.face_area(fi) < 1e-10 {
             degenerate += 1;
+        }
+        // A face too thin to have an area still joins its neighbours, unless welding turns it
+        // into a line.
+        let mut ring: Vec<_> = face.iter().map(|&v| key(mesh.positions[v])).collect();
+        ring.dedup();
+        while ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 {
             continue;
         }
-        for i in 0..face.len() {
-            let (a, b) = (key(mesh.positions[face[i]]), key(mesh.positions[face[(i + 1) % face.len()]]));
-            if a == b {
-                continue;
-            }
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
             *edges.entry(if a <= b { (a, b) } else { (b, a) }).or_default() += 1;
             *directed.entry((a, b)).or_default() += 1;
         }

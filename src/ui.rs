@@ -366,6 +366,27 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// The world-space section plane these settings describe.
+    fn section_plane(&self) -> Option<[f32; 4]> {
+        let sign = if self.clip_flip { -1.0 } else { 1.0 };
+        self.clip_enabled.then(|| {
+            let mut plane = [0.0, 0.0, 0.0, -self.clip_offset * sign];
+            plane[self.clip_axis] = sign;
+            plane
+        })
+    }
+
+    /// Take the settings over from a scene that is already cut (`section_plane` reversed).
+    pub fn adopt_section_plane(&mut self, plane: Option<[f32; 4]>) {
+        let axis = plane.and_then(|p| (0..3).find(|&axis| p[axis] != 0.0).map(|axis| (axis, p)));
+        self.clip_enabled = axis.is_some();
+        if let Some((axis, p)) = axis {
+            self.clip_axis = axis;
+            self.clip_flip = p[axis] < 0.0;
+            self.clip_offset = -p[3] / p[axis];
+        }
+    }
+
     /// True while a modal surface (dialog or lightbox) owns Escape and pointer input.
     pub fn modal_open(&self) -> bool {
         self.project_dialog.is_some()
@@ -507,6 +528,19 @@ fn effective_status(c: &SpatialComment) -> CommentStatus {
 // ---------------------------------------------------------------------------
 // Typography & theme
 // ---------------------------------------------------------------------------
+
+/// A shortcut as the user's keyboard writes it. These use `Modifiers::command`: Cmd on a Mac,
+/// Ctrl elsewhere. (The box selector and the click modifiers are Ctrl on every system.)
+fn command_key(keys: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return format!("Ctrl+{keys}");
+    }
+    match keys.strip_prefix("Shift+") {
+        Some(key) => format!("⇧⌘{key}"),
+        None if keys.len() > 1 => format!("⌘ {keys}"),
+        None => format!("⌘{keys}"),
+    }
+}
 
 fn medium_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("Studio Medium".into()))
@@ -1338,7 +1372,7 @@ pub fn frame_all(scene: &Scene, camera: &mut OrbitCamera) {
     if min.x <= max.x {
         camera.target = (min + max) * 0.5;
         camera.distance =
-            ((max - min).length() * 0.45 / (camera.fov_y_radians * 0.5).sin()).clamp(0.4, 200.0);
+            ((max - min).length() * 0.45 / (camera.fov_y_radians * 0.5).sin()).clamp(crate::camera::MIN_DISTANCE, 200.0);
     }
 }
 
@@ -1377,7 +1411,7 @@ pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
         let radius = (max - min).length() * 0.5;
         let half = (camera.fov_y_radians * 0.5)
             .min(((camera.fov_y_radians * 0.5).tan() * camera.aspect).atan());
-        camera.distance = (radius / half.sin().max(0.1) * 1.2).clamp(0.4, 200.0);
+        camera.distance = (radius / half.sin().max(0.1) * 1.2).clamp(crate::camera::MIN_DISTANCE, 200.0);
     }
 }
 
@@ -1468,6 +1502,11 @@ pub fn draw_ui(
     let can_undo = !comparing && !in_progress;
     draw_toast(ctx, state, if can_undo { history.undo_id() } else { None });
     draw_command_palette(ctx, scene, camera, renderer, history, state, comparing, in_progress);
+    // The toolbar, the Inspect tab and the palette all switch the cut, so apply it once here.
+    scene.clip_plane = state.section_plane();
+    if let Some(wait) = agent_presence_changes_in(state) {
+        ctx.request_repaint_after(wait);
+    }
 
     if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
         state.palette_open = !state.palette_open;
@@ -1564,11 +1603,11 @@ fn draw_header(
                         ui.add_enabled(enabled, egui::Button::new(icon_text(glyph, text)).shortcut_text(keys))
                             .clicked()
                     };
-                    if item(ui, icon::FOLDERS, "Projects…", "Ctrl+O", true) {
+                    if item(ui, icon::FOLDERS, "Projects…", &command_key("O"), true) {
                         open_projects(state, false);
                         ui.close_menu();
                     }
-                    if item(ui, icon::FILE_PLUS, "New project…", "Ctrl+N", !comparing) {
+                    if item(ui, icon::FILE_PLUS, "New project…", &command_key("N"), !comparing) {
                         open_projects(state, true);
                         ui.close_menu();
                     }
@@ -1626,7 +1665,7 @@ fn draw_header(
                             .stroke(egui::Stroke::NONE)
                             .fill(ACCENT),
                         )
-                        .on_hover_text("Save project  ·  Ctrl+S")
+                        .on_hover_text(format!("Save project  ·  {}", command_key("S")))
                         .clicked()
                     {
                         if scene.project_path.is_some() {
@@ -1640,7 +1679,7 @@ fn draw_header(
                     if icon_button(
                         ui,
                         icon::ARROW_CLOCKWISE,
-                        if history.can_redo() { "Redo  ·  Ctrl+Shift+Z" } else { "Nothing to redo" },
+                        &if history.can_redo() { format!("Redo  ·  {}", command_key("Shift+Z")) } else { "Nothing to redo".into() },
                         false,
                         history.can_redo() && blocked,
                     )
@@ -1651,7 +1690,7 @@ fn draw_header(
                     if icon_button(
                         ui,
                         icon::ARROW_COUNTER_CLOCKWISE,
-                        if history.can_undo() { "Undo  ·  Ctrl+Z" } else { "Nothing to undo" },
+                        &if history.can_undo() { format!("Undo  ·  {}", command_key("Z")) } else { "Nothing to undo".into() },
                         false,
                         history.can_undo() && blocked,
                     )
@@ -1715,7 +1754,7 @@ fn draw_header(
                     if rect.width() > 230.0 {
                         let key = egui::Rect::from_center_size(rect.right_center() - egui::vec2(30.0, 0.0), egui::vec2(47.0, 21.0));
                         p.rect_filled(key, 5, CARD_HI);
-                        p.text(key.center(), egui::Align2::CENTER_CENTER, "Ctrl K", medium_font(12.0), MUTED);
+                        p.text(key.center(), egui::Align2::CENTER_CENTER, command_key("K").replace('+', " "), medium_font(12.0), MUTED);
                     }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         state.palette_open = true;
@@ -1759,6 +1798,19 @@ fn agent_presence(scene: &Scene, state: &UiState) -> (String, Color32, bool) {
         Some(t) => (format!("Agent idle · last seen {}", ago(t.elapsed())), SUBTLE, false),
         None => ("No agent connected".into(), SUBTLE, false),
     }
+}
+
+/// When the label from `agent_presence` next changes on its own, without any input.
+fn agent_presence_changes_in(state: &UiState) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    let listening = state
+        .agent_listening
+        .and_then(|t| Duration::from_secs(3).checked_sub(t.elapsed()));
+    // "5s ago" counts up every second at first, then the label only changes by the minute.
+    let seen = state
+        .last_agent_activity
+        .map(|t| Duration::from_secs(if t.elapsed().as_secs() < 60 { 1 } else { 30 }));
+    listening.into_iter().chain(seen).min()
 }
 
 fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
@@ -2011,7 +2063,7 @@ fn scene_parts_tab(
             let tip = match (comparing, chosen.len()) {
                 (true, _) => "Return to the live scene to delete parts".to_string(),
                 (_, 0) => "Select a part to delete it".to_string(),
-                (_, n) => format!("Delete {}  ·  Del  (Ctrl+Z brings it back)", plural(n, "selected part", "selected parts")),
+                (_, n) => format!("Delete {}  ·  Del  ({} brings it back)", plural(n, "selected part", "selected parts"), command_key("Z")),
             };
             if icon_button(ui, icon::TRASH, &tip, false, !chosen.is_empty() && !comparing).clicked() {
                 delete_parts(state, scene, &chosen);
@@ -2130,8 +2182,9 @@ fn scene_parts_tab(
                     let bin = ui
                         .interact(bin_rect, row.id.with("group_delete"), egui::Sense::click())
                         .on_hover_text(format!(
-                            "Delete “{name}” and its {}  (Ctrl+Z brings it back)",
-                            plural(indices.len(), "part", "parts")
+                            "Delete “{name}” and its {}  ({} brings it back)",
+                            plural(indices.len(), "part", "parts"),
+                            command_key("Z")
                         ));
                     let p = ui.painter();
                     if show_bin {
@@ -2432,10 +2485,14 @@ fn library_thumbnail(
         .ok()
 }
 
+/// How often an open library or projects list is read again.
+const RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Rereads the library folder when it has not been read for a moment: agents and other
 /// windows can change it.
-fn library_refresh(state: &mut UiState, root: &std::path::Path) {
-    if state.library.scanned.is_none_or(|t| t.elapsed().as_secs_f32() > 2.0) {
+fn library_refresh(ctx: &egui::Context, state: &mut UiState, root: &std::path::Path) {
+    ctx.request_repaint_after(RESCAN);
+    if state.library.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
         state.library.sections = std::sync::Arc::new(crate::library::list(root));
         state.library.scanned = Some(std::time::Instant::now());
     }
@@ -2937,7 +2994,7 @@ fn scene_library_tab(
 ) {
     use crate::library;
     let root = library::root();
-    library_refresh(state, &root);
+    library_refresh(ui.ctx(), state, &root);
     let sections = state.library.sections.clone();
 
     let full = egui::vec2(ui.available_width(), 0.0);
@@ -3263,7 +3320,7 @@ fn draw_toast(ctx: &egui::Context, state: &mut UiState, undo_id: Option<u64>) {
                     if let Some(id) = toast.undo_id.filter(|id| Some(*id) == undo_id)
                         && ui
                             .button(icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo"))
-                            .on_hover_text("Ctrl+Z")
+                            .on_hover_text(command_key("Z"))
                             .clicked()
                     {
                         action(state, "undo", serde_json::json!({ "history_id": id }));
@@ -3296,7 +3353,8 @@ fn draw_projects_view(ctx: &egui::Context, scene: &Scene, state: &mut UiState, c
         return;
     }
     let dir = crate::project::projects_dir();
-    if state.projects.scanned.is_none_or(|t| t.elapsed().as_secs_f32() > 2.0) {
+    ctx.request_repaint_after(RESCAN);
+    if state.projects.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
         state.projects.list = std::sync::Arc::new(crate::project::list_projects(&dir));
         state.projects.scanned = Some(std::time::Instant::now());
     }
@@ -3594,7 +3652,7 @@ fn draw_library_view(
     }
     use crate::library;
     let root = library::root();
-    library_refresh(state, &root);
+    library_refresh(ctx, state, &root);
     let sections = state.library.sections.clone();
     // A filter can outlive its folder (deleted here, by an agent or in a file manager).
     if let Some((section, sub)) = &state.library.filter {
@@ -3902,14 +3960,6 @@ fn scene_inspect_tab(
                 )
                 .on_hover_text("Drag to move the plane");
             }
-            let sign = if state.clip_flip { -1.0 } else { 1.0 };
-            scene.clip_plane = if state.clip_enabled {
-                let mut p = [0.0, 0.0, 0.0, -state.clip_offset * sign];
-                p[state.clip_axis] = sign;
-                Some(p)
-            } else {
-                None
-            };
             ui.add_space(8.0);
             eyebrow(ui, "Measure");
             toggle(ui, &mut state.measure_active, "Pick measurement points");
@@ -4277,7 +4327,7 @@ fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
             toggle(ui, &mut state.auto_send, "Send immediately")
                 .on_hover_text("Send just this comment when you post it. Other drafts stay unsent.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(small_muted(if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl + Enter" }));
+                ui.label(small_muted(command_key("Enter")));
             });
         });
         let enabled = !state.comment_draft.trim().is_empty();
@@ -4537,7 +4587,7 @@ fn attachments_dir(scene: &Scene) -> std::path::PathBuf {
             let stem = stem.trim_end_matches(".spatial").to_string();
             p.parent().unwrap_or(std::path::Path::new(".")).join(format!("{stem}.attachments"))
         }
-        None => std::path::PathBuf::from("/tmp/rust_modeler_attachments"),
+        None => crate::project::data_dir().join("attachments"),
     }
 }
 
@@ -5568,6 +5618,7 @@ fn draw_command_palette(
     }
     let drafts = scene.draft_count();
     let editable = !comparing && !in_progress;
+    let [undo_key, redo_key, save_key, new_key] = ["Z", "Shift+Z", "S", "N"].map(command_key);
     let mut commands: Vec<(&str, String, &str, bool, Cmd)> = vec![
         (icon::CUBE, "Select: Part".into(), "1", !comparing, Cmd::Mode(SmartSelectMode::SubPart)),
         (icon::POLYGON, "Select: Surface".into(), "2", !comparing, Cmd::Mode(SmartSelectMode::SmartSurface)),
@@ -5598,12 +5649,12 @@ fn draw_command_palette(
         (icon::GRID_FOUR, "Toggle grid and shadow".into(), "", true, Cmd::Grid),
         (icon::GHOST, "Toggle ghosting".into(), "", true, Cmd::Ghost),
         (icon::KNIFE, "Toggle section plane".into(), "", true, Cmd::Section),
-        (icon::ARROW_COUNTER_CLOCKWISE, "Undo".into(), "Ctrl+Z", history.can_undo() && editable, Cmd::Undo),
-        (icon::ARROW_CLOCKWISE, "Redo".into(), "Ctrl+Shift+Z", history.can_redo() && editable, Cmd::Redo),
-        (icon::FLOPPY_DISK, "Save project".into(), "Ctrl+S", !comparing, Cmd::Save),
+        (icon::ARROW_COUNTER_CLOCKWISE, "Undo".into(), &undo_key, history.can_undo() && editable, Cmd::Undo),
+        (icon::ARROW_CLOCKWISE, "Redo".into(), &redo_key, history.can_redo() && editable, Cmd::Redo),
+        (icon::FLOPPY_DISK, "Save project".into(), &save_key, !comparing, Cmd::Save),
         (icon::FLOPPY_DISK, "Save project as…".into(), "", true, Cmd::SaveAs),
         (icon::FOLDER_OPEN, "Open project…".into(), "", true, Cmd::Open),
-        (icon::FILE_PLUS, "New project…".into(), "Ctrl+N", !comparing, Cmd::New),
+        (icon::FILE_PLUS, "New project…".into(), &new_key, !comparing, Cmd::New),
         (icon::CLOCK_COUNTER_CLOCKWISE, "Recover autosave…".into(), "", true, Cmd::Recover),
         (icon::EXPORT, "Export model…".into(), "", true, Cmd::Export),
         (icon::KEYBOARD, "Keyboard shortcuts".into(), "F1", true, Cmd::Shortcuts),
@@ -5973,6 +6024,9 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
 
     if state.show_shortcuts {
         let mut open = true;
+        let spaced = ["Enter", "K", "N", "S", "Z", "Shift+Z"].map(|k| command_key(k).replace('+', " + "));
+        let [submit_key, palette_key, new_key, save_key, undo_key, redo_key] =
+            spaced.each_ref().map(String::as_str);
         egui::Window::new("Keyboard shortcuts")
             .open(&mut open)
             .collapsible(false)
@@ -5997,7 +6051,7 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                             ("]  /  [", "Grow / shrink selection"),
                             ("Esc  or  C", "Clear selection"),
                             ("M", "Write a comment"),
-                            ("Ctrl + Enter", "Save a draft, send or reply"),
+                            (submit_key, "Save a draft, send or reply"),
                         ][..],
                     ),
                     (
@@ -6025,11 +6079,11 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                     (
                         "Project",
                         &[
-                            ("Ctrl + K", "Command palette"),
-                            ("Ctrl + N", "New project"),
-                            ("Ctrl + S", "Save project"),
-                            ("Ctrl + Z", "Undo"),
-                            ("Ctrl + Shift + Z", "Redo"),
+                            (palette_key, "Command palette"),
+                            (new_key, "New project"),
+                            (save_key, "Save project"),
+                            (undo_key, "Undo"),
+                            (redo_key, "Redo"),
                             ("Drop images", "Attach references to your next comment"),
                             ("F1  or  ?", "Toggle this panel"),
                         ][..],
@@ -6084,6 +6138,42 @@ pub fn measurement_text(points: &[Vec3], factor: f32, unit: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_plane_follows_its_settings() {
+        let mut state = UiState::default();
+        assert_eq!(state.section_plane(), None);
+        for (axis, flip, offset) in [(0, false, 0.5), (1, true, -1.25), (2, true, 0.0)] {
+            (state.clip_enabled, state.clip_axis, state.clip_flip, state.clip_offset) = (true, axis, flip, offset);
+            let plane = state.section_plane().unwrap();
+            // The cut goes through the offset, and an offscreen capture can take it over.
+            assert!((plane[axis] * offset + plane[3]).abs() < 1e-6);
+            let mut capture = UiState::default();
+            capture.adopt_section_plane(Some(plane));
+            assert_eq!(capture.section_plane(), Some(plane));
+        }
+        state.adopt_section_plane(None);
+        assert_eq!(state.section_plane(), None);
+    }
+
+    /// The header says "listening" for three seconds; it has to be drawn again to stop.
+    #[test]
+    fn agent_label_asks_to_be_redrawn_when_it_changes() {
+        use std::time::{Duration, Instant};
+        let mut state = UiState::default();
+        assert_eq!(agent_presence_changes_in(&state), None);
+        state.agent_listening = Some(Instant::now());
+        let wait = agent_presence_changes_in(&state).unwrap();
+        assert!(wait > Duration::from_millis(2500) && wait <= Duration::from_secs(3), "{wait:?}");
+        state.last_agent_activity = Some(Instant::now());
+        assert!(agent_presence_changes_in(&state).unwrap() <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shortcuts_are_named_after_the_key_the_app_listens_for() {
+        let expected = if cfg!(target_os = "macos") { ["⌘S", "⇧⌘Z", "⌘ Enter"] } else { ["Ctrl+S", "Ctrl+Shift+Z", "Ctrl+Enter"] };
+        assert_eq!(["S", "Shift+Z", "Enter"].map(command_key), expected);
+    }
 
     #[test]
     fn sidebar_controls_fit_at_minimum_width() {
