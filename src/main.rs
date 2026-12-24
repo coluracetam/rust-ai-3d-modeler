@@ -25,6 +25,8 @@ pub mod renderer;
 pub mod review;
 #[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod comment_loop_tests;
 pub mod scene;
 pub mod texture;
 mod tool_check;

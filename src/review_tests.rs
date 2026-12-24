@@ -396,10 +396,12 @@ fn accepting_and_undoing_revision_updates_lifecycle_without_losing_replies() {
     assert!(e.call("accept_revision", json!({"revision_id":id})).ok);
     assert!(e.call("undo", json!({})).ok);
     assert_eq!(e.scene.comments[0].status, CommentStatus::Open);
-    assert_eq!(e.scene.comments[0].replies.len(), 1);
+    // The agent's account of its work, then the user's answer.
+    assert_eq!(e.scene.comments[0].replies.len(), 2);
     assert!(e.call("redo", json!({})).ok);
     assert_eq!(e.scene.comments[0].status, CommentStatus::Accepted);
-    assert_eq!(e.scene.comments[0].replies.len(), 1);
+    // The agent's account of its work, then the user's answer.
+    assert_eq!(e.scene.comments[0].replies.len(), 2);
 }
 
 #[test]

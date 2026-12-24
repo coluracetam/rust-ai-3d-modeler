@@ -398,7 +398,42 @@ impl CommentStatus {
 pub struct CommentReply {
     pub author: String,
     pub text: String,
+    /// When it was written, in seconds since 1970 (0 in older projects).
+    #[serde(default)]
+    pub at: u64,
 }
+
+impl CommentReply {
+    pub fn new(author: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { author: author.into(), text: text.into(), at: now_seconds() }
+    }
+
+    pub fn by_user(&self) -> bool {
+        is_user(&self.author)
+    }
+}
+
+impl SpatialComment {
+    /// Add the agent's account of its work to the thread. `agent_reply` keeps the latest one.
+    pub fn answer(&mut self, text: &str) {
+        self.agent_reply = Some(text.to_string());
+        if !text.trim().is_empty() {
+            self.replies.push(CommentReply::new("Agent", text));
+        }
+    }
+}
+
+/// Whether a message was written by the person at the window rather than by an agent.
+pub fn is_user(author: &str) -> bool {
+    author.eq_ignore_ascii_case("user") || author.eq_ignore_ascii_case("you")
+}
+
+pub fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSelection {
     pub name: String,
@@ -446,6 +481,9 @@ pub struct SpatialComment {
     /// Still being written by the user; hidden from agents until sent.
     #[serde(default)]
     pub draft: bool,
+    /// When it was written, in seconds since 1970 (0 in older projects).
+    #[serde(default)]
+    pub at: u64,
     /// Reference images (absolute paths) the user attached for the agent.
     #[serde(default)]
     pub attachments: Vec<String>,
@@ -751,6 +789,28 @@ impl Scene {
             self.feedback_batch += 1;
         }
         sent
+    }
+
+    /// Tell agents waiting in `wait_for_feedback` that the user has answered.
+    pub fn wake_agent(&mut self) {
+        self.feedback_batch += 1;
+    }
+
+    /// Add a message to a thread. What the user writes goes to the agent at once, and reopens a
+    /// comment that was already done.
+    pub fn add_reply(&mut self, id: u64, author: &str, text: &str) -> Result<(), String> {
+        let c = self.comments.iter_mut().find(|c| c.id == id).ok_or("Comment not found")?;
+        c.replies.push(CommentReply::new(author, text));
+        if is_user(author) {
+            if c.resolved {
+                c.resolved = false;
+                c.status = CommentStatus::Open;
+            }
+            if !c.draft {
+                self.wake_agent();
+            }
+        }
+        Ok(())
     }
 
     pub fn set_comment_status(&mut self, id: u64, status: CommentStatus) -> Result<(), String> {
@@ -1470,6 +1530,7 @@ impl Scene {
                 resolved: false,
                 agent_reply: None,
                 draft: false,
+                at: now_seconds(),
                 attachments: Vec::new(),
             };
             self.comments.push(item.clone());
@@ -1532,6 +1593,7 @@ impl Scene {
             resolved: false,
             agent_reply: None,
             draft: false,
+            at: now_seconds(),
             attachments: Vec::new(),
         };
 
@@ -1565,6 +1627,7 @@ impl Scene {
             resolved: false,
             agent_reply: None,
             draft: false,
+            at: now_seconds(),
             attachments: Vec::new(),
         };
 

@@ -21,6 +21,12 @@ pub struct Revision {
     pub id: u64,
     pub label: String,
     pub comment_id: Option<u64>,
+    /// Other comments the same work answers, after `comment_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_answers: Vec<u64>,
+    /// When the status last changed, in seconds since 1970 (0 in older projects).
+    #[serde(default)]
+    pub at: u64,
     pub status: RevisionStatus,
     /// While in progress: every object at the start. Once finished (`partial`), only the
     /// changed objects as they were before the revision.
@@ -109,7 +115,31 @@ pub fn objects_match(a: &[SceneObject], b: &[SceneObject]) -> bool {
             .all(|(a, b)| a.id == b.id && object_hash(a) == object_hash(b))
 }
 
+impl RevisionStatus {
+    /// The agent is working on it, or the user has yet to decide.
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::InProgress | Self::ReadyForReview)
+    }
+}
+
 impl Revision {
+    /// Every comment this revision answers.
+    pub fn comment_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.comment_id.iter().chain(&self.also_answers).copied()
+    }
+
+    pub fn answers(&self, comment: u64) -> bool {
+        self.comment_ids().any(|id| id == comment)
+    }
+
+    fn link(&mut self, comment: u64) {
+        if self.comment_id.is_none() {
+            self.comment_id = Some(comment);
+        } else if !self.answers(comment) {
+            self.also_answers.push(comment);
+        }
+    }
+
     /// Replace full snapshots by the changed objects only.
     pub fn compact(&mut self) {
         if self.partial || self.geometry_pruned {
@@ -230,23 +260,40 @@ impl Revision {
 }
 
 impl Scene {
+    /// The revision that is being worked on or waits for the user, if it answers this comment.
+    pub fn pending_revision_for(&self, comment: u64) -> Option<&Revision> {
+        self.revisions.iter().rev().find(|r| r.status.is_pending() && r.answers(comment))
+    }
+
+    /// What the user decided about the newest revision, for an agent that waits for it.
+    pub fn last_review(&self) -> Option<serde_json::Value> {
+        let r = self.revisions.last()?;
+        Some(serde_json::json!({
+            "revision_id": r.id,
+            "status": r.status,
+            "comment_ids": r.comment_ids().collect::<Vec<_>>(),
+            "change_request": r.change_request,
+        }))
+    }
+
+    fn check_comments(&self, ids: &[u64]) -> Result<(), String> {
+        match ids.iter().find(|id| !self.comments.iter().any(|c| c.id == **id)) {
+            Some(id) => Err(format!("Comment #{id} not found")),
+            None => Ok(()),
+        }
+    }
+
     pub fn begin_revision(
         &mut self,
         label: String,
-        comment_id: Option<u64>,
+        comment_ids: impl IntoIterator<Item = u64>,
     ) -> Result<u64, String> {
-        if self.revisions.iter().any(|r| {
-            matches!(
-                r.status,
-                RevisionStatus::InProgress | RevisionStatus::ReadyForReview
-            )
-        }) {
+        if self.revisions.iter().any(|r| r.status.is_pending()) {
             return Err("Accept, revert or cancel the current revision first".into());
         }
-        if let Some(id) = comment_id {
-            if !self.comments.iter().any(|c| c.id == id) {
-                return Err("Comment not found".into());
-            }
+        let comment_ids: Vec<u64> = comment_ids.into_iter().collect();
+        self.check_comments(&comment_ids)?;
+        for &id in &comment_ids {
             self.set_comment_status(id, CommentStatus::InProgress)?;
         }
         let id = self.next_revision_id.max(1);
@@ -255,10 +302,12 @@ impl Scene {
         while self.revisions.len() >= MAX_REVISIONS {
             self.revisions.remove(0);
         }
-        self.revisions.push(Revision {
+        let mut revision = Revision {
             id,
             label,
-            comment_id,
+            comment_id: None,
+            also_answers: Vec::new(),
+            at: crate::scene::now_seconds(),
             status: RevisionStatus::InProgress,
             before: self.objects.clone(),
             after: None,
@@ -269,7 +318,9 @@ impl Scene {
             object_order: Vec::new(),
             geometry_pruned: false,
             change_request: None,
-        });
+        };
+        comment_ids.into_iter().for_each(|c| revision.link(c));
+        self.revisions.push(revision);
         Ok(id)
     }
 
@@ -279,6 +330,19 @@ impl Scene {
         summary: String,
         screenshots: Vec<String>,
     ) -> Result<(), String> {
+        self.finish_revision_with(id, summary, screenshots, Vec::new())
+    }
+
+    /// Submit a revision. `replies` says what was done for single comments, and links comments
+    /// that were not named when it began; the others get the summary.
+    pub fn finish_revision_with(
+        &mut self,
+        id: u64,
+        summary: String,
+        screenshots: Vec<String>,
+        replies: Vec<(u64, String)>,
+    ) -> Result<(), String> {
+        self.check_comments(&replies.iter().map(|r| r.0).collect::<Vec<_>>())?;
         let changed = self.changed_objects(id);
         let revision = self
             .revisions
@@ -293,13 +357,16 @@ impl Scene {
         revision.status = RevisionStatus::ReadyForReview;
         revision.summary = summary.clone();
         revision.screenshots = screenshots;
+        revision.at = crate::scene::now_seconds();
         revision.compact();
-        let comment_id = revision.comment_id;
-        if let Some(cid) = comment_id {
+        replies.iter().for_each(|r| revision.link(r.0));
+        let answered: Vec<u64> = revision.comment_ids().collect();
+        for cid in answered {
+            // A comment deleted while the agent was working has no thread to answer.
+            let Some(c) = self.comments.iter_mut().find(|c| c.id == cid) else { continue };
+            let own = replies.iter().find(|r| r.0 == cid).map(|r| r.1.trim()).filter(|t| !t.is_empty());
+            c.answer(own.unwrap_or(&summary));
             self.set_comment_status(cid, CommentStatus::ReadyForReview)?;
-            if let Some(c) = self.comments.iter_mut().find(|c| c.id == cid) {
-                c.agent_reply = Some(summary);
-            }
         }
         self.preview_revision = None;
         Ok(())
@@ -328,7 +395,7 @@ impl Scene {
                 );
             }
         }
-        let cid = revision.comment_id;
+        let comments: Vec<u64> = revision.comment_ids().collect();
         if !accept && revision.after.is_none() {
             let changed = self.changed_objects(id);
             let r = self.revisions.iter_mut().find(|r| r.id == id).unwrap();
@@ -356,46 +423,30 @@ impl Scene {
             self.clear_all_selections();
             self.selected_object = None;
         }
-        self.revisions
-            .iter_mut()
-            .find(|r| r.id == id)
-            .unwrap()
-            .status = if accept {
-            RevisionStatus::Accepted
-        } else {
-            RevisionStatus::Reverted
-        };
-        if let Some(cid) = cid {
-            self.set_comment_status(
-                cid,
-                if accept {
-                    CommentStatus::Accepted
-                } else {
-                    CommentStatus::Open
-                },
-            )?;
+        let revision = self.revisions.iter_mut().find(|r| r.id == id).unwrap();
+        revision.at = crate::scene::now_seconds();
+        revision.status = if accept { RevisionStatus::Accepted } else { RevisionStatus::Reverted };
+        for cid in comments {
+            let status = if accept { CommentStatus::Accepted } else { CommentStatus::Open };
+            // The comment may have been deleted since.
+            let _ = self.set_comment_status(cid, status);
         }
         self.preview_revision = None;
         self.prune_revision_geometry();
         Ok(())
     }
 
-    /// Ask for changes: revert the revision and reopen its comment with the user's notes.
+    /// Ask for changes: revert the revision and reopen its comments with the user's notes.
     pub fn request_revision_changes(&mut self, id: u64, notes: String) -> Result<(), String> {
         self.review_revision(id, false)?;
         let r = self.revisions.iter_mut().find(|r| r.id == id).unwrap();
         let notes = notes.trim().to_string();
         r.change_request = (!notes.is_empty()).then(|| notes.clone());
-        if let (Some(cid), false) = (r.comment_id, notes.is_empty()) {
-            if let Some(c) = self.comments.iter_mut().find(|c| c.id == cid) {
-                c.replies.push(crate::scene::CommentReply {
-                    author: "user".into(),
-                    text: notes,
-                });
-            }
+        let comments: Vec<u64> = r.comment_ids().collect();
+        for c in self.comments.iter_mut().filter(|c| !notes.is_empty() && comments.contains(&c.id)) {
+            c.replies.push(crate::scene::CommentReply::new("user", notes.as_str()));
         }
-        // Wakes agents waiting in `wait_for_feedback`.
-        self.feedback_batch += 1;
+        self.wake_agent();
         Ok(())
     }
 
