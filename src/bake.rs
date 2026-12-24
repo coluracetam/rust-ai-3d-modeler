@@ -70,6 +70,11 @@ const SIZE_SHARE: f64 = 0.005;
 const TEXELS_PER_SOURCE_EDGE: f32 = 2.0;
 /// Directions tried from every surface sample before it counts as hidden.
 const VISIBILITY_RAYS: usize = 16;
+/// Colours further apart than this are different paint, not a gradient.
+const COLOUR_STEP: f32 = 0.08;
+/// Merging a black and a white vertex counts like moving the surface by this share of their
+/// distance.
+const PAINT_SHARE: f64 = 0.15;
 
 // ---------------------------------------------------------------------------------------
 // Small helpers
@@ -380,6 +385,8 @@ struct Collapse {
 struct Welded {
     positions: Vec<DVec3>,
     tris: Vec<[u32; 3]>,
+    /// The source triangle each one came from.
+    origin: Vec<u32>,
 }
 
 fn weld(source: &Source) -> Welded {
@@ -408,13 +415,14 @@ fn weld(source: &Source) -> Welded {
             })
         })
         .collect();
-    let tris = source
+    let (tris, origin) = source
         .tris
         .iter()
         .map(|t| t.map(|v| remap[v as usize]))
-        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
-        .collect();
-    Welded { positions, tris }
+        .zip(0..)
+        .filter(|(t, _)| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+        .unzip();
+    Welded { positions, tris, origin }
 }
 
 struct Entry {
@@ -456,6 +464,8 @@ struct Simplifier {
     pairs: Vec<(u32, u32)>,
     /// Largest mean squared deviation allowed at each vertex (see `THICKNESS_SHARE`).
     limits: Vec<f64>,
+    /// Colour at each vertex when the paint has to survive (see `keep_colours`), else empty.
+    paint: Vec<DVec3>,
 }
 
 const DEAD: u32 = u32::MAX;
@@ -545,6 +555,48 @@ impl Simplifier {
             marks: vec![0; count],
             stamp: 0,
             pairs: Vec::new(),
+            paint: Vec::new(),
+        }
+    }
+
+    /// Makes paint count as shape. Edges between differently coloured faces are held in place
+    /// like open borders, and merging vertices of different colours has a cost.
+    fn keep_colours(&mut self, source: &Source, welded: &Welded) {
+        let color = |t: usize, v: u32| {
+            let corner = welded.tris[t].iter().position(|&x| x == v).unwrap_or(0);
+            let vertex = source.tris[welded.origin[t] as usize][corner];
+            Vec3::from_array(source.colors[vertex as usize]).as_dvec3()
+        };
+        let mut sums = vec![(DVec3::ZERO, 0.0); welded.positions.len()];
+        let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(welded.tris.len() * 3);
+        for (t, tri) in welded.tris.iter().enumerate() {
+            for k in 0..3 {
+                let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                edges.push((u.min(v), u.max(v), t as u32));
+                sums[u as usize].0 += color(t, u);
+                sums[u as usize].1 += 1.0;
+            }
+        }
+        self.paint = sums.into_iter().map(|(sum, count)| sum / f64::max(count, 1.0)).collect();
+        edges.sort_unstable();
+        for shared in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (u, v, first) = shared[0];
+            let differs = |other: u32, vertex: u32| {
+                color(first as usize, vertex).distance(color(other as usize, vertex)) > COLOUR_STEP as f64
+            };
+            if !shared[1..].iter().any(|&(_, _, t)| differs(t, u) || differs(t, v)) {
+                continue;
+            }
+            let (pu, pv) = (welded.positions[u as usize], welded.positions[v as usize]);
+            let edge = pv - pu;
+            for &(_, _, t) in shared {
+                let [a, b, c] = welded.tris[t as usize].map(|x| welded.positions[x as usize]);
+                if let Some(normal) = edge.cross((b - a).cross(c - a)).try_normalize() {
+                    let q = Quadric::plane(normal, pu, edge.length_squared());
+                    self.quadrics[u as usize].add(&q);
+                    self.quadrics[v as usize].add(&q);
+                }
+            }
         }
     }
 
@@ -566,7 +618,13 @@ impl Simplifier {
         // The tiny length term orders collapses on flat areas: short edges first.
         let error = q.eval(position).max(0.0);
         let deviation = if q.weight > 0.0 { error / q.weight } else { 0.0 };
-        (error + 1e-12 * length2 * length2, position, deviation)
+        let paint = if self.paint.is_empty() {
+            0.0
+        } else {
+            let step = self.paint[a as usize].distance_squared(self.paint[b as usize]);
+            step * (PAINT_SHARE * length2).powi(2)
+        };
+        (error + paint + 1e-12 * length2 * length2, position, deviation)
     }
 
     fn other_vertices(tri: [u32; 3], v: u32) -> (u32, u32) {
@@ -663,8 +721,14 @@ impl Simplifier {
                 self.around[a as usize].push(t);
             }
         }
-        self.positions[a as usize] = position;
         let q = self.quadrics[b as usize];
+        if !self.paint.is_empty() {
+            let (ends, along) = (self.positions[a as usize], self.positions[b as usize]);
+            let edge = along - ends;
+            let t = ((position - ends).dot(edge) / edge.length_squared().max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            self.paint[a as usize] = self.paint[a as usize].lerp(self.paint[b as usize], t);
+        }
+        self.positions[a as usize] = position;
         self.quadrics[a as usize].add(&q);
         self.versions[a as usize] += 1;
         self.versions[b as usize] = DEAD;
@@ -776,6 +840,93 @@ fn replay(welded: &Welded, log: &[Collapse], count: usize) -> LowMesh {
         }));
     }
     out
+}
+
+pub struct Simplified {
+    pub mesh: crate::mesh::Mesh,
+    pub triangles_before: usize,
+    pub triangles: usize,
+    /// Fewest triangles that still follow the shape closely. Below this it changes visibly.
+    pub faithful: usize,
+}
+
+/// A copy of `mesh` with about `target` triangles, for editing: edge collapse that keeps corners,
+/// silhouettes and painted borders, and never opens a closed surface.
+pub fn simplify(mesh: &crate::mesh::Mesh, target: usize) -> Simplified {
+    let part = SceneObject::new_mesh(0, "", mesh.clone(), [1.0; 3]);
+    let source = Source::new(&part);
+    let welded = weld(&source);
+    let painted = source.colors.iter().any(|c| *c != source.colors[0]);
+    let mut simplifier = Simplifier::new(&welded);
+    if painted {
+        simplifier.keep_colours(&source, &welded);
+    }
+    let mut log = simplifier.run(f64::INFINITY);
+    let mut left = welded.tris.len() - log.iter().map(|c| c.removed as usize).sum::<usize>();
+    let faithful = left;
+    if left > target {
+        // Asked for less than the shape allows: go on, cheapest change first.
+        simplifier.limits.fill(f64::INFINITY);
+        let more = simplifier.run(f64::INFINITY);
+        left -= more.iter().map(|c| c.removed as usize).sum::<usize>();
+        log.extend(more);
+    }
+    let mut count = log.len();
+    while count > 0 && left + log[count - 1].removed as usize <= target {
+        count -= 1;
+        left += log[count].removed as usize;
+    }
+    let low = replay(&welded, &log, count);
+    let color = source.colors.first().copied().unwrap_or([1.0; 3]);
+    let (positions, colors, tris) = if painted {
+        paint(&source, &low)
+    } else {
+        (low.positions.clone(), vec![color; low.positions.len()], low.tris.clone())
+    };
+    let mut result = crate::mesh::Mesh::new(positions, tris.iter().map(|t| t.map(|v| v as usize).to_vec()).collect());
+    result.colors = colors.into();
+    result.recalculate_normals();
+    Simplified { triangles_before: source.tris.len(), triangles: tris.len(), faithful, mesh: result }
+}
+
+/// Vertex colours for a simplified part, read from the original. A vertex on a border between two
+/// colours is split so the border stays crisp.
+fn paint(source: &Source, low: &LowMesh) -> (Vec<Vec3>, Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let index = Bvh::new(&source.positions, &source.tris);
+    let corners = parallel_map(&low.tris, |_, tri| {
+        let points = tri.map(|v| low.positions[v as usize]);
+        let normal = (points[1] - points[0]).cross(points[2] - points[0]);
+        let centre = (points[0] + points[1] + points[2]) / 3.0;
+        // Just inside the triangle, so a corner on a border sees its own side of it.
+        points.map(|p| Vec3::from_array(source.color_at(&index, p.lerp(centre, 0.05), normal).0))
+    });
+    let mut positions = Vec::with_capacity(low.positions.len());
+    let mut sums: Vec<(Vec3, f32)> = Vec::with_capacity(low.positions.len());
+    let mut copies: Vec<Vec<u32>> = vec![Vec::new(); low.positions.len()];
+    let tris = low
+        .tris
+        .iter()
+        .zip(corners)
+        .map(|(tri, colors)| {
+            [0, 1, 2].map(|k| {
+                let v = tri[k] as usize;
+                let same = copies[v].iter().copied().find(|&c| {
+                    let (sum, count) = sums[c as usize];
+                    (sum / count).distance(colors[k]) <= COLOUR_STEP
+                });
+                let vertex = same.unwrap_or_else(|| {
+                    positions.push(low.positions[v]);
+                    sums.push((Vec3::ZERO, 0.0));
+                    copies[v].push(positions.len() as u32 - 1);
+                    positions.len() as u32 - 1
+                });
+                sums[vertex as usize].0 += colors[k];
+                sums[vertex as usize].1 += 1.0;
+                vertex
+            })
+        })
+        .collect();
+    (positions, sums.into_iter().map(|(sum, count)| (sum / count).to_array()).collect(), tris)
 }
 
 // ---------------------------------------------------------------------------------------

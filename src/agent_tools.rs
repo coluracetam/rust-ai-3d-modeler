@@ -418,8 +418,22 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
             ops::subdivide_smooth(mesh, usize_arg(args, "levels", 1)).map(|_| "subdivided and smoothed".into())
         }
         "decimate" => {
-            let (before, after) = ops::decimate(mesh, f32_arg(args, "ratio", 0.5));
-            Ok(format!("reduced {before} faces to {after}"))
+            let triangles = mesh.faces.iter().map(|f| f.len().saturating_sub(2)).sum::<usize>();
+            let target = match args.get("triangles").and_then(|v| v.as_u64()) {
+                Some(count) => count as usize,
+                None => (triangles as f32 * f32_arg(args, "ratio", 0.5).clamp(0.0, 1.0)) as usize,
+            };
+            let result = ops::decimate(mesh, target);
+            let mut message = format!("reduced {} triangles to {}", result.triangles_before, result.triangles);
+            if result.triangles < result.faithful {
+                message += &format!(
+                    "; below about {} the shape changes visibly, so compare it with the original",
+                    result.faithful
+                );
+            } else if result.triangles > result.faithful * 2 && result.faithful > 0 {
+                message += &format!("; the shape needs only about {} (pass triangles to go there)", result.faithful);
+            }
+            Ok(message)
         }
         "invert_selection" => {
             mesh.invert_selection();

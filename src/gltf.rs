@@ -552,7 +552,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     };
     let source_triangles: usize = objects.iter().map(|o| triangles(o)).sum();
     // Fit the triangle budget by simplifying the dense parts; small parts are left alone
-    // because clustering would only wreck their shape for a handful of triangles.
+    // because it would change their shape for a handful of triangles.
     const KEEP_BELOW: usize = 300;
     let mut simplified: Vec<SceneObject> = Vec::new();
     // Baking simplifies by edge collapse itself and keeps the colours in a texture.
@@ -571,7 +571,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             .map(|obj| {
                 let mut copy = (*obj).clone();
                 if triangles(obj) >= KEEP_BELOW {
-                    crate::modeling_ops::decimate(&mut copy.mesh, ratio);
+                    crate::modeling_ops::decimate(&mut copy.mesh, (triangles(obj) as f32 * ratio) as usize);
                 }
                 copy
             })
