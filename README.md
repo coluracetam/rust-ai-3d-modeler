@@ -8,6 +8,78 @@ Instead of forcing users to manually extrude vertices or wrestle with complex 3D
 3. **Any AI Agent (Claude Code, OpenAI Codex, Google Antigravity, Cursor)** waits with `wait_for_feedback`, activates the user's exact 3D face selections via `select_comment_region`, applies the requested changes inside a revision, verifies them with `capture_viewport` / `capture_studio`, and submits the revision with `finish_revision`. The user compares (including a draggable before/after split), accepts, or requests changes—which reopens the comment and wakes the agent again.
 
 
+## How to select and comment
+
+You point at what should change and say what you want. The agent gets your words together with the exact faces you picked. Start the studio with `cargo run`, then follow the three steps below. Press `F1` in the app for every shortcut.
+
+**Moving around:** middle-drag or `Alt`+drag orbits, right-drag pans, scroll zooms, and `F` frames the selection.
+
+### 1. Select what you mean
+
+Pick a tool from the strip on the left of the 3D view, or press its number. `Tab` steps through them. What a click would select lights up in cyan before you click.
+
+| `1` Part: one connected piece | `2` Surface: up to the next sharp edge |
+| :--- | :--- |
+| ![Clicking three books adds them to the selection, and clicking one again removes it](docs/images/guide/select-part.gif) | ![Clicking the table top and the lamp shade, then lowering the crease angle so a click picks one strip](docs/images/guide/select-surface.gif) |
+| Click a piece to select it. Click it again to take it out. | Lower **Crease** to stop at gentler edges, raise it to flow over them. |
+| **`3` Layer: the whole object** | **`4` Box: everything you drag over** |
+| ![Clicking one book selects every book in the object](docs/images/guide/select-layer.gif) | ![Dragging boxes over two rows of books, then removing a few with Ctrl and drag](docs/images/guide/select-box.gif) |
+| One click takes every piece of the object. | Picks visible faces only. Turn on **Through** to include hidden ones.<br>`Ctrl+C` switches this tool on and off. |
+| **`5` Face: single polygons** | **`6` 3D box: a volume, even an empty one** |
+| ![Clicking floor tiles, then turning on Path to fill the tiles between clicks](docs/images/guide/select-face.gif) | ![Placing a 3D box on the table, lifting it, making it taller and naming it Flower vase](docs/images/guide/select-3d-box.gif) |
+| With **Path** on, each click also fills the faces since the last one. | Click a surface to place it, then drag the coloured handles to resize it<br>and the centre to move it. Use it to show where something new belongs. |
+
+**Adding and removing.** **Add** is on by default, so each click adds to the selection, across different objects too. With **Add** off, a click starts over and `Shift`+click adds. `Ctrl`+click, or `Ctrl`+drag with Box, always removes. `Esc` clears everything.
+
+**Adjusting.** The bar at the bottom of the view shows what is selected and lets you change it:
+
+![Growing a selection on an armchair, shrinking it, inverting it, and selecting all faces that point the same way](docs/images/guide/refine-selection.gif)
+
+| Do this | Key | What happens |
+| :--- | :--- | :--- |
+| Grow / shrink | `]` / `[` | Adds or removes one ring of faces around the edge |
+| Invert | `I` | Swaps selected and unselected faces on the selected parts |
+| Select similar | wand button | Adds faces with a similar direction, size or colour |
+| Select all | `A` | Takes every face of the active part |
+
+### 2. Write a comment
+
+Select something, press `M` (or click **Comment** in the bottom bar), type, and press `Ctrl+Enter` (`⌘+Enter` on a Mac). The comment is saved as a draft and pinned to that spot. Nothing reaches the agent yet, so you can collect as many as you like.
+
+![Selecting a lamp shade and a table top and saving a draft comment on each](docs/images/guide/comment-draft.gif)
+
+To comment on the model as a whole, choose **Whole scene** instead of **Selection**.
+
+**Add detail when words are not enough:**
+
+- **Name or remove regions** labels each place you selected, so you can write "swap the left one and the right one".
+- **Snapshot** attaches the current view. You can also drop reference images on the window or enter an **Image path**.
+- **Dimensions & constraints** holds exact sizes, such as "opening +20 mm".
+- **Send immediately** skips the draft and sends this comment when you post it.
+
+![Naming two selected books, attaching a snapshot and sending the comment immediately](docs/images/guide/comment-details.gif)
+
+### 3. Send, answer, review
+
+**Send all** hands your drafts to the agent, and **Send** on a card sends just that one. [Connect an agent](#connect-an-ai-coding-agent-via-mcp) and ask it to wait for your feedback. If it has a question, the comment moves to **Your turn** and you can **Reply** right there.
+
+![Sending three drafts, then answering a question from the agent](docs/images/guide/comment-send.gif)
+
+When the work is ready, click **Review changes**. Press `Space` to flip between before and after, or choose **Split** and drag the divider. **Accept** keeps the result. **Request changes** undoes it and sends your notes back to the agent.
+
+![Comparing before and after with the split divider, then accepting the revision](docs/images/guide/comment-review.gif)
+
+Pin colours show where each comment stands:
+
+| Pin | Meaning |
+| :--- | :--- |
+| Amber | Draft, not sent |
+| Grey | Sent |
+| Blue | The agent is working on it |
+| Teal | Your turn: a question or work to review |
+
+If a comment says **Geometry changed**, the faces it was pinned to are gone. Select the new place and click **Attach current selection**.
+
 ## Spatial Studio review workspace
 
 The studio has a single slim header (project menu, command search, undo/redo, save), a searchable scene outliner with Parts/Inspect/Saved tabs and per-part colour swatches, and separate Comments and Revisions tabs. Viewport tools float over the 3D view: a vertical tool strip (selection modes, measure, fly, frame, shortcuts), a context bar with the active tool's options, view controls (shading, edges, grid, ghosting, section plane, camera), an orientation gizmo you can click to look along an axis, and a selection chip with grow / shrink / comment / clear. Selected parts glow with a teal rim and selected faces are tinted and outlined. The viewport has a studio backdrop and a soft contact shadow. Icons come from Phosphor (`egui-phosphor`); typography uses embedded Fira Sans (licence in `assets/fonts/OFL.txt`).
