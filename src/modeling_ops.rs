@@ -157,6 +157,10 @@ pub fn extrude_profile(
     if cap {
         orient_outward(&mut mesh);
     }
+    if top_scale.abs() < 1e-6 {
+        // It ends in a point, where the cap and one side of every face are empty.
+        weld(&mut mesh, 1e-6);
+    }
     Ok(finish(mesh, color))
 }
 

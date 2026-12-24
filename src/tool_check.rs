@@ -103,6 +103,9 @@ fn check_value(spec: &Value, value: &Value) -> Result<(), (String, String)> {
             if let Some(least) = spec["minimum"].as_f64().filter(|least| number < *least) {
                 return fail(format!("must be at least {least}, got {number}"));
             }
+            if let Some(least) = spec["exclusiveMinimum"].as_f64().filter(|least| number <= *least) {
+                return fail(format!("must be more than {least}, got {number}"));
+            }
             if let Some(most) = spec["maximum"].as_f64().filter(|most| number > *most) {
                 return fail(format!("must be at most {most}, got {number}"));
             }
@@ -333,6 +336,9 @@ mod tests {
             ("add_primitive", json!({"shape": "cube", "position": [1, 2, "x"]}), "`position[2]` must be a number"),
             ("add_primitive", json!({"shape": "cube", "size": 1e60}), "`size` must be a number"),
             ("add_primitive", json!({"shape": "sphere", "subdivisions": 100000}), "`subdivisions` must be at most 512"),
+            ("add_primitive", json!({"shape": "cube", "size": -1}), "`size` must be more than 0"),
+            ("add_primitive", json!({"shape": "torus", "minor_radius": 0}), "`minor_radius` must be more than 0"),
+            ("add_sweep", json!({"path": [[0, 0, 0], [0, 1, 0]], "radius": 0}), "`radius` must be more than 0"),
             ("add_primitive", json!({"shape": "sphere", "subdivisions": 8.5}), "`subdivisions` must be a whole number"),
             ("array_object", json!({"count": 1}), "`count` must be at least 2"),
             ("add_mesh", json!({"vertices": [[0, 0, 0], [1, 0]], "faces": [[0, 1, 2]]}), "`vertices[1]` needs 3 values, got 2"),

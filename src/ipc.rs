@@ -888,7 +888,8 @@ fn dispatch(
                         .and_then(|v| v.as_str())
                         .unwrap_or("Voxel Clay");
                     let res = subdivisions.clamp(12, 64);
-                    let grid = VoxelGrid::new_sphere(res, size.max(2.5), radius);
+                    // Room around the ball, whatever its size.
+                    let grid = VoxelGrid::new_sphere(res, radius * 2.525, radius);
                     scene.add_voxel_object(name, grid, color)
                 }
                 other => {

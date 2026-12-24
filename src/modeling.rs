@@ -233,7 +233,11 @@ pub fn array_step(offset: Vec3, rotation_deg: Vec3, scale: f32) -> Mat4 {
 // Lathe / sweep
 // ---------------------------------------------------------------------------
 
-/// Revolve a `(radius, height)` profile around the local Y axis.
+/// Revolve a profile of `[radius, height]` points around the Y axis.
+///
+/// With `cap` the result is solid: open ends of the profile are closed towards the axis, and the
+/// two cut faces of a part turn too. A profile that ends where it starts is a ring, which needs
+/// no ends. A negative angle turns the other way.
 pub fn lathe(
     profile: &[Vec2],
     segments: usize,
@@ -241,21 +245,39 @@ pub fn lathe(
     cap: bool,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
-    if profile.len() < 2 {
-        return Err("A lathe profile needs at least two [radius, height] points".into());
-    }
-    if profile.iter().any(|p| !p.is_finite() || p.x < -1e-6) {
+    if profile.iter().any(|p| !p.is_finite() || p.x < -1e-6) || !angle_deg.is_finite() {
         return Err("Lathe radii must be finite and not negative".into());
     }
+    let mut profile = profile.to_vec();
+    profile.dedup();
+    let looped = profile.len() > 3 && profile[0].distance(profile[profile.len() - 1]) < 1e-6;
+    if looped {
+        profile.pop();
+    }
+    if profile.len() < 2 {
+        return Err("A lathe profile needs at least two different [radius, height] points".into());
+    }
     let segments = segments.clamp(3, 256);
-    let full = angle_deg >= 359.999;
-    let angle = angle_deg.clamp(1.0, 360.0).to_radians();
+    let full = angle_deg.abs() >= 359.999;
+    let angle = angle_deg.abs().clamp(1.0, 360.0).copysign(angle_deg).to_radians();
+    let on_axis = |p: &Vec2| p.x < 1e-5;
+    if cap && !full && !looped {
+        // The ends of a part turn are drawn as part of the profile.
+        let (first, last) = (profile[0], profile[profile.len() - 1]);
+        if !on_axis(&first) {
+            profile.insert(0, Vec2::new(0.0, first.y));
+        }
+        if !on_axis(&last) {
+            profile.push(Vec2::new(0.0, last.y));
+        }
+    }
+    let count = profile.len();
     let columns = if full { segments } else { segments + 1 };
     let mut positions = Vec::new();
     // ring[i][j]: vertex for profile point i at angle step j (poles collapse to one vertex).
     let mut ring: Vec<Vec<usize>> = Vec::new();
-    for p in profile {
-        if p.x < 1e-5 {
+    for p in &profile {
+        if on_axis(p) {
             let idx = positions.len();
             positions.push(Vec3::new(0.0, p.y, 0.0));
             ring.push(vec![idx; columns]);
@@ -271,10 +293,11 @@ pub fn lathe(
         }
     }
     let mut faces = Vec::new();
-    for i in 0..profile.len() - 1 {
+    for i in 0..if looped { count } else { count - 1 } {
+        let next = (i + 1) % count;
         for j in 0..segments {
             let jn = if full { (j + 1) % columns } else { j + 1 };
-            let mut f = vec![ring[i][j], ring[i][jn], ring[i + 1][jn], ring[i + 1][j]];
+            let mut f = vec![ring[i][j], ring[i][jn], ring[next][jn], ring[next][j]];
             f.dedup();
             if f.first() == f.last() && f.len() > 1 {
                 f.pop();
@@ -284,10 +307,10 @@ pub fn lathe(
             }
         }
     }
-    let closed_ends = |i: usize| profile[i].x < 1e-5;
-    if cap && full {
-        for (i, top) in [(0, false), (profile.len() - 1, true)] {
-            if !closed_ends(i) {
+    let closed_end = |i: usize| on_axis(&profile[i]);
+    if cap && full && !looped {
+        for (i, top) in [(0, false), (count - 1, true)] {
+            if !closed_end(i) {
                 let mut f: Vec<usize> = ring[i].clone();
                 if !top {
                     f.reverse();
@@ -296,8 +319,16 @@ pub fn lathe(
             }
         }
     }
+    if cap && !full {
+        // Bands go down the profile where the turn starts and up it where it ends, so the cut
+        // faces go the other way.
+        for t in crate::modeling_ops::triangulate_polygon(&profile) {
+            faces.push(t.map(|i| ring[i][0]).to_vec());
+            faces.push(t.map(|i| ring[i][segments]).into_iter().rev().collect());
+        }
+    }
     let mut mesh = Mesh::new(positions, faces);
-    let closed = full && (cap || (closed_ends(0) && closed_ends(profile.len() - 1)));
+    let closed = if full { looped || cap || (closed_end(0) && closed_end(count - 1)) } else { cap };
     let outward = if closed {
         signed_volume(&mesh) >= 0.0
     } else {
@@ -315,6 +346,9 @@ pub fn lathe(
 }
 
 /// Sweep a closed 2D cross-section along a 3D path using rotation-minimising frames.
+///
+/// At a corner the section is cut along the mitre, so that the straight pieces on both sides
+/// keep their full width. An `end_scale` of 0 ends in a point.
 pub fn sweep(
     path: &[Vec3],
     section: &[Vec2],
@@ -333,34 +367,63 @@ pub fn sweep(
     if path.iter().any(|p| !p.is_finite()) || section.iter().any(|p| !p.is_finite()) {
         return Err("Sweep points must be finite".into());
     }
+    // Points in the same place have no direction between them.
+    let mut path = path.to_vec();
+    path.dedup_by(|b, a| a.distance(*b) < 1e-6);
+    if closed_path && path.len() > 1 && path[0].distance(path[path.len() - 1]) < 1e-6 {
+        path.pop();
+    }
     let n = path.len();
-    let tangent = |i: usize| -> Vec3 {
-        let (a, b) = if closed_path {
-            (path[(i + n - 1) % n], path[(i + 1) % n])
-        } else {
-            (path[i.saturating_sub(1)], path[(i + 1).min(n - 1)])
-        };
-        (b - a).normalize_or(Vec3::Y)
+    if n < 2 || (closed_path && n < 3) {
+        return Err(format!("A {} needs at least {} different points",
+            if closed_path { "closed sweep path" } else { "sweep path" }, if closed_path { 3 } else { 2 }));
+    }
+    let direction = |i: usize| (path[(i + 1) % n] - path[i]).normalize();
+    // The directions into and out of a point; at the ends of an open path they are the same.
+    let around = |i: usize| match i {
+        0 if !closed_path => (direction(0), direction(0)),
+        i if !closed_path && i == n - 1 => (direction(n - 2), direction(n - 2)),
+        i => (direction((i + n - 1) % n), direction(i)),
+    };
+    let tangent = |i: usize| {
+        let (into, out) = around(i);
+        (into + out).try_normalize().unwrap_or(into)
+    };
+    // Parallel transport: turn the frame with the path, first onto the straight piece, then on.
+    let carried = |normal: Vec3, i: usize| {
+        let (from, along, to) = (tangent(i), direction(i), tangent((i + 1) % n));
+        let normal = Quat::from_rotation_arc(along, to) * (Quat::from_rotation_arc(from, along) * normal);
+        (normal - to * normal.dot(to)).normalize_or(normal)
     };
     let t0 = tangent(0);
     let helper = if t0.dot(Vec3::Y).abs() > 0.9 { Vec3::X } else { Vec3::Y };
-    let mut normal = t0.cross(helper).normalize();
+    let first = t0.cross(helper).normalize();
+    // A loop that leaves its plane comes back turned; every point takes a share of undoing that.
+    let turned = if closed_path {
+        let back = (0..n).fold(first, carried);
+        t0.dot(first.cross(back)).atan2(first.dot(back))
+    } else {
+        0.0
+    };
+    let mut normal = first;
     let mut positions = Vec::new();
     let m = section.len();
     for i in 0..n {
         let t = tangent(i);
         if i > 0 {
-            // Parallel transport: rotate the previous frame onto the new tangent.
-            let prev = tangent(i - 1);
-            normal = Quat::from_rotation_arc(prev, t) * normal;
-            normal = (normal - t * normal.dot(t)).normalize_or(normal);
+            normal = carried(normal, i - 1);
         }
         let s = 1.0 + (end_scale - 1.0) * i as f32 / (n - 1) as f32;
-        let twist = Quat::from_axis_angle(t, (twist_deg * i as f32 / (n - 1) as f32).to_radians());
-        let u = twist * normal;
+        let twist = (twist_deg * i as f32 / (n - 1) as f32).to_radians() - turned * i as f32 / n as f32;
+        let u = Quat::from_axis_angle(t, twist) * normal;
         let v = t.cross(u);
+        // The mitre is longer than the section is wide; very sharp corners are cut short.
+        let (into, out) = around(i);
+        let bend = (out - into).normalize_or_zero();
+        let longer = 1.0 / t.dot(out).max(0.35) - 1.0;
         for p in section {
-            positions.push(path[i] + (u * p.x + v * p.y) * s);
+            let offset = u * p.x + v * p.y;
+            positions.push(path[i] + (offset + bend * offset.dot(bend) * longer) * s);
         }
     }
     let rows = if closed_path { n } else { n - 1 };
@@ -386,6 +449,10 @@ pub fn sweep(
     };
     if !outward {
         flip_faces(&mut mesh);
+    }
+    if end_scale.abs() < 1e-6 {
+        // The last section is a single point, so its cap and one side of its faces are empty.
+        crate::modeling_ops::weld(&mut mesh, 1e-6);
     }
     Ok(finish(mesh, color))
 }
@@ -1531,6 +1598,75 @@ mod tests {
         )
         .unwrap();
         assert!(signed_volume(&ring) > 0.0);
+    }
+
+    /// Whether every edge has one face on each side, by position.
+    fn closed(mesh: &Mesh) -> bool {
+        let report = crate::modeling_ops::check_mesh(mesh);
+        report.boundary_edges == 0 && report.non_manifold_edges == 0
+            && report.inconsistent_edges == 0 && report.degenerate_faces == 0
+    }
+
+    #[test]
+    fn part_turns_and_rings_are_solid() {
+        let tau = std::f32::consts::TAU;
+        let cup = [Vec2::new(0.5, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.5, 1.0)];
+        let whole = signed_volume(&lathe(&cup, 64, 360.0, true, [1.0; 3]).unwrap());
+        // Up to the axis, for either order of the points and either way round.
+        for angle in [90.0, 180.0, 270.0, -90.0] {
+            for profile in [cup.to_vec(), cup.iter().rev().copied().collect()] {
+                let part = lathe(&profile, 64, angle, true, [1.0; 3]).unwrap();
+                assert!(closed(&part), "{angle}");
+                let expected = whole * angle.abs() / 360.0;
+                assert!((signed_volume(&part) - expected).abs() < 0.01 * expected, "{angle}: {}", signed_volume(&part));
+                // The turn starts at +X and goes on towards -Z.
+                let (min, _) = part.bounds();
+                assert!(angle != 90.0 || min.z < -0.99);
+                assert!(angle != -90.0 || min.z > -0.01);
+            }
+        }
+        // Back to its first point: a square ring, with its hole.
+        let mut ring = cup.to_vec();
+        ring.push(cup[0]);
+        for angle in [360.0, 120.0] {
+            let part = lathe(&ring, 64, angle, true, [1.0; 3]).unwrap();
+            assert!(closed(&part), "{angle}");
+            let expected = tau * 0.75 * 0.5 * angle / 360.0;
+            assert!((signed_volume(&part) - expected).abs() < 0.01 * expected, "{angle}: {}", signed_volume(&part));
+        }
+        // Without caps it stays a thin wall.
+        let wall = lathe(&[Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)], 8, 90.0, false, [1.0; 3]).unwrap();
+        assert_eq!(wall.faces.len(), 8);
+    }
+
+    #[test]
+    fn sweeps_keep_their_width_at_corners() {
+        let square = [Vec2::new(-0.1, -0.1), Vec2::new(0.1, -0.1), Vec2::new(0.1, 0.1), Vec2::new(-0.1, 0.1)];
+        let sweep = |path: &[[f32; 3]], closed: bool, end: f32| {
+            let path: Vec<Vec3> = path.iter().map(|&p| p.into()).collect();
+            super::sweep(&path, &square, closed, true, 0.0, end, [1.0; 3]).unwrap()
+        };
+        // A 2 m square frame of 0.2 m bars; the outer and inner corners make up for each other.
+        let frame = sweep(&[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 2.0], [0.0, 0.0, 2.0]], true, 1.0);
+        assert!(closed(&frame));
+        assert!((signed_volume(&frame) - 8.0 * 0.04).abs() < 1e-4, "{}", signed_volume(&frame));
+        // Repeated points change nothing.
+        let again = sweep(&[[0.0; 3], [0.0; 3], [2.0, 0.0, 0.0], [2.0, 0.0, 2.0], [2.0, 0.0, 2.0], [0.0, 0.0, 2.0], [0.0; 3]], true, 1.0);
+        assert_eq!(again.positions[..], frame.positions[..]);
+        // Corners in three directions: the bars stay square and do not twist.
+        let pipe = sweep(&[[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [3.0, 1.0, 1.0]], false, 1.0);
+        assert!(closed(&pipe));
+        assert!((signed_volume(&pipe) - 5.0 * 0.04).abs() < 1e-4, "{}", signed_volume(&pipe));
+        // A loop that leaves its plane closes without a twist in its last bar.
+        let bent = sweep(&[[0.0; 3], [2.0, 0.0, 0.0], [2.0, 1.0, 2.0], [0.0, 0.0, 2.0]], true, 1.0);
+        assert!(closed(&bent) && (signed_volume(&bent) - 8.472 * 0.04).abs() < 0.005, "{}", signed_volume(&bent));
+        // A spike ends in one point.
+        let spike = sweep(&[[0.0; 3], [0.0, 1.0, 0.0]], false, 0.0);
+        assert!(closed(&spike));
+        assert_eq!((spike.positions.len(), spike.faces.len()), (5, 5));
+        assert!((signed_volume(&spike) - 0.04 / 3.0).abs() < 1e-5);
+        let still = super::sweep(&[Vec3::ONE; 3], &square, false, true, 0.0, 1.0, [1.0; 3]);
+        assert!(still.unwrap_err().contains("2 different points"));
     }
 
     #[test]
