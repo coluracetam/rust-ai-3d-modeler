@@ -146,7 +146,7 @@ The single binary `rust_modeler` supports three execution modes:
 
 1. **Spatial Vertex Welding (`Mesh::quantize_pos`)**:
    - Imported `.obj` / `.stl` meshes and extruded faces often duplicate vertices along hard edges so each face has distinct normals.
-   - `compute_connected_component`, `compute_smart_surface`, `grow_selection`, and `shrink_selection` in [`src/mesh.rs`](src/mesh.rs) quantize 3D positions to a `2mm` grid (`(p * 500.0).round() as i32`) when building vertex/edge adjacency maps. This guarantees that `🧩 Sub-Part` and `📐 Smart Surface` work reliably even on non-manifold or split-vertex meshes.
+   - `compute_connected_component`, `compute_smart_surface`, `grow_selection`, and `shrink_selection` in [`src/mesh.rs`](src/mesh.rs) round 3D positions to a grid of 2 mm, or of 0.2% of the size of parts under 1 m (`Mesh::weld_grid`, also behind bevelling, smoothing and `check_mesh`), when building vertex/edge adjacency maps. This guarantees that `🧩 Sub-Part` and `📐 Smart Surface` work reliably even on non-manifold or split-vertex meshes.
 2. **State Synchronization Between GUI and MCP**:
    - The active scene is persisted at `project::live_scene_path()` (`scene.json` in the data folder, with a `.bak`), so unsaved work survives a restart. Under `cargo test`, `project::data_dir()` is a temporary folder: tests never touch real projects, the library or the live scene.
    - Read-only MCP tools (`get_scene_info`, `get_comments`, `capture_viewport`) do **not** overwrite it in `ModelerApp::user_event`.

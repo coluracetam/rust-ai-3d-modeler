@@ -30,6 +30,25 @@ pub struct RayHit {
 
 type QPt = (i32, i32, i32);
 
+/// How close corners are to count as one, on parts of 1 m and more: for selecting and bevelling,
+/// and for checking and smoothing.
+pub const SELECT_WELD: f32 = 0.002;
+pub const CHECK_WELD: f32 = 0.0005;
+
+/// Rounds places to small cells, so that corners in nearly the same place count as one.
+#[derive(Clone, Copy)]
+pub struct WeldGrid {
+    cells_per_metre: f32,
+}
+
+impl WeldGrid {
+    #[inline]
+    pub fn place(self, p: Vec3) -> QPt {
+        let p = (p * self.cells_per_metre).round();
+        (p.x as i32, p.y as i32, p.z as i32)
+    }
+}
+
 /// Faces per bounding box in the raycast acceleration list.
 const RAY_CHUNK: usize = 64;
 
@@ -314,13 +333,14 @@ impl Mesh {
     }
 
     fn with_vert_faces<R>(&self, f: impl FnOnce(&HashMap<QPt, Vec<usize>>) -> R) -> R {
+        let grid = self.weld_grid(SELECT_WELD);
         let d = self.derived();
         f(d.vert_faces.get_or_init(|| {
             let mut map: HashMap<QPt, Vec<usize>> = HashMap::new();
             for (fi, face) in self.faces.iter().enumerate() {
                 for &vi in face {
                     if let Some(&p) = self.positions.get(vi) {
-                        map.entry(Self::quantize_pos(p)).or_default().push(fi);
+                        map.entry(grid.place(p)).or_default().push(fi);
                     }
                 }
             }
@@ -329,6 +349,7 @@ impl Mesh {
     }
 
     fn with_edge_faces<R>(&self, f: impl FnOnce(&HashMap<(QPt, QPt), Vec<usize>>) -> R) -> R {
+        let grid = self.weld_grid(SELECT_WELD);
         let d = self.derived();
         f(d.edge_faces.get_or_init(|| {
             let mut map: HashMap<(QPt, QPt), Vec<usize>> = HashMap::new();
@@ -342,7 +363,7 @@ impl Mesh {
                         self.positions.get(face[i]),
                         self.positions.get(face[(i + 1) % n]),
                     ) {
-                        map.entry(Self::edge_key(pa, pb)).or_default().push(fi);
+                        map.entry(Self::edge_key(grid, pa, pb)).or_default().push(fi);
                     }
                 }
             }
@@ -350,8 +371,8 @@ impl Mesh {
         }))
     }
 
-    fn edge_key(a: Vec3, b: Vec3) -> (QPt, QPt) {
-        let (qa, qb) = (Self::quantize_pos(a), Self::quantize_pos(b));
+    fn edge_key(grid: WeldGrid, a: Vec3, b: Vec3) -> (QPt, QPt) {
+        let (qa, qb) = (grid.place(a), grid.place(b));
         if qa <= qb { (qa, qb) } else { (qb, qa) }
     }
 
@@ -482,6 +503,7 @@ impl Mesh {
         }
         const UNSEEN: u32 = u32::MAX;
         let mut weld = vec![UNSEEN; self.positions.len()];
+        let grid = self.weld_grid(SELECT_WELD);
         let mut ids: HashMap<(i32, i32, i32), u32> = HashMap::new();
         let mut parent: Vec<u32> = Vec::new();
         for &fi in &faces {
@@ -489,7 +511,7 @@ impl Mesh {
             for &vi in &self.faces[fi] {
                 if weld[vi] == UNSEEN {
                     let next = parent.len() as u32;
-                    let id = *ids.entry(Self::quantize_pos(self.positions[vi])).or_insert(next);
+                    let id = *ids.entry(grid.place(self.positions[vi])).or_insert(next);
                     if id == next {
                         parent.push(next);
                     }
@@ -1102,23 +1124,30 @@ impl Mesh {
         Some((centroid, avg_norm, min_pt, max_pt))
     }
 
-    #[inline]
-    fn quantize_pos(p: Vec3) -> (i32, i32, i32) {
-        (
-            (p.x * 500.0).round() as i32,
-            (p.y * 500.0).round() as i32,
-            (p.z * 500.0).round() as i32,
-        )
+    /// `weld` on parts of 1 m and more, and the same share of the size of smaller ones, so that a
+    /// 2 cm part keeps its details apart as a 2 m one does.
+    pub fn weld_grid(&self, weld: f32) -> WeldGrid {
+        let (min, max) = self.bounds();
+        let size = (max - min).max_element();
+        let cell = if size >= 1.0 {
+            weld
+        } else {
+            // Not finer than the numbers themselves are that far from the origin.
+            let finest = min.abs().max(max.abs()).max_element() * 2.5e-7;
+            (size * weld).max(finest).max(1e-9)
+        };
+        WeldGrid { cells_per_metre: 1.0 / cell }
     }
 
     /// Finds all faces belonging to the connected 3D sub-part (island/component) containing `seed_face_idx`.
-    /// Uses spatially welded vertex positions (2mm tolerance) so faceted pieces with split vertices still group as one sub-part.
+    /// Uses spatially welded vertex positions (see `weld_grid`) so faceted pieces with split vertices still group as one sub-part.
     pub fn compute_connected_component(&self, seed_face_idx: usize) -> HashSet<usize> {
         let mut result = HashSet::new();
         if seed_face_idx >= self.faces.len() {
             return result;
         }
 
+        let grid = self.weld_grid(SELECT_WELD);
         self.with_vert_faces(|vert_to_faces| {
             let mut queue = std::collections::VecDeque::new();
             result.insert(seed_face_idx);
@@ -1127,7 +1156,7 @@ impl Mesh {
             while let Some(curr) = queue.pop_front() {
                 for &vi in &self.faces[curr] {
                     if let Some(&p) = self.positions.get(vi) {
-                        if let Some(neighbors) = vert_to_faces.get(&Self::quantize_pos(p)) {
+                        if let Some(neighbors) = vert_to_faces.get(&grid.place(p)) {
                             for &nb in neighbors {
                                 if result.insert(nb) {
                                     queue.push_back(nb);
@@ -1159,6 +1188,7 @@ impl Mesh {
         seed_face_idx: usize,
         crease_angle_deg: f32,
     ) -> HashSet<usize> {
+        let grid = self.weld_grid(SELECT_WELD);
         let mut result = HashSet::new();
         if seed_face_idx >= self.faces.len() {
             return result;
@@ -1185,7 +1215,7 @@ impl Mesh {
                     let vb = face[(i + 1) % n];
                     if let (Some(&pa), Some(&pb)) = (self.positions.get(va), self.positions.get(vb))
                     {
-                        let key = Self::edge_key(pa, pb);
+                        let key = Self::edge_key(grid, pa, pb);
                         if let Some(neighbors) = edge_to_faces.get(&key) {
                             for &nb in neighbors {
                                 if !result.contains(&nb) {
@@ -1248,12 +1278,13 @@ impl Mesh {
             return false;
         }
         let before_len = self.selected_faces.len();
+        let grid = self.weld_grid(SELECT_WELD);
         let mut active_qverts = HashSet::new();
         for &fi in &self.selected_faces {
             if let Some(face) = self.faces.get(fi) {
                 for &vi in face {
                     if let Some(&p) = self.positions.get(vi) {
-                        active_qverts.insert(Self::quantize_pos(p));
+                        active_qverts.insert(grid.place(p));
                     }
                 }
             }
@@ -1264,7 +1295,7 @@ impl Mesh {
             }
             for &vi in face {
                 if let Some(&p) = self.positions.get(vi) {
-                    if active_qverts.contains(&Self::quantize_pos(p)) {
+                    if active_qverts.contains(&grid.place(p)) {
                         self.selected_faces.insert(fi);
                         break;
                     }
@@ -1280,12 +1311,13 @@ impl Mesh {
         if self.selected_faces.is_empty() {
             return false;
         }
+        let grid = self.weld_grid(SELECT_WELD);
         let mut unselected_qverts = HashSet::new();
         for (fi, face) in self.faces.iter().enumerate() {
             if !self.selected_faces.contains(&fi) {
                 for &vi in face {
                     if let Some(&p) = self.positions.get(vi) {
-                        unselected_qverts.insert(Self::quantize_pos(p));
+                        unselected_qverts.insert(grid.place(p));
                     }
                 }
             }
@@ -1295,7 +1327,7 @@ impl Mesh {
             if let Some(face) = self.faces.get(fi) {
                 for &vi in face {
                     if let Some(&p) = self.positions.get(vi) {
-                        if unselected_qverts.contains(&Self::quantize_pos(p)) {
+                        if unselected_qverts.contains(&grid.place(p)) {
                             to_remove.push(fi);
                             break;
                         }
@@ -1999,6 +2031,7 @@ impl Mesh {
         // and edges are matched by sorting rather than through a second hash map.
         const UNSEEN: u32 = u32::MAX;
         let mut weld = vec![UNSEEN; self.positions.len()];
+        let grid = self.weld_grid(SELECT_WELD);
         let mut ids: HashMap<(i32, i32, i32), u32> = HashMap::new();
         // (welded a -> welded b, a, b) for every directed edge of the selected faces.
         let mut edges: Vec<(u64, u32, u32)> = Vec::new();
@@ -2009,7 +2042,7 @@ impl Mesh {
                 for v in [a, b] {
                     if weld[v] == UNSEEN {
                         let next = ids.len() as u32;
-                        weld[v] = *ids.entry(Self::quantize_pos(self.positions[v])).or_insert(next);
+                        weld[v] = *ids.entry(grid.place(self.positions[v])).or_insert(next);
                     }
                 }
                 if weld[a] != weld[b] {
@@ -2230,12 +2263,13 @@ impl Mesh {
 
     /// Faces sharing an edge with `fi` (welded by position).
     pub fn face_neighbors(&self, fi: usize) -> Vec<usize> {
+        let grid = self.weld_grid(SELECT_WELD);
         let Some(face) = self.faces.get(fi) else { return Vec::new() };
         let n = face.len();
         self.with_edge_faces(|edges| {
             let mut out = Vec::new();
             for i in 0..n {
-                let key = Self::edge_key(self.positions[face[i]], self.positions[face[(i + 1) % n]]);
+                let key = Self::edge_key(grid, self.positions[face[i]], self.positions[face[(i + 1) % n]]);
                 if let Some(list) = edges.get(&key) {
                     for &other in list {
                         if other != fi && !out.contains(&other) {
