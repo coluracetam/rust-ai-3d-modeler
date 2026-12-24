@@ -195,7 +195,18 @@ const FOLLOW_UP_FRAMES: u8 = 2;
 
 impl Default for ModelerApp {
     fn default() -> Self {
-        Self::with_scene(mcp::load_fallback_scene().unwrap_or_default())
+        let (scene, notice) = mcp::load_fallback_scene();
+        let mut app = Self::with_scene(scene.unwrap_or_default());
+        if let Some(notice) = notice {
+            app.ui_state.toast = Some(ui::Toast {
+                text: "Your last scene could not be read and was set aside. The status bar names its file.".into(),
+                shown: std::time::Instant::now(),
+                undo_id: None,
+                deleted: None,
+            });
+            app.ui_state.status_message = notice;
+        }
+        app
     }
 }
 
@@ -1781,7 +1792,7 @@ fn main() {
                 }
             }
         } else {
-            let scene = mcp::load_fallback_scene().unwrap_or_default();
+            let scene = mcp::load_fallback_scene().0.unwrap_or_default();
             let mut camera = scene.last_camera.clone().unwrap_or_default();
             if scene.last_camera.is_none() {
                 ui::frame_all(&scene, &mut camera);
