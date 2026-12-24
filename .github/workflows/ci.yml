@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# A new push to a pull request replaces the run it makes out of date.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Compiler warnings in this crate fail the run; dependencies are not affected.
+  CARGO_BUILD_WARNINGS: deny
+
+jobs:
+  cargo:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test
+            command: cargo test --locked
+          - name: Build
+            command: cargo build --locked
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Rust
+        run: rustup update --no-self-update stable && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ matrix.name }}-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: cargo-${{ matrix.name }}-${{ runner.os }}-
+      - run: ${{ matrix.command }}
+        env:
+          # Tests must not depend on a developer's own projects and library.
+          XDG_DATA_HOME: ${{ runner.temp }}/data
