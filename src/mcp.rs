@@ -39,7 +39,35 @@ pub fn send_to_live_gui(req: &IpcRequest) -> Option<IpcResponse> {
     )
 }
 
+/// The tools agents get from `tools/list`. `tool_check` holds every call to these schemas.
 pub fn mcp_tool_definitions() -> Value {
+    let mut tools = tool_definitions();
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() else {
+            continue;
+        };
+        for (name, spec) in properties {
+            // Every list of plain numbers is a point, a size or a colour; an outline is a list of
+            // 2D points, any other list of lists holds 3D points.
+            let (list, least, most) = match name.as_str() {
+                "region" => (spec, 4, Some(4)),
+                "profile" => (&mut spec["items"], 2, None),
+                "sections" => (&mut spec["items"]["items"], 3, Some(3)),
+                _ if spec["items"]["type"] == "array" => (&mut spec["items"], 3, Some(3)),
+                _ => (spec, 3, Some(3)),
+            };
+            if list["type"] == "array" && list["items"]["type"] == "number" {
+                list["minItems"] = json!(least);
+                if let Some(most) = most {
+                    list["maxItems"] = json!(most);
+                }
+            }
+        }
+    }
+    tools
+}
+
+fn tool_definitions() -> Value {
     json!([
         { "name":"delete_comment", "description":"Delete a comment after its pending revision has been reviewed.", "inputSchema":{"type":"object","properties":{"comment_id":{"type":"integer"}},"required":["comment_id"]} },
         { "name":"clear_selection", "description":"Clear every face selection, the selected part and the focused comment. Selected parts glow and selected faces are tinted in the viewport and in capture_viewport/capture_studio images, so clear the selection before taking review screenshots. Does not change geometry.", "inputSchema":{"type":"object","properties":{}} },
@@ -115,6 +143,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "subdivisions": {
                         "type": "integer",
+                        "maximum": 512,
                         "description": "Segment/ring count or voxel grid resolution (default 16; 12..64 for voxel_sphere)."
                     },
                     "position": {
@@ -503,8 +532,8 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Destination PNG file path (defaults to '/tmp/rust_modeler_viewport.png')." },
-                    "width": { "type": "integer", "description": "Image width in pixels (256..2560, default 1024)." },
-                    "height": { "type": "integer", "description": "Image height in pixels (256..1600, default 768)." },
+                    "width": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Image width in pixels (default 960)." },
+                    "height": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Image height in pixels (default 640)." },
                     "target": { "type": "array", "items": { "type": "number" }, "description": "Optional camera look-at target [x, y, z] override for the screenshot." },
                     "distance": { "type": "number", "description": "Optional camera orbit distance override." },
                     "yaw_deg": { "type": "number", "description": "Optional camera horizontal orbit angle in degrees." },
@@ -549,7 +578,7 @@ pub fn mcp_tool_definitions() -> Value {
         {"name": "paint_faces", "description": "Give specific faces their own colour (the selected faces, or `faces`) without splitting the part: 'make these panels darker', trim, stripes, a coloured band. The boundary stays crisp. color is the final RGB (0..1); blend < 1 mixes with the existing colour. Note set_material bake_ao/reset_vertex_colors repaint vertex colours, so bake first and paint after.", "inputSchema": {"type": "object", "properties": {"object_id": {"type": "integer"}, "name": {"type": "string"}, "faces": {"type": "array", "items": {"type": "integer"}}, "color": {"type": "array", "items": {"type": "number"}}, "blend": {"type": "number"}, "exact": {"type": "boolean", "description": "Default true: `color` is the final colour. False multiplies the part's base colour instead."}}, "required": ["color"]}},
         {"name": "set_texture", "description": "Put an image or a line of text on a part WITHOUT adding geometry: book titles, labels, signs, posters, dials, logos. The image is projected onto one side of the part, so the mesh can stay a plain box. Give text (drawn to fit; \\n for a new line) or image_path (a PNG). Place it with side (of the part's bounding box, seen from outside), or on the selected faces (no side), optionally narrowed with region, or with an explicit origin/u/v rectangle in the part's local space. Up to 4 layers per part; reusing a layer name replaces it; clear: true removes layers. Use this instead of subdividing a part to paint detail.", "inputSchema": {"type": "object", "properties": {"object_id": {"type": "integer"}, "name": {"type": "string"}, "text": {"type": "string", "description": "Text to draw, as large as fits."}, "text_color": {"type": "array", "items": {"type": "number"}, "description": "Text RGB 0..1 (default off-white)."}, "background": {"type": "array", "items": {"type": "number"}, "description": "RGB 0..1 behind the text. Omit for a transparent background so the part's own colour shows."}, "bold": {"type": "boolean"}, "padding": {"type": "number", "description": "Empty border as a fraction of the shorter side (default 0.12)."}, "resolution": {"type": "integer", "description": "Pixels along the longer side of a text image (default 512)."}, "image_path": {"type": "string", "description": "PNG file to use instead of text."}, "side": {"type": "string", "enum": ["front", "back", "left", "right", "top", "bottom"], "description": "Side of the part's local bounding box: front = +Z, right = +X, top = +Y."}, "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] as fractions of the side or selection rectangle, e.g. [0.1, 0.2, 0.9, 0.5]."}, "rotate_deg": {"type": "integer", "enum": [0, 90, 180, 270], "description": "Clockwise quarter turns, e.g. 90 for a title running down a book spine."}, "fit": {"type": "string", "enum": ["stretch", "contain"], "description": "contain keeps an image's proportions, centred (default stretch)."}, "origin": {"type": "array", "items": {"type": "number"}, "description": "Explicit rectangle: top-left corner in local space (with u and v)."}, "u": {"type": "array", "items": {"type": "number"}, "description": "Top edge vector (direction and length)."}, "v": {"type": "array", "items": {"type": "number"}, "description": "Left edge vector, pointing down the image."}, "depth": {"type": "number", "description": "How far behind and in front of the image plane it reaches. Raise it for a curved surface."}, "opacity": {"type": "number"}, "layer": {"type": "string", "description": "Layer name (default: the text). Reuse it to replace that layer."}, "clear": {"type": "boolean", "description": "Remove all layers, or only `layer`."}}}},
         {"name": "capture_views", "description": "Render several camera angles into one contact-sheet PNG in a single call (default: iso, front, right, top), framed on the whole scene, the selection, one part or a comment's region. Faster and more reliable for verifying proportions than repeated capture_viewport calls. Views: front, back, left, right, top, bottom, iso, iso_front_left, iso_back_right, iso_back_left. The result lists which view is in which cell. Read-only.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "views": {"type": "array", "items": {"type": "string"}}, "object_id": {"type": "integer"}, "name": {"type": "string"}, "frame": {"type": "string", "enum": ["scene", "selection", "object", "comment"], "description": "Aim the camera so this fills the image: the whole scene, the current selection, one part (object_id/name) or a comment's region (comment_id)."}, "comment_id": {"type": "integer"}, "padding": {"type": "number", "description": "Zoom margin, default 1.15 (1.0 = tight)."}, "cell_width": {"type": "integer"}, "cell_height": {"type": "integer"}, "orthographic": {"type": "boolean"}, "show_grid": {"type": "boolean"}}}},
-        {"name": "batch", "description": "Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). Stops at the first failure unless stop_on_error=false, and returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.", "inputSchema": {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}}, "stop_on_error": {"type": "boolean"}}, "required": ["commands"]}},
+        {"name": "batch", "description": "Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.", "inputSchema": {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}}, "stop_on_error": {"type": "boolean"}}, "required": ["commands"]}},
         {
             "name": "wait_for_feedback",
             "description": "Block until the user sends comments to the agent (the GUI's 'Send to agent' button) or asks for changes on a revision, then return the open comments with `feedback_batch`. Use it to work in a loop: wait, edit inside a revision, finish_revision, then wait again passing the last feedback_batch as since_batch. Without since_batch it returns immediately if open comments are already waiting. Returns woke=false on timeout; just call again.",

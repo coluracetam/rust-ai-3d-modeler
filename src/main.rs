@@ -25,6 +25,7 @@ pub mod review;
 mod review_tests;
 pub mod scene;
 pub mod texture;
+mod tool_check;
 pub mod ui;
 mod viewport_input;
 pub mod voxel;
