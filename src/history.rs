@@ -102,9 +102,7 @@ fn restore(current: &mut Scene, mut restored: Scene) {
         let mut statuses = Vec::new();
         for r in &current.revisions {
             if restored.revisions.iter().all(|other| other.id != r.id) {
-                if let Some(id) = r.comment_id {
-                    statuses.push((id, CommentStatus::Open));
-                }
+                statuses.extend(r.comment_ids().map(|id| (id, CommentStatus::Open)));
             }
         }
         for r in &restored.revisions {
@@ -114,17 +112,13 @@ fn restore(current: &mut Scene, mut restored: Scene) {
                 .find(|other| other.id == r.id)
                 .is_none_or(|other| other.status != r.status)
             {
-                if let Some(id) = r.comment_id {
-                    statuses.push((
-                        id,
-                        match r.status {
-                            RevisionStatus::Accepted => CommentStatus::Accepted,
-                            RevisionStatus::ReadyForReview => CommentStatus::ReadyForReview,
-                            RevisionStatus::InProgress => CommentStatus::InProgress,
-                            RevisionStatus::Reverted => CommentStatus::Open,
-                        },
-                    ));
-                }
+                let status = match r.status {
+                    RevisionStatus::Accepted => CommentStatus::Accepted,
+                    RevisionStatus::ReadyForReview => CommentStatus::ReadyForReview,
+                    RevisionStatus::InProgress => CommentStatus::InProgress,
+                    RevisionStatus::Reverted => CommentStatus::Open,
+                };
+                statuses.extend(r.comment_ids().map(|id| (id, status)));
             }
         }
         for (id, status) in statuses {

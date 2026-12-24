@@ -4419,7 +4419,7 @@ fn revisions_tab(
                             });
                         });
                         ui.label(semibold(&r.label, 17.0).line_height(Some(23.0)));
-                        if let Some(id) = r.comment_id {
+                        for id in r.comment_ids() {
                             if let Some(c) = scene.comments.iter().find(|c| c.id == id) {
                                 egui::Frame::new().fill(FIELD).corner_radius(6).inner_margin(9).show(ui, |ui| {
                                     ui.set_width(ui.available_width());

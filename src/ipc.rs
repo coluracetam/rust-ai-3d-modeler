@@ -564,7 +564,9 @@ fn dispatch(
                 .unwrap_or("Agent revision")
                 .to_string();
             let before = scene.clone();
-            match scene.begin_revision(label, args.get("comment_id").and_then(|v| v.as_u64())) {
+            let ids = |key: &str| args.get(key).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_u64());
+            let comments = args.get("comment_id").and_then(|v| v.as_u64()).into_iter().chain(ids("comment_ids"));
+            match scene.begin_revision(label, comments) {
                 Ok(id) => {
                     history.record("Agent revision", &before);
                     IpcResponse::success("Revision started", json!({"revision_id":id}))
@@ -586,13 +588,21 @@ fn dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
-            match scene.finish_revision(
+            let mut replies = Vec::new();
+            for r in args.get("replies").and_then(|v| v.as_array()).into_iter().flatten() {
+                match (r["comment_id"].as_u64(), r["text"].as_str()) {
+                    (Some(id), Some(text)) => replies.push((id, text.to_string())),
+                    _ => return IpcResponse::error("Each of `replies` needs a `comment_id` and a `text`"),
+                }
+            }
+            match scene.finish_revision_with(
                 id,
                 args.get("summary")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .into(),
                 screenshots,
+                replies,
             ) {
                 Ok(()) => {
                     // Say so when the finished model is heavy for a game, while it is cheap to fix.
@@ -624,6 +634,10 @@ fn dispatch(
                     if req.tool != "accept_revision" {
                         history.record("Revert revision", &before);
                     }
+                    // An agent that waits for the verdict can go on with the next comment.
+                    if req.tool != "cancel_revision" {
+                        scene.wake_agent();
+                    }
                     IpcResponse::success("Revision reviewed", json!({"revision_id":id}))
                 }
                 Err(e) => IpcResponse::error(e),
@@ -648,25 +662,18 @@ fn dispatch(
             IpcResponse::success("Updated comparison", json!({}))
         }
         "get_revisions" => {
-            let revisions: Vec<_> = scene.revisions.iter().map(|r| json!({"id":r.id,"label":r.label,"comment_id":r.comment_id,"status":r.status,"summary":r.summary,"screenshots":r.screenshots,"changed_objects":scene.changed_objects(r.id)})).collect();
+            let revisions: Vec<_> = scene.revisions.iter().map(|r| json!({"id":r.id,"label":r.label,"comment_id":r.comment_id,"comment_ids":r.comment_ids().collect::<Vec<_>>(),"status":r.status,"summary":r.summary,"screenshots":r.screenshots,"changed_objects":scene.changed_objects(r.id)})).collect();
             IpcResponse::success("Revision history", json!({"revisions":revisions}))
         }
         "update_comment" => {
             let id = args.get("comment_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if args.get("status").is_some()
-                && scene.revisions.iter().any(|r| {
-                    r.comment_id == Some(id)
-                        && matches!(
-                            r.status,
-                            crate::review::RevisionStatus::InProgress
-                                | crate::review::RevisionStatus::ReadyForReview
-                        )
-                })
-            {
+            if args.get("status").is_some() && scene.pending_revision_for(id).is_some() {
                 return IpcResponse::error(
                     "Use the linked revision to update this comment's review status",
                 );
             }
+            let author = args.get("author").and_then(|v| v.as_str()).unwrap_or("Agent");
+            let reply = args.get("reply").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty());
             if let Some(status) = args.get("status") {
                 let Ok(status) =
                     serde_json::from_value::<crate::scene::CommentStatus>(status.clone())
@@ -676,36 +683,22 @@ fn dispatch(
                 if let Err(e) = scene.set_comment_status(id, status) {
                     return IpcResponse::error(e);
                 }
+                // The user reopened it; a reply wakes the agent by itself.
+                if status == crate::scene::CommentStatus::Open && crate::scene::is_user(author) && reply.is_none() {
+                    scene.wake_agent();
+                }
             }
-            let Some(c) = scene.comments.iter_mut().find(|c| c.id == id) else {
+            if let Some(Err(e)) = reply.map(|text| scene.add_reply(id, author, text)) {
+                return IpcResponse::error(e);
+            }
+            let Some(c) = scene.comments.iter().find(|c| c.id == id) else {
                 return IpcResponse::error("Comment not found");
             };
-            if let Some(text) = args
-                .get("reply")
-                .and_then(|v| v.as_str())
-                .filter(|t| !t.trim().is_empty())
-            {
-                c.replies.push(crate::scene::CommentReply {
-                    author: args
-                        .get("author")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Agent")
-                        .into(),
-                    text: text.into(),
-                });
-            }
             IpcResponse::success("Comment updated", json!({"comment":c}))
         }
         "delete_comment" => {
             let id = args.get("comment_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if scene.revisions.iter().any(|r| {
-                r.comment_id == Some(id)
-                    && matches!(
-                        r.status,
-                        crate::review::RevisionStatus::InProgress
-                            | crate::review::RevisionStatus::ReadyForReview
-                    )
-            }) {
+            if scene.pending_revision_for(id).is_some() {
                 return IpcResponse::error(
                     "Review the linked revision before deleting its comment",
                 );
@@ -1993,6 +1986,7 @@ fn dispatch(
                         "replies": c.replies,
                         "resolved": c.resolved,
                         "agent_reply": c.agent_reply,
+                        "awaits_agent": !c.draft && !c.resolved && c.replies.last().is_none_or(|r| r.by_user()),
                         "draft": c.draft,
                         "attachments": c.attachments,
                     })
@@ -2006,6 +2000,7 @@ fn dispatch(
                     "comments": comments,
                     "feedback_batch": scene.feedback_batch,
                     "drafts_pending": scene.draft_count(),
+                    "last_review": scene.last_review(),
                 }),
             )
         }
@@ -2199,14 +2194,7 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 
-            if scene.revisions.iter().any(|r| {
-                r.comment_id == Some(cid)
-                    && matches!(
-                        r.status,
-                        crate::review::RevisionStatus::InProgress
-                            | crate::review::RevisionStatus::ReadyForReview
-                    )
-            }) {
+            if scene.pending_revision_for(cid).is_some() {
                 return IpcResponse::error(
                     "Submit and review the linked revision instead of resolving its comment directly",
                 );
@@ -2219,7 +2207,7 @@ fn dispatch(
                     crate::scene::CommentStatus::Open
                 };
                 if let Some(r) = reply {
-                    c.agent_reply = Some(r);
+                    c.answer(&r);
                 }
                 let updated = c.clone();
                 // Clear face highlight if resolved

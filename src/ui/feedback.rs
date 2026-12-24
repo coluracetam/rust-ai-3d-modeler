@@ -357,7 +357,7 @@ pub(super) fn comments_tab(
                 }
                 shown += 1;
                 let active = scene.active_comment_id == Some(c.id);
-                let linked = revision.filter(|r| r.comment_id == Some(c.id));
+                let linked = revision.filter(|r| r.answers(c.id));
                 let stale = scene.comment_needs_reattachment(c);
                 let response = ui.push_id(c.id, |ui| {
                     card()
@@ -555,7 +555,7 @@ fn thread_actions(
             action(
                 state,
                 "update_comment",
-                json!({"comment_id":c.id, "status":if c.resolved {"open"} else {"accepted"}}),
+                json!({"comment_id":c.id, "status":if c.resolved {"open"} else {"accepted"}, "author":"You"}),
             );
         }
         let f = &mut state.feedback;
@@ -679,7 +679,8 @@ fn thread_body(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, searc
             }
         });
     }
-    if let Some(update) = c.agent_reply.as_deref().filter(|s| !s.is_empty()) {
+    // Older projects keep the agent's account only here, not in the thread.
+    if let Some(update) = c.agent_reply.as_deref().filter(|s| !s.is_empty() && c.replies.iter().all(|r| r.text != *s)) {
         more |= message(ui, "Agent update", update, expanded);
     }
     let replies = if !expanded && c.replies.len() > 1 {
@@ -814,10 +815,7 @@ mod tests {
         let id = scene.objects[1].id;
         scene.region_labels.insert((id, 0), "South edge".into());
         let mut c = scene.add_comment_for_selection("Bevel", 0.2).unwrap();
-        c.replies.push(crate::scene::CommentReply {
-            author: "Agent".into(),
-            text: "Check the clearance".into(),
-        });
+        c.replies.push(crate::scene::CommentReply::new("Agent", "Check the clearance"));
         scene.objects[0].mesh.selected_faces.clear();
         assert!(on_parts(&c, &selected_parts(&scene)));
         assert!(matches_search(&c, "south edge"));
