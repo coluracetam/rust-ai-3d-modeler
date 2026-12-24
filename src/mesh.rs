@@ -2108,16 +2108,18 @@ impl SimilarBy {
 // =========================================================================
 impl Mesh {
     pub fn face_area(&self, fi: usize) -> f32 {
-        let Some(face) = self.faces.get(fi) else { return 0.0 };
-        if face.len() < 3 {
-            return 0.0;
-        }
+        self.face_area_vector(fi).length()
+    }
+
+    /// The area of the whole face, pointing the way it faces.
+    pub fn face_area_vector(&self, fi: usize) -> Vec3 {
+        let Some(face) = self.faces.get(fi).filter(|face| face.len() >= 3) else { return Vec3::ZERO };
         let p0 = self.positions[face[0]];
         let mut sum = Vec3::ZERO;
         for i in 1..face.len() - 1 {
             sum += (self.positions[face[i]] - p0).cross(self.positions[face[i + 1]] - p0);
         }
-        sum.length() * 0.5
+        sum * 0.5
     }
 
     /// Average vertex colour of a face (white when the mesh has no vertex colours).

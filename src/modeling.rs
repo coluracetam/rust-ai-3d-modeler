@@ -215,6 +215,15 @@ pub fn transformed(mesh: &Mesh, m: Mat4) -> Mesh {
     out
 }
 
+/// Scales the mesh itself, for edits measured at the size a part has in the scene.
+pub fn stretch(mesh: &mut Mesh, scale: Vec3) {
+    if scale != Vec3::ONE {
+        mesh.positions.iter_mut().for_each(|p| *p *= scale);
+        mesh.recalculate_normals();
+        mesh.bump_version();
+    }
+}
+
 /// Per-copy step transform for arrays: rotate about the origin, then offset.
 pub fn array_step(offset: Vec3, rotation_deg: Vec3, scale: f32) -> Mat4 {
     Mat4::from_scale_rotation_translation(

@@ -969,31 +969,39 @@ fn dispatch(
                 return IpcResponse::error("That array would have more than 3,000,000 faces; lower count or decimate the part");
             }
             history.record("MCP: Array", scene);
+            // The step applies to the part at its real size: turning the unstretched mesh and
+            // stretching it afterwards would skew the copies.
             let step = crate::modeling::array_step(offset, rot, step_scale);
             let mut ids = vec![scene.objects[idx].id];
             if merge {
                 let base = scene.objects[idx].mesh.clone();
+                let stretch = glam::Mat4::from_scale(scene.objects[idx].transform.scale);
+                let unstretch = stretch.inverse();
                 let obj = &mut scene.objects[idx];
                 let mut m = glam::Mat4::IDENTITY;
                 for _ in 1..count {
                     m = step * m;
-                    crate::modeling::append(&mut obj.mesh, &crate::modeling::transformed(&base, m));
+                    let copy = crate::modeling::transformed(&base, unstretch * m * stretch);
+                    crate::modeling::append(&mut obj.mesh, &copy);
                 }
                 obj.voxel_grid = None;
             } else {
-                // Copies follow the step in the source object's local frame.
+                // Copies follow the step along the source object's own axes.
                 let src = scene.objects[idx].clone();
-                let world = src.transform.matrix();
+                let place = glam::Mat4::from_rotation_translation(
+                    src.transform.rotation_quat(),
+                    src.transform.translation,
+                );
                 let mut m = glam::Mat4::IDENTITY;
                 for i in 1..count {
                     m = step * m;
-                    let (s, r, t) = (world * m).to_scale_rotation_translation();
+                    let (s, r, t) = (place * m).to_scale_rotation_translation();
                     scene.selected_object = Some(idx);
                     let Some(new_idx) = scene.duplicate_selected() else { break };
                     let obj = &mut scene.objects[new_idx];
                     obj.name = format!("{} {}", src.name, i + 1);
                     obj.transform.translation = t;
-                    obj.transform.scale = s;
+                    obj.transform.scale = src.transform.scale * s;
                     let (x, y, z) = r.to_euler(glam::EulerRot::XYZ);
                     obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
                     ids.push(obj.id);
@@ -1415,6 +1423,10 @@ fn dispatch(
                 obj.mesh.bump_version();
             }
 
+            let stretch = crate::agent_tools::REAL_SIZE_OPS.contains(&op.as_str()).then_some(obj.transform.scale.abs());
+            if let Some(scale) = stretch {
+                crate::modeling::stretch(&mut obj.mesh, scale);
+            }
             match op.as_str() {
                 "select_by_normal" => {}
                 "select_all" => {
@@ -1501,6 +1513,9 @@ fn dispatch(
                 },
             }
 
+            if let Some(scale) = stretch {
+                crate::modeling::stretch(&mut obj.mesh, scale.recip());
+            }
             ui_state.status_message = format!("MCP mesh edit '{op}' on '{}'", obj.name);
             IpcResponse::success(
                 if op_detail.is_empty() {
