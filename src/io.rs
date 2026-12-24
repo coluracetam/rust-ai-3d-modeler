@@ -1,7 +1,7 @@
 use crate::gltf::GltfOptions;
 use crate::mesh::Mesh;
-use crate::scene::{ProceduralPattern, SceneObject};
-use glam::{Mat4, Vec3};
+use crate::scene::{ProceduralPattern, SceneObject, Transform};
+use glam::{EulerRot, Mat4, Vec3};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -164,200 +164,390 @@ fn stl_bytes(objects: &[&SceneObject], placement: Mat4) -> Result<Vec<u8>, Strin
 }
 
 // =============================================================================
+// IMPORT
+// =============================================================================
+
+/// The parts of a file. Their ids are 0 and their names are as in the file; `library::add_parts`
+/// gives both their place in a scene.
+#[derive(Default)]
+pub struct Import {
+    pub parts: Vec<SceneObject>,
+    pub warnings: Vec<String>,
+}
+
+/// Files with more parts than this come in as one: a list of thousands helps nobody.
+const MAX_PARTS: usize = 400;
+/// What a part gets when its file says nothing about colour.
+const PLAIN_COLOR: [f32; 3] = [0.80, 0.82, 0.85];
+
+/// Reads a `.obj`, `.stl` or `.glb` file.
+pub fn import_file(path: &Path) -> Result<Import, String> {
+    let data = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let mut import = match ext.as_str() {
+        "obj" => import_obj(&String::from_utf8_lossy(&data), path.parent()),
+        "stl" => import_stl(&data),
+        "glb" | "gltf" => import_glb(&data),
+        _ => Err("only .glb, .obj and .stl files can be imported".into()),
+    }
+    .map_err(|e| format!("Could not import {}: {e}", path.display()))?;
+    if import.parts.len() > MAX_PARTS {
+        import.warnings.push(format!("The file has {} parts, so they were joined into one.", import.parts.len()));
+        import.parts = vec![join(&import.parts)];
+    }
+    Ok(import)
+}
+
+/// All parts as one, with their colours on its vertices.
+pub fn join(parts: &[SceneObject]) -> SceneObject {
+    let mut mesh = Mesh::new(Vec::new(), Vec::new());
+    for part in parts {
+        let mut placed = crate::modeling::transformed(&part.mesh, part.transform.matrix());
+        for color in placed.colors.iter_mut() {
+            *color = [0, 1, 2].map(|k| color[k] * part.color[k]);
+        }
+        crate::modeling::append(&mut mesh, &placed);
+    }
+    SceneObject::new_mesh(0, "", mesh, [1.0; 3])
+}
+
+/// How a material looks apart from its colour. Values the file leaves out are `None`.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Finish {
+    roughness: Option<f32>,
+    metallic: Option<f32>,
+    /// Emission colour (up to 1) and strength.
+    glow: Option<([f32; 3], f32)>,
+}
+
+#[derive(Clone, Default)]
+struct Material {
+    name: String,
+    color: Option<[f32; 3]>,
+    finish: Finish,
+    /// Its colour comes from an image, which is not read.
+    image: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Corner {
+    position: Vec3,
+    color: [f32; 3],
+    normal: Option<Vec3>,
+}
+
+/// Corners, with the index of the face's material.
+type Face = (Option<usize>, Vec<Corner>);
+
+/// One object of a file.
+#[derive(Default)]
+struct Draft {
+    name: String,
+    transform: Transform,
+    faces: Vec<Face>,
+}
+
+impl Draft {
+    /// One part for every finish, because a part has only one. Colours can differ inside a part.
+    fn build(self, materials: &[Material]) -> Vec<SceneObject> {
+        let material = |index: Option<usize>| index.and_then(|i| materials.get(i));
+        let mut groups: Vec<(Finish, Option<usize>, Vec<Vec<Corner>>)> = Vec::new();
+        for (index, face) in self.faces {
+            let finish = material(index).map(|m| m.finish).unwrap_or_default();
+            match groups.iter_mut().find(|(f, _, _)| *f == finish) {
+                Some((_, _, faces)) => faces.push(face),
+                None => groups.push((finish, index, vec![face])),
+            }
+        }
+        let several = groups.len() > 1;
+        let parts = groups.into_iter().enumerate().map(|(i, (finish, index, faces))| {
+            let (mesh, color, flat) = mesh_of(&faces);
+            let name = match material(index).map(|m| m.name.trim()).filter(|n| !n.is_empty()) {
+                Some(material) if several => format!("{} {material}", self.name),
+                _ if several => format!("{} {}", self.name, i + 1),
+                _ => self.name.clone(),
+            };
+            let mut part = SceneObject::new_mesh(0, name, mesh, color);
+            part.transform = self.transform.clone();
+            part.roughness = finish.roughness.unwrap_or(part.roughness);
+            part.metallic = finish.metallic.unwrap_or(part.metallic);
+            if let Some((color, strength)) = finish.glow {
+                (part.emission_color, part.emission_strength) = (color, strength);
+            }
+            part.flat_shading = flat && {
+                // Only when it shows: a box looks the same either way.
+                let faces = part.mesh.faces.iter().enumerate();
+                let flat = faces.flat_map(|(fi, f)| f.iter().map(move |_| fi)).map(|fi| part.mesh.face_normal(fi));
+                part.mesh.corner_normals(part.sharp_angle).iter().zip(flat).any(|(n, flat)| n.dot(flat) < 0.999)
+            };
+            part
+        });
+        parts.filter(|part| !part.mesh.faces.is_empty()).collect()
+    }
+}
+
+/// Joins the corners that share a place and a colour, which files keep apart when their normals
+/// or texture coordinates differ. Also returns the part colour, and whether every face is flat.
+fn mesh_of(faces: &[Vec<Corner>]) -> (Mesh, [f32; 3], bool) {
+    let first = faces.first().and_then(|f| f.first()).map_or(PLAIN_COLOR, |c| c.color);
+    // One colour all over belongs to the part, where `set_material` changes it.
+    let uniform = faces.iter().flatten().all(|c| c.color == first);
+    let (mut positions, mut colors) = (Vec::new(), Vec::new());
+    let mut index: HashMap<([u32; 3], [u32; 3]), usize> = HashMap::new();
+    let mut flat = true;
+    let faces = faces.iter().filter_map(|corners| {
+        let mut face: Vec<usize> = corners.iter().map(|corner| {
+            // Adding 0 turns -0 into 0, which is the same place.
+            let key = ((corner.position + Vec3::ZERO).to_array().map(f32::to_bits), corner.color.map(f32::to_bits));
+            *index.entry(key).or_insert_with(|| {
+                positions.push(corner.position);
+                colors.push(if uniform { [1.0; 3] } else { corner.color });
+                positions.len() - 1
+            })
+        }).collect();
+        face.dedup();
+        while face.len() > 1 && face.first() == face.last() {
+            face.pop();
+        }
+        let normal = corners.first().and_then(|c| c.normal);
+        flat &= normal.is_some_and(|n| corners.iter().all(|c| c.normal.is_some_and(|m| m.dot(n) > 0.9999)));
+        (face.len() >= 3).then_some(face)
+    }).collect();
+    let mut mesh = Mesh::new(positions, faces);
+    mesh.colors = colors.into();
+    (mesh, if uniform { first } else { [1.0; 3] }, flat)
+}
+
+fn finish_import(drafts: Vec<Draft>, materials: &[Material], mut warnings: Vec<String>) -> Result<Import, String> {
+    let used = |draft: &Draft| draft.faces.iter().any(|(m, _)| m.is_some_and(|m| materials.get(m).is_some_and(|m| m.image)));
+    let images = drafts.iter().filter(|d| used(d)).count();
+    if images > 0 {
+        warnings.push(format!("{images} part(s) get their colour from an image, which is not imported."));
+    }
+    let parts: Vec<SceneObject> = drafts.into_iter().flat_map(|draft| draft.build(materials)).collect();
+    if parts.is_empty() {
+        return Err("it has no faces".into());
+    }
+    Ok(Import { parts, warnings })
+}
+
+// =============================================================================
 // WAVEFRONT OBJ IMPORT
 // =============================================================================
 
-pub fn import_obj_str(content: &str) -> Result<Mesh, String> {
-    let mut positions = Vec::new();
-    let mut colors = Vec::new();
-    let mut has_vertex_colors = false;
-    let mut faces = Vec::new();
+/// `folder` is where the file is, to find its `.mtl` material files.
+fn import_obj(content: &str, folder: Option<&Path>) -> Result<Import, String> {
+    // Objects separate parts; files without any use groups for that.
+    let has_objects = content.lines().any(|l| l.trim_start().starts_with("o "));
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<Option<[f32; 3]>> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut materials: Vec<Material> = Vec::new();
+    let mut material = None;
+    let mut drafts: Vec<Draft> = vec![Draft::default()];
+    let mut current = 0;
+    // Faces as (object, material, [(vertex, normal)]), until every vertex colour is known.
+    type Reference = (usize, Option<usize>);
+    let mut faces: Vec<(usize, Option<usize>, Vec<Reference>)> = Vec::new();
+    let (mut warnings, mut skipped) = (Vec::new(), 0usize);
+    // Colours are 0 to 1, but some programs write 0 to 255.
+    let mut brightest = 1.0f32;
 
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let mut lines = content.lines().enumerate();
+    while let Some((number, line)) = lines.next() {
+        let mut line = std::borrow::Cow::Borrowed(line);
+        while let Some(start) = line.trim_end().strip_suffix('\\') {
+            let next = lines.next().map_or("", |(_, next)| next);
+            line = format!("{start} {next}").into();
         }
-        let mut parts = line.split_whitespace();
-        let Some(cmd) = parts.next() else {
-            continue;
+        let line = line.split('#').next().unwrap_or("").trim();
+        let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let numbers = || -> Result<Vec<f32>, String> {
+            let all: Result<Vec<f32>, _> = rest.split_whitespace().map(str::parse).collect();
+            all.ok().filter(|n| n.len() >= 3 && n.iter().all(|n| n.is_finite()))
+                .ok_or_else(|| format!("line {} is not a list of numbers: {line}", number + 1))
         };
-        match cmd {
+        match command {
             "v" => {
-                let coords: Vec<f32> = parts.take(6).filter_map(|s| s.parse().ok()).collect();
-                if coords.len() >= 3 {
-                    positions.push(Vec3::new(coords[0], coords[1], coords[2]));
-                    if coords.len() >= 6 {
-                        colors.push([coords[3], coords[4], coords[5]]);
-                        has_vertex_colors = true;
-                    } else {
-                        colors.push([1.0, 1.0, 1.0]);
-                    }
-                }
+                let n = numbers()?;
+                positions.push(Vec3::new(n[0], n[1], n[2]));
+                // `x y z r g b`; with four or five numbers there is only a weight.
+                let color = (n.len() >= 6).then(|| [n[3], n[4], n[5]]);
+                brightest = color.iter().flatten().fold(brightest, |a, &b| a.max(b));
+                colors.push(color);
+            }
+            "vn" => {
+                let n = numbers()?;
+                normals.push(Vec3::new(n[0], n[1], n[2]).normalize_or_zero());
             }
             "f" => {
-                let mut face = Vec::new();
-                for token in parts {
-                    let v_str = token.split('/').next().unwrap_or("");
-                    if let Ok(raw_idx) = v_str.parse::<isize>() {
-                        let idx = if raw_idx > 0 {
-                            (raw_idx as usize).saturating_sub(1)
-                        } else {
-                            (positions.len() as isize + raw_idx).max(0) as usize
-                        };
-                        if idx < positions.len() {
-                            face.push(idx);
-                        }
-                    }
-                }
-                if face.len() >= 3 {
-                    faces.push(face);
+                // Counts from 1, or back from the end when negative.
+                let pick = |text: &str, count: usize| -> Option<usize> {
+                    let index = text.parse::<i64>().ok()?;
+                    let index = if index < 0 { index + count as i64 } else { index - 1 };
+                    usize::try_from(index).ok().filter(|&i| i < count)
+                };
+                let corners: Option<Vec<Reference>> = rest.split_whitespace().map(|token| {
+                    let mut fields = token.split('/');
+                    let vertex = pick(fields.next()?, positions.len())?;
+                    Some((vertex, fields.nth(1).and_then(|n| pick(n, normals.len()))))
+                }).collect();
+                match corners.filter(|c| c.len() >= 3) {
+                    Some(corners) => faces.push((current, material, corners)),
+                    None => skipped += 1,
                 }
             }
+            "o" => {
+                drafts.push(Draft { name: rest.into(), ..Default::default() });
+                current = drafts.len() - 1;
+            }
+            "g" if !has_objects => {
+                // A group can be continued further down.
+                current = drafts.iter().position(|d| d.name == rest).unwrap_or_else(|| {
+                    drafts.push(Draft { name: rest.into(), ..Default::default() });
+                    drafts.len() - 1
+                });
+            }
+            "mtllib" => {
+                let folder = folder.unwrap_or(Path::new("."));
+                // One name with spaces, or several names.
+                let whole = Some(folder.join(rest)).filter(|p| p.is_file());
+                let files = whole.map_or_else(|| rest.split_whitespace().map(|n| folder.join(n)).collect(), |p| vec![p]);
+                for file in files {
+                    match fs::read(&file) {
+                        Ok(text) => materials.extend(read_mtl(&String::from_utf8_lossy(&text))),
+                        Err(_) => warnings.push(format!("The materials in {} were not found.", file.display())),
+                    }
+                }
+            }
+            "usemtl" => material = materials.iter().position(|m| m.name == rest),
             _ => {}
         }
     }
-
-    if positions.is_empty() {
-        return Err("OBJ file contains no vertices".to_string());
+    // Values just over 1 are rounding, not a different range.
+    let range = if brightest > 2.0 { 255.0 } else { 1.0 };
+    for (draft, material, corners) in faces {
+        let base = material.and_then(|m: usize| materials[m].color).unwrap_or(PLAIN_COLOR);
+        let corners = corners.into_iter().map(|(vertex, normal)| Corner {
+            position: positions[vertex],
+            color: colors[vertex].map_or(base, |c| c.map(|c| (c / range).clamp(0.0, 1.0))),
+            normal: normal.map(|n| normals[n]),
+        });
+        drafts[draft].faces.push((material, corners.collect()));
     }
-
-    let mut mesh = Mesh::new(positions, faces);
-    if has_vertex_colors && colors.len() == mesh.positions.len() {
-        mesh.colors = colors.into();
+    if skipped > 0 {
+        warnings.push(format!("{skipped} damaged face(s) were left out: they name vertices that do not exist."));
     }
-    Ok(mesh)
+    finish_import(drafts, &materials, warnings)
 }
 
-pub fn import_obj_file(path: &Path) -> Result<Mesh, String> {
-    let content = fs::read_to_string(path).map_err(|e| format!("Failed to read OBJ: {e}"))?;
-    import_obj_str(&content)
+/// Colour, glow, and the roughness and metalness that newer exporters write.
+fn read_mtl(text: &str) -> Vec<Material> {
+    let mut materials: Vec<Material> = Vec::new();
+    for line in text.lines() {
+        let (command, rest) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
+        let rest = rest.trim();
+        if command == "newmtl" {
+            materials.push(Material { name: rest.into(), ..Default::default() });
+            continue;
+        }
+        let Some(material) = materials.last_mut() else { continue };
+        let numbers: Vec<f32> = rest.split_whitespace().map_while(|n| n.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+        let color = <[f32; 3]>::try_from(numbers.as_slice()).ok().map(|c| c.map(|c| c.max(0.0)));
+        let share = numbers.first().map(|n| n.clamp(0.0, 1.0));
+        match command {
+            "Kd" => material.color = color.map(|c| c.map(|c| c.min(1.0))),
+            "Ke" => material.finish.glow = color.and_then(glow),
+            "Pr" => material.finish.roughness = share,
+            "Pm" => material.finish.metallic = share,
+            "map_Kd" => material.image = true,
+            _ => {}
+        }
+    }
+    materials
+}
+
+/// Splits light of any brightness into a colour up to 1 and a strength.
+fn glow(light: [f32; 3]) -> Option<([f32; 3], f32)> {
+    let peak = light.into_iter().fold(0.0f32, f32::max);
+    let strength = peak.max(1.0);
+    (peak > 0.0).then(|| (light.map(|c| c / strength), strength))
 }
 
 // =============================================================================
 // STL IMPORT (BINARY & ASCII)
 // =============================================================================
 
-pub fn import_stl_file(path: &Path) -> Result<Mesh, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read STL: {e}"))?;
-    if bytes.len() < 15 {
-        return Err("STL file is too small".to_string());
+fn import_stl(bytes: &[u8]) -> Result<Import, String> {
+    // Text files start with `solid`, but so do the headers of many binary ones.
+    let count = bytes.get(80..84).map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
+    let size = count.map(|count| 84 + count * 50);
+    let text = bytes.trim_ascii_start().starts_with(b"solid") && size != Some(bytes.len());
+    let triangles = if text {
+        stl_text(&String::from_utf8_lossy(bytes))?
+    } else {
+        // Some programs add data after the triangles.
+        let data = size.and_then(|size| bytes.get(84..size)).ok_or("the file is cut off or not an STL file")?;
+        data.chunks_exact(50).map(|t| {
+            let number = |i: usize| f32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap());
+            // Three numbers of normal come first.
+            [3, 6, 9].map(|i| Vec3::new(number(i), number(i + 1), number(i + 2)))
+        }).collect()
+    };
+    if triangles.iter().flatten().any(|p| !p.is_finite()) {
+        return Err("it has corners that are not at a finite place".into());
     }
-
-    // Check if binary STL matches expected byte length: 84 + 50 * num_tris
-    if bytes.len() >= 84 {
-        let num_tris = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
-        if 84 + num_tris * 50 == bytes.len() {
-            return parse_binary_stl(&bytes[84..], num_tris);
-        }
-    }
-
-    // Fallback to ASCII STL
-    let text = String::from_utf8_lossy(&bytes);
-    parse_ascii_stl(&text)
+    // STL repeats every corner. They are joined within a millionth of the part's size.
+    let (min, max) = triangles.iter().flatten()
+        .fold((Vec3::MAX, Vec3::MIN), |(min, max), &p| (min.min(p), max.max(p)));
+    let step = ((max - min).max_element() * 1e-6).max(f32::MIN_POSITIVE) as f64;
+    let mut places: HashMap<[i64; 3], Vec3> = HashMap::new();
+    let mut corner = |p: Vec3| {
+        let position = *places.entry(p.to_array().map(|v| (v as f64 / step).round() as i64)).or_insert(p);
+        Corner { position, color: PLAIN_COLOR, normal: None }
+    };
+    let faces = triangles.iter().map(|t| (None, t.map(&mut corner).to_vec())).collect();
+    finish_import(vec![Draft { faces, ..Default::default() }], &[], Vec::new())
 }
 
-fn weld_triangles_to_mesh(raw_tris: &[[Vec3; 3]]) -> Result<Mesh, String> {
-    if raw_tris.is_empty() {
-        return Err("STL file contains no triangles".to_string());
-    }
-    let mut positions = Vec::new();
-    let mut faces = Vec::with_capacity(raw_tris.len());
-    let mut weld_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
-
-    for tri in raw_tris {
-        let mut face = Vec::with_capacity(3);
-        for &v in tri {
-            let key = (
-                (v.x * 10000.0).round() as i64,
-                (v.y * 10000.0).round() as i64,
-                (v.z * 10000.0).round() as i64,
-            );
-            let idx = *weld_map.entry(key).or_insert_with(|| {
-                let id = positions.len();
-                positions.push(v);
-                id
-            });
-            face.push(idx);
-        }
-        if face[0] != face[1] && face[1] != face[2] && face[2] != face[0] {
-            faces.push(face);
-        }
-    }
-
-    Ok(Mesh::new(positions, faces))
-}
-
-fn parse_binary_stl(data: &[u8], num_tris: usize) -> Result<Mesh, String> {
-    let mut tris = Vec::with_capacity(num_tris);
-    for i in 0..num_tris {
-        let base = i * 50;
-        let read_vec3 = |off: usize| -> Vec3 {
-            let x = f32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0; 4]));
-            let y = f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap_or([0; 4]));
-            let z = f32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap_or([0; 4]));
-            Vec3::new(x, y, z)
-        };
-        let v0 = read_vec3(base + 12);
-        let v1 = read_vec3(base + 24);
-        let v2 = read_vec3(base + 36);
-        tris.push([v0, v1, v2]);
-    }
-    weld_triangles_to_mesh(&tris)
-}
-
-fn parse_ascii_stl(text: &str) -> Result<Mesh, String> {
-    let mut tris = Vec::new();
-    let mut current = Vec::with_capacity(3);
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("vertex") {
-            let coords: Vec<f32> = rest
-                .split_whitespace()
-                .take(3)
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if coords.len() == 3 {
-                current.push(Vec3::new(coords[0], coords[1], coords[2]));
-                if current.len() == 3 {
-                    tris.push([current[0], current[1], current[2]]);
-                    current.clear();
-                }
+fn stl_text(text: &str) -> Result<Vec<[Vec3; 3]>, String> {
+    let mut corners = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if let Some(rest) = line.trim().strip_prefix("vertex") {
+            let numbers: Option<Vec<f32>> = rest.split_whitespace().map(|n| n.parse().ok()).collect();
+            match numbers.as_deref() {
+                Some(&[x, y, z]) => corners.push(Vec3::new(x, y, z)),
+                _ => return Err(format!("line {} is not a corner: {}", number + 1, line.trim())),
             }
         }
     }
-
-    weld_triangles_to_mesh(&tris)
+    Ok(corners.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
 }
 
 // =============================================================================
 // GLTF 2.0 BINARY (.GLB) IMPORT
 // =============================================================================
 
-/// Reads every mesh of a binary glTF into one mesh, applying node transforms and keeping
-/// vertex colours. Godot collision-hint nodes (`-colonly`, `-convcolonly`) are skipped.
-pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
+/// Every node with a mesh becomes a part with the node's name and placement. Godot
+/// collision-hint nodes (`-colonly`, `-convcolonly`) are skipped.
+fn import_glb(data: &[u8]) -> Result<Import, String> {
     use glam::Quat;
     use serde_json::Value;
-    let data = fs::read(path).map_err(|e| format!("Failed to read GLB: {e}"))?;
-    if data.len() < 20 {
-        return Err("File is too short to be a valid GLB".to_string());
-    }
-    if u32::from_le_bytes(data[0..4].try_into().unwrap()) != 0x46546C67 {
-        return Err("Invalid GLB magic header".to_string());
+    if !data.starts_with(b"glTF") || data.len() < 20 {
+        return Err("it is not a binary glTF; export it as .glb".into());
     }
     let json_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
     let json_end = 20 + json_len;
     if data.len() < json_end + 8 {
-        return Err("Truncated GLB chunks".to_string());
+        return Err("the file is cut off".into());
     }
     let doc: Value = serde_json::from_slice(&data[20..json_end])
         .map_err(|e| format!("Invalid GLB JSON chunk: {e}"))?;
     let bin_len = u32::from_le_bytes(data[json_end..json_end + 4].try_into().unwrap()) as usize;
     let bin_start = json_end + 8;
     if data.len() < bin_start + bin_len {
-        return Err("Truncated GLB binary buffer".to_string());
+        return Err("the file is cut off".into());
     }
     let bin = &data[bin_start..bin_start + bin_len];
     let empty = Vec::new();
@@ -370,8 +560,30 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
         list("materials"),
     );
     if meshes.is_empty() {
-        return Err("No mesh in GLB".to_string());
+        return Err("it has no mesh".into());
     }
+    let required = list("extensionsRequired").iter().filter_map(Value::as_str);
+    if let Some(name) = required.into_iter().find(|n| n.contains("compression") || n.contains("quantization")) {
+        return Err(format!("it is compressed ({name}); export it without compression"));
+    }
+    let materials: Vec<Material> = materials.iter().map(|m| {
+        let pbr = &m["pbrMetallicRoughness"];
+        let number = |value: &Value, default: f64| value.as_f64().unwrap_or(default).clamp(0.0, 1.0) as f32;
+        // An image that sets these is not read, and its factor alone would mean full metal.
+        let read = pbr["metallicRoughnessTexture"].is_null();
+        let light = [0, 1, 2].map(|i| m["emissiveFactor"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
+        let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap_or(1.0);
+        Material {
+            name: m["name"].as_str().unwrap_or("").into(),
+            color: Some([0, 1, 2].map(|i| number(&pbr["baseColorFactor"][i], 1.0))),
+            finish: Finish {
+                roughness: read.then(|| number(&pbr["roughnessFactor"], 1.0)),
+                metallic: read.then(|| number(&pbr["metallicFactor"], 1.0)),
+                glow: glow(light.map(|c| c * strength as f32)).filter(|(_, s)| s.is_finite()),
+            },
+            image: !pbr["baseColorTexture"].is_null(),
+        }
+    }).collect();
 
     // Reads accessor `index` as rows of `width` numbers (floats as-is, integers as values,
     // normalised integers scaled to the component's normalised range).
@@ -432,10 +644,8 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
         Ok(out)
     };
 
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut colors: Vec<[f32; 3]> = Vec::new();
-    let mut faces: Vec<Vec<usize>> = Vec::new();
-    let mut add_mesh = |mesh: &Value, matrix: Mat4| -> Result<(), String> {
+    let read_mesh = |mesh: &Value| -> Result<Vec<Face>, String> {
+        let mut faces = Vec::new();
         for primitive in mesh["primitives"].as_array().unwrap_or(&empty) {
             if primitive["mode"].as_u64().unwrap_or(4) != 4 {
                 continue;
@@ -444,23 +654,21 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
             if attributes["POSITION"].is_null() {
                 continue;
             }
-            let base = positions.len();
-            let points = read(&attributes["POSITION"], 3)?;
-            positions.extend(points.chunks_exact(3).map(|p| {
-                matrix.transform_point3(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32))
-            }));
-            let count = positions.len() - base;
-            if positions[base..].iter().any(|p| !p.is_finite()) {
+            let vectors = |index: &Value| -> Result<Vec<Vec3>, String> {
+                let numbers = read(index, 3)?;
+                Ok(numbers.chunks_exact(3).map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect())
+            };
+            let positions = vectors(&attributes["POSITION"])?;
+            let count = positions.len();
+            if positions.iter().any(|p| !p.is_finite()) {
                 return Err("GLB contains non-finite vertex positions".into());
             }
-            let factor = primitive["material"].as_u64().and_then(|i| materials.get(i as usize));
-            let factor = [0, 1, 2].map(|channel| {
-                factor.and_then(|m| m["pbrMetallicRoughness"]["baseColorFactor"][channel].as_f64())
-                    .unwrap_or(1.0).clamp(0.0, 1.0) as f32
-            });
+            let normals = if attributes["NORMAL"].is_null() { Vec::new() } else { vectors(&attributes["NORMAL"])? };
+            let material = primitive["material"].as_u64().map(|i| i as usize);
+            let factor = material.and_then(|i| materials.get(i)).and_then(|m| m.color);
             let color_accessor = &attributes["COLOR_0"];
-            if color_accessor.is_null() {
-                colors.resize(positions.len(), factor);
+            let colors = if color_accessor.is_null() {
+                vec![factor.unwrap_or(PLAIN_COLOR); count]
             } else {
                 let width = color_accessor
                     .as_u64()
@@ -470,13 +678,14 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
                 if values.len() / width != count {
                     return Err("GLB vertex colour count differs from the position count".into());
                 }
-                colors.extend(values.chunks_exact(width).map(|c| {
-                    [0, 1, 2].map(|i| (c[i] as f32 * factor[i]).clamp(0.0, 1.0))
-                }));
-                if colors[base..].iter().flatten().any(|value| !value.is_finite()) {
+                if values.iter().any(|value| !value.is_finite()) {
                     return Err("GLB contains non-finite vertex colours".into());
                 }
-            }
+                let factor = factor.unwrap_or([1.0; 3]);
+                values.chunks_exact(width).map(|c| {
+                    [0, 1, 2].map(|i| (c[i] as f32 * factor[i]).clamp(0.0, 1.0))
+                }).collect()
+            };
             let indices: Vec<usize> = if primitive["indices"].is_null() {
                 (0..count).collect()
             } else {
@@ -491,18 +700,21 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
                     })
                     .collect::<Result<_, _>>()?
             };
-            let flip = matrix.determinant() < 0.0;
-            for tri in indices.chunks_exact(3) {
-                let (a, b, c) = (base + tri[0], base + tri[1], base + tri[2]);
-                faces.push(if flip { vec![a, c, b] } else { vec![a, b, c] });
-            }
+            let corner = |i: usize| Corner {
+                position: positions[i],
+                color: colors[i],
+                normal: normals.get(i).copied(),
+            };
+            faces.extend(indices.chunks_exact(3).map(|t| (material, t.iter().map(|&i| corner(i)).collect())));
         }
-        Ok(())
+        Ok(faces)
     };
 
+    let mut drafts = Vec::new();
     if nodes.is_empty() {
         for mesh in meshes {
-            add_mesh(mesh, Mat4::IDENTITY)?;
+            let name = mesh["name"].as_str().unwrap_or("").into();
+            drafts.push(Draft { name, faces: read_mesh(mesh)?, ..Default::default() });
         }
     } else {
         let numbers = |v: &Value, n: usize| -> Option<Vec<f32>> {
@@ -521,14 +733,14 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
         // Roots are the default scene's nodes, or every node that is nobody's child.
         let scene = doc["scene"].as_u64().unwrap_or(0) as usize;
         let mut stack: Vec<(usize, Mat4)> = match doc["scenes"][scene]["nodes"].as_array() {
-            Some(roots) => roots.iter().filter_map(|r| Some((r.as_u64()? as usize, Mat4::IDENTITY))).collect(),
+            Some(roots) => roots.iter().rev().filter_map(|r| Some((r.as_u64()? as usize, Mat4::IDENTITY))).collect(),
             None => {
                 let children: std::collections::HashSet<u64> = nodes
                     .iter()
                     .flat_map(|n| n["children"].as_array().into_iter().flatten())
                     .filter_map(|c| c.as_u64())
                     .collect();
-                (0..nodes.len()).filter(|i| !children.contains(&(*i as u64))).map(|i| (i, Mat4::IDENTITY)).collect()
+                (0..nodes.len()).rev().filter(|i| !children.contains(&(*i as u64))).map(|i| (i, Mat4::IDENTITY)).collect()
             }
         };
         let mut visited = vec![false; nodes.len()];
@@ -541,21 +753,48 @@ pub fn import_glb_file(path: &Path) -> Result<Mesh, String> {
             let name = node["name"].as_str().unwrap_or("");
             let hint = ["-colonly", "-convcolonly"].iter().any(|s| name.ends_with(s));
             if let (false, Some(mesh)) = (hint, node["mesh"].as_u64().and_then(|m| meshes.get(m as usize))) {
-                add_mesh(mesh, matrix)?;
+                let name = if name.is_empty() { mesh["name"].as_str().unwrap_or("") } else { name };
+                let mut draft = Draft { name: name.into(), faces: read_mesh(mesh)?, ..Default::default() };
+                match placement(matrix) {
+                    Some(transform) => draft.transform = transform,
+                    // Turned and stretched at once: only the corners themselves can show that.
+                    None => for (_, face) in &mut draft.faces {
+                        for corner in face.iter_mut() {
+                            corner.position = matrix.transform_point3(corner.position);
+                            corner.normal = None;
+                        }
+                        if matrix.determinant() < 0.0 {
+                            face.reverse();
+                        }
+                    },
+                }
+                drafts.push(draft);
             }
-            for child in node["children"].as_array().into_iter().flatten() {
+            // Backwards, because the last one pushed is read first.
+            for child in node["children"].as_array().into_iter().flatten().rev() {
                 if let Some(child) = child.as_u64() {
                     stack.push((child as usize, matrix));
                 }
             }
         }
     }
-    if positions.is_empty() || faces.is_empty() {
-        return Err("The GLB has no triangle geometry".to_string());
-    }
-    let mut mesh = Mesh::new(positions, faces);
-    mesh.colors = colors.into();
-    Ok(mesh)
+    finish_import(drafts, &materials, Vec::new())
+}
+
+/// `matrix` as the position, rotation and scale of a part, unless it also slants the part.
+fn placement(matrix: Mat4) -> Option<Transform> {
+    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    let (x, y, z) = rotation.to_euler(EulerRot::XYZ);
+    let transform = Transform {
+        translation,
+        rotation_deg: Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees()),
+        scale,
+    };
+    let size = scale.abs().max_element();
+    let same = transform.matrix().to_cols_array().iter().zip(matrix.to_cols_array())
+        .enumerate()
+        .all(|(i, (a, b))| (a - b).abs() <= 1e-5 * if i < 12 { size } else { b.abs().max(1.0) });
+    (same && scale.is_finite() && scale.abs().min_element() > 1e-8).then_some(transform)
 }
 
 #[cfg(test)]
@@ -565,6 +804,10 @@ mod tests {
 
     fn parts(scene: &Scene) -> Vec<&SceneObject> {
         scene.objects.iter().collect()
+    }
+
+    fn obj(text: &str) -> Mesh {
+        join(&import_obj(text, None).unwrap().parts).mesh
     }
 
     #[test]
@@ -580,7 +823,11 @@ mod tests {
             .map(|l| Vec3::from_slice(&l.split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f32>>()))
             .collect();
         assert_eq!(normals.len(), 12, "six per cube");
-        let positions: Vec<Vec3> = import_obj_str(&text).unwrap().positions.to_vec();
+        let positions: Vec<Vec3> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("v "))
+            .map(|l| Vec3::from_slice(&l.split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f32>>()))
+            .collect();
         let mut faces = 0;
         for line in text.lines().filter_map(|l| l.strip_prefix("f ")) {
             faces += 1;
@@ -592,7 +839,7 @@ mod tests {
             }
         }
         assert_eq!(faces, 12);
-        assert_eq!(import_obj_str(&text).unwrap().faces.len(), 12);
+        assert_eq!(obj(&text).faces.len(), 12);
     }
 
     /// Mirrored parts came out inside out, and parts lost the colour they have in the viewport.
@@ -608,10 +855,9 @@ mod tests {
         }
         scene.objects[1].mesh.colors[0] = [0.5, 1.0, 0.0];
         let volumes: Vec<f32> = parts(&scene).iter().map(|part| {
-            let obj = import_obj_str(&obj_text(&[part], Mat4::IDENTITY)).unwrap();
+            let obj = obj(&obj_text(&[part], Mat4::IDENTITY));
             assert!((Vec3::from(obj.colors[1]) - Vec3::new(0.5, 0.25, 1.0)).length() < 1e-3);
-            let bytes = stl_bytes(&[part], Mat4::IDENTITY).unwrap();
-            let stl = parse_binary_stl(&bytes[84..], (bytes.len() - 84) / 50).unwrap();
+            let stl = join(&import_stl(&stl_bytes(&[part], Mat4::IDENTITY).unwrap()).unwrap().parts).mesh;
             // As other programs read a file: every face split from its first corner.
             let volume = |mesh: &Mesh| -> f32 {
                 let fan = |f: &Vec<usize>| (2..f.len()).map(|i| [f[0], f[i - 1], f[i]]).collect::<Vec<_>>();
@@ -625,7 +871,7 @@ mod tests {
             a
         }).collect();
         assert!(volumes[0] > 2.0 && (volumes[0] - volumes[1]).abs() < 1e-3, "{volumes:?}");
-        let painted = import_obj_str(&obj_text(&[&scene.objects[1]], Mat4::IDENTITY)).unwrap();
+        let painted = obj(&obj_text(&[&scene.objects[1]], Mat4::IDENTITY));
         assert_eq!(painted.colors[0], [0.25, 0.25, 0.0]);
     }
 
@@ -640,12 +886,126 @@ mod tests {
             let path = folder.join(name);
             let report = export_plain(&parts(&scene), &path, &options).unwrap();
             assert_eq!((report.parts, report.triangles, report.size), (1, 12, [10.0; 3]));
-            let back = if name.ends_with("obj") { import_obj_file(&path) } else { import_stl_file(&path) };
-            let (min, max) = back.unwrap().bounds();
+            let (min, max) = join(&import_file(&path).unwrap().parts).mesh.bounds();
             assert!((min - Vec3::new(-5.0, 0.0, -5.0)).length() < 1e-4, "{name}: {min}");
             assert!((max - Vec3::new(5.0, 10.0, 5.0)).length() < 1e-4, "{name}: {max}");
         }
         assert!(export_plain(&[], &folder.join("empty.obj"), &options).is_err());
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A model comes back from a `.glb` as the parts it was made of.
+    #[test]
+    fn glb_parts_come_back_as_they_were() {
+        let mut scene = Scene::empty();
+        let mut painted = Mesh::cylinder(0.5, 1.0, 12);
+        painted.colors[3] = [0.2, 0.4, 0.6];
+        scene.add_mesh_object("Lamp/Base", Mesh::cube(1.0), [0.8, 0.2, 0.1]);
+        scene.add_mesh_object("Lamp/Pole", painted, [1.0; 3]);
+        scene.add_mesh_object("Lamp/Bulb", Mesh::sphere(0.3, 8, 12), [1.0, 0.9, 0.5]);
+        for (i, part) in scene.objects.iter_mut().enumerate() {
+            let i = i as f32;
+            (part.roughness, part.metallic) = (0.25 * i, 0.5);
+            part.transform = Transform {
+                translation: Vec3::new(i, 2.0, -i),
+                rotation_deg: Vec3::new(10.0 * i, 35.0, 0.0),
+                scale: Vec3::new(1.0, 0.5 + i, 2.0),
+            };
+        }
+        scene.objects[2].flat_shading = true;
+        (scene.objects[2].emission_color, scene.objects[2].emission_strength) = ([1.0, 0.5, 0.25], 3.0);
+        let path = std::env::temp_dir().join(format!("rust_modeler_lamp_{}.glb", std::process::id()));
+        crate::gltf::export_glb(&parts(&scene), &path, &GltfOptions::default()).unwrap();
+        let import = import_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(import.warnings.is_empty());
+        assert_eq!(import.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Base", "Pole", "Bulb"]);
+        for (old, new) in scene.objects.iter().zip(&import.parts) {
+            let name = &old.name;
+            // Joined again, where the file keeps corners with different normals apart.
+            assert!(new.mesh.positions.len() <= old.mesh.positions.len(), "{name}");
+            assert!((new.transform.translation - old.transform.translation).length() < 1e-5, "{name}");
+            assert!((new.transform.rotation_deg - old.transform.rotation_deg).length() < 1e-2, "{name}");
+            assert!((new.transform.scale - old.transform.scale).length() < 1e-5, "{name}");
+            assert!((new.roughness - old.roughness).abs() < 1e-3 && (new.metallic - old.metallic).abs() < 1e-3, "{name}");
+            assert_eq!(new.flat_shading, old.flat_shading, "{name}");
+            assert!((Vec3::from(new.color) - Vec3::from(old.color)).length() < 2e-3, "{name}: {:?}", new.color);
+            let volume = |o: &SceneObject| crate::modeling::signed_volume(&o.mesh);
+            assert!((volume(old) - volume(new)).abs() < 1e-3, "{name}");
+        }
+        assert!(import.parts[1].mesh.colors.contains(&[0.2, 0.4, 0.6]));
+        let bulb = &import.parts[2];
+        assert!((bulb.emission_strength - 3.0).abs() < 1e-3, "{}", bulb.emission_strength);
+        assert!((Vec3::from(bulb.emission_color) - Vec3::new(1.0, 0.5, 0.25)).length() < 1e-3);
+    }
+
+    #[test]
+    fn obj_objects_groups_and_materials_become_parts() {
+        let folder = std::env::temp_dir().join(format!("rust_modeler_mtl_{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("my colours.mtl"), "newmtl Red\nKd 0.9 0.1 0.1\nPr 0.3\nPm 0\n\nnewmtl Blue\nKd 0.1 0.1 0.9\nPr 0.3\nPm 0\nnewmtl Steel\nKd 0.5 0.5 0.5\nPr 0.2\nPm 1\n").unwrap();
+        let square = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\n";
+        let text = format!("mtllib my colours.mtl\n{square}o Flag\nusemtl Red\nf 1 2 3\nusemtl Blue\nf 1 3 4 # the rest\no Mast\nusemtl Red\nf 1 2 5\nusemtl Steel\nf -4 -3 -1\n");
+        let import = import_obj(&text, Some(&folder)).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        let names: Vec<&str> = import.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Flag", "Mast Red", "Mast Steel"], "{:?}", import.warnings);
+        // Two colours in one part, and one that belongs to the whole part.
+        assert!(import.parts[0].mesh.colors.contains(&[0.9, 0.1, 0.1]) && import.parts[0].mesh.colors.contains(&[0.1, 0.1, 0.9]));
+        assert_eq!((import.parts[1].color, import.parts[1].roughness), ([0.9, 0.1, 0.1], 0.3));
+        assert_eq!((import.parts[2].metallic, import.parts[2].mesh.positions.len()), (1.0, 3));
+
+        // Groups separate parts only when there are no objects, and can be continued.
+        let groups = import_obj(&format!("{square}g a\nf 1 2 3\ng b\nf 1 3 4\ng a\nf 1 2 5\n"), None).unwrap();
+        assert_eq!(groups.parts.iter().map(|p| (p.name.as_str(), p.mesh.faces.len())).collect::<Vec<_>>(), [("a", 2), ("b", 1)]);
+        let both = import_obj(&format!("{square}o one\ng a\nf 1 2 3\ng b\nf 1 3 4\n"), None).unwrap();
+        assert_eq!(both.parts.len(), 1);
+    }
+
+    #[test]
+    fn damaged_obj_files_are_reported() {
+        let square = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n";
+        // A face over two lines was lost, and a missing corner quietly changed the shape.
+        let split = import_obj(&format!("{square}f 1 2 \\\n 3 4\n"), None).unwrap();
+        assert_eq!(split.parts[0].mesh.faces[0].len(), 4);
+        let missing = import_obj(&format!("{square}f 1 2 3\nf 1 2 9 3\nf 0 1 2\nf -9 1 2\n"), None).unwrap();
+        assert_eq!(missing.parts[0].mesh.faces.len(), 1);
+        assert!(missing.warnings[0].starts_with("3 damaged face(s)"), "{:?}", missing.warnings);
+        let error = |text: &str| import_obj(text, None).err().unwrap();
+        // Leaving a vertex out would move every face after it.
+        assert!(error("v 0 0 0\nv 1 zero 0\n").contains("line 2"));
+        assert!(error("v 0 0 nan\n").contains("line 1"));
+        assert!(error(square).contains("no faces"));
+        let bright = import_obj("v 0 0 0 255 0 0\nv 1 0 0 255 0 0\nv 1 1 0 255 0 0\nf 1 2 3\n", None).unwrap();
+        assert_eq!(bright.parts[0].color, [1.0, 0.0, 0.0]);
+        let mixed = import_obj("v 0 0 0 255 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n", None).unwrap();
+        assert_eq!(mixed.parts[0].mesh.colors[..], [[1.0, 0.0, 0.0], PLAIN_COLOR, PLAIN_COLOR]);
+    }
+
+    #[test]
+    fn stl_files_of_any_size_and_kind_are_closed() {
+        // Every edge is walked once each way.
+        let closed = |part: &SceneObject| {
+            let edges: std::collections::HashSet<(usize, usize)> = part.mesh.faces.iter()
+                .flat_map(|f| (0..f.len()).map(|i| (f[i], f[(i + 1) % f.len()])))
+                .collect();
+            edges.iter().all(|&(a, b)| edges.contains(&(b, a)))
+        };
+        // Corners closer than 0.1 mm were joined, which took faces from small parts.
+        let ball = SceneObject::new_mesh(1, "Ball", Mesh::sphere(0.001, 16, 32), [1.0; 3]);
+        let triangles: usize = ball.mesh.faces.iter().map(|f| f.len() - 2).sum();
+        let mut bytes = stl_bytes(&[&ball], Mat4::IDENTITY).unwrap();
+        let back = import_stl(&bytes).unwrap();
+        assert_eq!(back.parts[0].mesh.faces.len(), triangles);
+        assert!(closed(&back.parts[0]));
+        // The header of a binary file may say "solid", and data may follow the triangles.
+        bytes[..5].copy_from_slice(b"solid");
+        assert!(import_stl(&bytes).is_ok());
+        bytes[..5].copy_from_slice(b"model");
+        assert!(import_stl(&[&bytes[..], b"more"].concat()).is_ok());
+        assert!(import_stl(&bytes[..500]).is_err());
+        let text = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+        assert_eq!(import_stl(text.as_bytes()).unwrap().parts[0].mesh.faces.len(), 1);
+        assert!(import_stl(text.replace("1 0 0", "1 0 x").as_bytes()).err().unwrap().contains("line 5"));
     }
 }

@@ -1287,7 +1287,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("rust-modeler-invalid-{}.glb", std::process::id()));
         std::fs::write(&path, invalid).unwrap();
-        let result = crate::io::import_glb_file(&path);
+        let result = crate::io::import_file(&path);
         let _ = std::fs::remove_file(path);
         let Err(error) = result else { panic!("Invalid GLB should fail to import") };
         assert!(error.contains("accessor reads past its buffer view"), "{error}");

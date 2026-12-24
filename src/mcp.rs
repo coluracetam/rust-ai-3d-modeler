@@ -515,12 +515,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "import_model",
-            "description": "Import a 3D mesh file (.obj, .stl, or .glb) into the scene.",
+            "description": "Import a 3D file (.glb, .obj or .stl) into the scene. A file with several objects becomes a group of parts, 'Name/Part', with their own names, places, colours, roughness, metalness and glow; the response lists them. Images are not read, and warnings say what was left out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Source file path (.obj, .stl, or .glb)." },
-                    "name": { "type": "string", "description": "Optional name for the imported object." }
+                    "path": { "type": "string", "description": "Source file path (.glb, .obj or .stl)." },
+                    "name": { "type": "string", "description": "Name of the part, or of the group when there are several (default: the file name)." },
+                    "scale": { "type": "number", "description": "Uniform scale (default 1). The app works in metres: use 0.001 for a file in millimetres, as most .stl files are." },
+                    "merge": { "type": "boolean", "description": "Join everything into one part, with its colours painted on. Default false." }
                 },
                 "required": ["path"]
             }

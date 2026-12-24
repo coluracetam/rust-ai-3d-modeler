@@ -605,22 +605,20 @@ fn unique_group(scene: &Scene, base: &str) -> String {
         .unwrap()
 }
 
-/// Adds a copy of the asset to the scene with its base centre at `position`, turned
-/// `yaw_deg` around the vertical axis and scaled uniformly. Returns the new part indices.
-pub fn insert_asset(scene: &mut Scene, asset: &Asset, position: Vec3, yaw_deg: f32, scale: f32) -> Vec<usize> {
-    let group = unique_group(scene, &asset.name);
-    let turn = Quat::from_rotation_y(yaw_deg.to_radians());
-    let single = asset.objects.len() == 1;
+/// Adds the parts of one model to the scene and returns their indices. A single part is called
+/// `name`; several become a new group `name/Part`, with each part's own name in it.
+pub fn add_parts(scene: &mut Scene, name: &str, parts: Vec<SceneObject>) -> Vec<usize> {
+    let group = unique_group(scene, name);
+    let single = parts.len() == 1;
     let mut used = std::collections::HashSet::new();
     let mut indices = Vec::new();
-    for source in &asset.objects {
-        let mut object = source.clone();
+    for mut object in parts {
         object.id = scene.alloc_id();
         object.name = if single {
             group.clone()
         } else {
             // Keep the part's own name, without the group it had in its original scene.
-            let part = source.name.rsplit('/').next().unwrap_or("").trim();
+            let part = object.name.rsplit('/').next().unwrap_or("").trim();
             let part = if part.is_empty() { "Part" } else { part };
             let mut name = format!("{group}/{part}");
             let mut n = 2;
@@ -630,15 +628,25 @@ pub fn insert_asset(scene: &mut Scene, asset: &Asset, position: Vec3, yaw_deg: f
             }
             name
         };
-        let (x, y, z) = (turn * object.transform.rotation_quat()).to_euler(EulerRot::XYZ);
-        object.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
-        object.transform.translation = position + turn * (object.transform.translation * scale);
-        object.transform.scale *= scale;
         scene.objects.push(object);
         indices.push(scene.objects.len() - 1);
     }
     scene.selected_object = indices.first().copied();
     indices
+}
+
+/// Adds a copy of the asset to the scene with its base centre at `position`, turned
+/// `yaw_deg` around the vertical axis and scaled uniformly. Returns the new part indices.
+pub fn insert_asset(scene: &mut Scene, asset: &Asset, position: Vec3, yaw_deg: f32, scale: f32) -> Vec<usize> {
+    let turn = Quat::from_rotation_y(yaw_deg.to_radians());
+    let mut objects = asset.objects.clone();
+    for object in &mut objects {
+        let (x, y, z) = (turn * object.transform.rotation_quat()).to_euler(EulerRot::XYZ);
+        object.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+        object.transform.translation = position + turn * (object.transform.translation * scale);
+        object.transform.scale *= scale;
+    }
+    add_parts(scene, &asset.name, objects)
 }
 
 /// Parts named by `all` (the whole model), `object_ids`, `names` or `group` (a `Group/Part`
@@ -1124,7 +1132,9 @@ mod tests {
         let entry = &blender.data["exported"][0];
         assert!(entry["path"].as_str().unwrap().ends_with("Furniture/General/Oak chair.glb"));
         assert_eq!((entry["meshes"].as_u64(), entry["collision_shapes"].as_u64()), (Some(2), Some(0)));
-        let back = crate::io::import_glb_file(Path::new(entry["path"].as_str().unwrap())).unwrap();
+        let back = crate::io::import_file(Path::new(entry["path"].as_str().unwrap())).unwrap();
+        assert_eq!(back.parts.len(), 2);
+        let back = crate::io::join(&back.parts).mesh;
         assert_eq!(back.faces.len(), 24, "two cubes come back as triangles");
         assert!(back.colors.contains(&[0.6, 0.4, 0.2]));
         assert!(back.colors.contains(&[0.5, 0.3, 0.2]));
