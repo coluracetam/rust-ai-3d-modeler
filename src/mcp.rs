@@ -761,8 +761,9 @@ fn tool_definitions() -> Value {
 
 /// Runs the stdio JSON-RPC 2.0 MCP Server loop.
 pub fn run_mcp_stdio_server() {
-    let mut fallback_scene = load_fallback_scene().unwrap_or_default();
-    let mut fallback_camera = fallback_scene.last_camera.clone().unwrap_or_default();
+    // `execute_headless` reads the live scene before every command.
+    let mut fallback_scene = Scene::default();
+    let mut fallback_camera = OrbitCamera::default();
     let mut fallback_history = UndoHistory::default();
     let mut fallback_ui = UiState::default();
     let mut fallback_shading = ViewportShading::StudioLit;
@@ -1048,7 +1049,8 @@ pub fn execute_headless(
     if let Err(e) = lock.lock() {
         return IpcResponse::error(format!("Could not lock scene: {e}"));
     }
-    if let Some(disk) = load_fallback_scene() {
+    let (disk, notice) = load_fallback_scene();
+    if let Some(disk) = disk {
         *camera = disk.last_camera.clone().unwrap_or_else(|| camera.clone());
         *scene = disk;
     }
@@ -1059,6 +1061,9 @@ pub fn execute_headless(
                 IpcResponse::error(format!("Command completed, but persistence failed: {e}"));
         }
     }
+    if let Some(notice) = notice {
+        response.message = format!("{notice} {}", response.message);
+    }
     response
 }
 
@@ -1066,20 +1071,76 @@ pub fn execute_headless(
 const LEGACY_SCENE_PATH: &str = "/tmp/rust_modeler_scene.json";
 
 /// The live scene: the last saved state, its backup, one left in `/tmp` by an older version, or
-/// the bundled example.
-pub fn load_fallback_scene() -> Option<Scene> {
-    let live = crate::project::live_scene_path();
-    if let Some(scene) = read_scene_or_backup(&live) {
-        return Some(scene);
+/// the bundled example. The text is for the user when their last scene could not be read.
+pub fn load_fallback_scene() -> (Option<Scene>, Option<String>) {
+    load_live_scene(&crate::project::live_scene_path(), || {
+        let legacy = Path::new(LEGACY_SCENE_PATH);
+        (!cfg!(test)).then(|| read_scene_or_backup(legacy)).flatten().or_else(|| {
+            read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
+        })
+    })
+}
+
+/// Reads the scene at `live` or its backup, else saves and returns `starter`.
+///
+/// A file that cannot be read may be the only copy of unsaved work, written by a newer version
+/// for example, and the next save would replace it. So it is renamed first and never deleted.
+fn load_live_scene(
+    live: &Path,
+    starter: impl FnOnce() -> Option<Scene>,
+) -> (Option<Scene>, Option<String>) {
+    if let Some(scene) = read_scene(live) {
+        return (Some(scene), None);
     }
-    let legacy = Path::new(LEGACY_SCENE_PATH);
-    let scene = (!cfg!(test)).then(|| read_scene_or_backup(legacy)).flatten().or_else(|| {
-        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
-    })?;
-    if let Err(error) = save_live_scene(&live, &scene) {
+    let backup = crate::project::backup_path(live);
+    let from_backup = read_scene(&backup);
+    let unreadable = [Some(live), from_backup.is_none().then_some(backup.as_path())];
+    let mut kept = Vec::new();
+    for path in unreadable.into_iter().flatten().filter(|p| p.symlink_metadata().is_ok()) {
+        match set_aside(path) {
+            Ok(new) => kept.push(new.display().to_string()),
+            // The folder cannot be written, so a save cannot replace the file either.
+            Err(e) => {
+                let notice = format!("Could not read or move {}: {e}.", path.display());
+                log::error!("{notice}");
+                return (from_backup.or_else(starter), Some(notice));
+            }
+        }
+    }
+    let notice = (!kept.is_empty()).then(|| {
+        let opened = if from_backup.is_some() { "its backup was opened" } else { "a new one was started" };
+        format!(
+            "The last scene could not be read (it is damaged or from another version), so {opened}. Kept as {}.",
+            kept.join(" and ")
+        )
+    });
+    if let Some(notice) = &notice {
+        log::error!("{notice}");
+    }
+    if from_backup.is_some() {
+        return (from_backup, notice);
+    }
+    let scene = starter();
+    if let Some(Err(error)) = scene.as_ref().map(|scene| save_live_scene(live, scene)) {
         log::error!("{error}");
     }
-    Some(scene)
+    (scene, notice)
+}
+
+/// Renames `scene.json` to `scene.unreadable-<time>.json`, without replacing anything.
+fn set_aside(path: &Path) -> io::Result<std::path::PathBuf> {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut number = 1;
+    loop {
+        let suffix = if number == 1 { String::new() } else { format!("-{number}") };
+        let new = path.with_file_name(format!("scene.unreadable-{time}{suffix}.json"));
+        if new.symlink_metadata().is_err() {
+            return fs::rename(path, &new).map(|()| new);
+        }
+        number += 1;
+    }
 }
 
 fn read_scene(path: &Path) -> Option<Scene> {
@@ -1181,6 +1242,56 @@ mod tests {
         assert_eq!(read_scene_or_backup(&path).unwrap().project_name, "Second");
         fs::write(&path, "cut off").unwrap();
         assert_eq!(read_scene_or_backup(&path).unwrap().project_name, "First");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A scene from a newer version was once replaced by the bundled example.
+    #[test]
+    fn scenes_that_cannot_be_read_are_kept() {
+        let folder = std::env::temp_dir().join(format!("rust_modeler_kept_{}", std::process::id()));
+        let (path, backup) = (folder.join("scene.json"), folder.join("scene.json.bak"));
+        let named = |name: &str| {
+            let mut scene = Scene::empty();
+            scene.project_name = name.into();
+            scene
+        };
+        let kept = || {
+            let mut texts: Vec<String> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.to_string_lossy().contains("unreadable"))
+                .map(|p| fs::read_to_string(p).unwrap())
+                .collect();
+            texts.sort();
+            texts
+        };
+
+        // Nothing there yet: the starter, without a word.
+        let (scene, notice) = load_live_scene(&path, || Some(named("Starter")));
+        assert_eq!((scene.unwrap().project_name.as_str(), notice), ("Starter", None));
+
+        // Only the scene is unreadable: the backup opens and is still there after a save.
+        save_live_scene(&path, &named("Older")).unwrap();
+        save_live_scene(&path, &named("Newer")).unwrap();
+        fs::write(&path, "newer format").unwrap();
+        let (scene, notice) = load_live_scene(&path, || panic!("there is a backup"));
+        assert_eq!(scene.unwrap().project_name, "Older");
+        assert!(notice.unwrap().contains("backup was opened"));
+        assert_eq!(kept(), ["newer format"]);
+        let (scene, notice) = load_live_scene(&path, || panic!("there is a backup"));
+        assert_eq!((scene.unwrap().project_name.as_str(), notice), ("Older", None));
+        save_live_scene(&path, &named("Edited")).unwrap();
+        assert_eq!(read_scene(&backup).unwrap().project_name, "Older");
+
+        // Neither can be read: both are kept, also through later saves.
+        fs::write(&path, "work").unwrap();
+        fs::write(&backup, "work before").unwrap();
+        let (scene, notice) = load_live_scene(&path, || Some(named("Starter")));
+        assert_eq!(scene.unwrap().project_name, "Starter");
+        assert!(notice.unwrap().contains("a new one was started"));
+        save_live_scene(&path, &named("Edited")).unwrap();
+        save_live_scene(&path, &named("Edited again")).unwrap();
+        assert_eq!(kept(), ["newer format", "work", "work before"]);
         fs::remove_dir_all(&folder).unwrap();
     }
 
