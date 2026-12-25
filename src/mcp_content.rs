@@ -9,6 +9,7 @@ use std::{fs, io};
 pub const INSTRUCTIONS: &str = "Spatial Studio is a 3D modelling app that you control and the user reviews. \
 Units are metres and +Y is up. \
 To answer the user's feedback: get_comments (or wait_for_feedback to wait for it), select_comment_region for the exact faces they mean, begin_revision with the comment_id, edit, look at the result, finish_revision with a summary. The user then accepts it or asks for changes. \
+The user watches the window while you work: call report_progress with a few plain words when you start on a comment and at each new step, above all before you think or write for long. \
 Look at your work: capture_views and capture_viewport return the picture itself. Call clear_selection first, because selected parts glow. \
 Before finishing, call check_mesh: it finds holes, flipped faces and parts that float or are too heavy for a game. \
 Refer to parts by object_id, name related parts Group/Part, send long build sequences through batch, and look in library_list before modelling something common.";
@@ -24,6 +25,7 @@ const LOOK_ONLY: &[&str] = &[
     "measure",
     "check_mesh",
     "wait_for_feedback",
+    "report_progress",
 ];
 /// Tools whose effect undo does not bring back.
 const NOT_UNDOABLE: &[&str] = &["delete_comment", "library_delete_asset", "library_delete_section"];

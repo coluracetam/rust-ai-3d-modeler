@@ -158,6 +158,7 @@ Example project in the new review workspace:
 ```text
 wait_for_feedback { since_batch? }        # blocks until the user sends comments
 select_comment_region { comment_id }
+report_progress { text, comment_id }      # tells the user what you are doing now
 begin_revision { label, comment_ids }
 ... geometry / sculpt / material operations ...
 capture_viewport { path }
@@ -166,6 +167,8 @@ wait_for_feedback { since_batch: <feedback_batch from the last call> }
 ```
 
 `wait_for_feedback` polls the editor (or the headless scene file) every half second, so the GUI never blocks. It returns the open comments plus `feedback_batch`; pass that number back as `since_batch` to wait for the next batch. It also wakes when the user replies in a thread, reopens a comment, or accepts, reverts or requests changes on a revision (`last_review` says which). On timeout it returns `woke: false`; call it again.
+
+While the agent works, the window shows what it is doing (reading, thinking, building, looking, checking or writing), on which comment and for how long: in the header, on a card above the comments, on the comment and its pin, in the status bar and in the window title. It works that out from the tool calls; between two calls it can only say "Thinking". `report_progress` puts the agent's own words there. After three minutes without a call the window says that there is no sign of the agent.
 
 The user reviews the result in the Revisions tab. `accept_revision`, `revert_revision`, `cancel_revision`, `get_revisions`, `preview_revision`, `update_comment`, `reattach_comment`, `save_project`, `open_project`, and `cancel_operation` are also available through MCP and `--cmd`. The legacy `resolve_comment` tool remains available for comments without a revision. A live editor error or timeout is returned to the caller; commands are not silently replayed headlessly against an older live editor.
 
@@ -292,6 +295,7 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 | :--- | :--- | :--- |
 | `get_scene_info` | Inspect all objects, transforms, materials, vertex/face counts, `unresolved_comments`, and `active_selection` | *(none)* |
 | `wait_for_feedback` | Block until the user sends comments, replies, or decides about a revision, then return the open comments and `feedback_batch` | `since_batch?: int`, `timeout_seconds?: float` |
+| `report_progress` | Tell the user in a few plain words what you are doing now. Changes nothing in the scene | `text: string`, `comment_id?: int`, `step?: int`, `steps?: int` |
 | `get_comments` | List sent spatial & general comments, including `targets` (multi-part selections), 3D anchors, face indices and `attachments` (reference image paths) | `include_resolved?: bool`, `include_drafts?: bool` |
 | `send_comments` | Send all draft comments as one batch (the GUI's Send to agent) | *(none)* |
 | `clear_selection` | Clear face selections, the selected part and the focused comment (do this before review screenshots) | *(none)* |

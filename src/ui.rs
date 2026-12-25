@@ -43,9 +43,11 @@ impl SmartSelectMode {
     }
 }
 
+mod agent;
 mod feedback;
 #[cfg(test)]
 mod preview;
+pub use agent::{changes_in as agent_changes_in, window_title};
 
 #[derive(Clone)]
 pub struct BusyOperation {
@@ -59,12 +61,7 @@ pub struct UiState {
     pub busy_operation: Option<BusyOperation>,
     pub actions: Vec<crate::ipc::IpcRequest>,
     pub last_error: Option<String>,
-    pub last_agent_activity: Option<std::time::Instant>,
-    /// Last time an agent polled `wait_for_feedback`.
-    pub agent_listening: Option<std::time::Instant>,
-    /// The `feedback_batch` an agent last read the comments at.
-    pub agent_read: Option<u64>,
-    pub activity: Vec<String>,
+    pub agent: crate::agent_activity::AgentActivity,
     pub project_dialog: Option<String>,
     pub project_file: String,
     pub outliner_search: String,
@@ -321,10 +318,7 @@ impl Default for UiState {
             busy_operation: None,
             actions: Vec::new(),
             last_error: None,
-            last_agent_activity: None,
-            agent_listening: None,
-            agent_read: None,
-            activity: Vec::new(),
+            agent: Default::default(),
             project_dialog: None,
             project_file: "project.spatial.json".into(),
             outliner_search: String::new(),
@@ -1592,7 +1586,7 @@ pub fn draw_ui(
     draw_command_palette(ctx, scene, camera, renderer, history, state, comparing, in_progress);
     // The toolbar, the Inspect tab and the palette all switch the cut, so apply it once here.
     scene.clip_plane = state.section_plane();
-    if let Some(wait) = agent_presence_changes_in(state) {
+    if let Some(wait) = agent::changes_in(scene, state) {
         ctx.request_repaint_after(wait);
     }
 
@@ -1788,39 +1782,7 @@ fn draw_header(
                     }
                     ui.add_space(8.0);
                     // Keep command search centred when the agent comes and goes.
-                    let (mut activity, mut color, busy) = agent_presence(scene, state);
-                    let ready = if busy { None } else { feedback::ready_revision(scene) };
-                    // A question waits in a thread the user may not be looking at.
-                    let replied = if busy || ready.is_some() { None } else { feedback::latest_reply(scene) };
-                    if let Some(c) = replied {
-                        activity = format!("The agent wrote in comment #{:02}", c.id);
-                        color = READY;
-                    }
-                    if color != SUBTLE {
-                        let label = if ui.available_width() < 420.0 {
-                            icon::ROBOT.into()
-                        } else {
-                            icon_text(icon::ROBOT, match () {
-                                _ if ready.is_some() => "Review ready",
-                                _ if replied.is_some() => "Agent replied",
-                                _ if busy => "Agent working",
-                                _ => "Listening",
-                            })
-                        };
-                        if ui.add(egui::Button::new(RichText::new(label).font(medium_font(13.0)).color(color))
-                            .fill(color.gamma_multiply(0.10)).stroke(egui::Stroke::NONE))
-                            .on_hover_text(activity).clicked() {
-                            match (ready, replied) {
-                                (Some(r), _) if comparing => state.show_review(r.id),
-                                (Some(r), _) => state.start_review(r.id),
-                                (_, Some(c)) => state.show_thread(scene, c.id),
-                                _ => {
-                                    state.review_tab = 0;
-                                    state.feedback.composing = false;
-                                }
-                            }
-                        }
-                    }
+                    agent::header_button(ui, scene, state, comparing);
                     let space = ui.available_rect_before_wrap();
                     let w = (2.0 * (header_center - space.left()).min(space.right() - header_center))
                         .clamp(175.0, 360.0).min(space.width().max(0.0));
@@ -1872,53 +1834,6 @@ fn draw_header(
         });
 }
 
-/// What the agent is doing right now, for the header pill and the status bar:
-/// (label, colour, whether it is actively doing something).
-fn agent_presence(scene: &Scene, state: &UiState) -> (String, Color32, bool) {
-    let recent = state
-        .last_agent_activity
-        .is_some_and(|t| t.elapsed().as_secs() < 30);
-    let listening = state
-        .agent_listening
-        .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
-    let in_progress = scene
-        .revisions
-        .iter()
-        .rev()
-        .find(|r| r.status == RevisionStatus::InProgress);
-    let ready = scene
-        .revisions
-        .iter()
-        .any(|r| r.status == RevisionStatus::ReadyForReview);
-    if let Some(BusyOperation { name, .. }) = &state.busy_operation {
-        return (format!("Agent · {name}"), ACCENT, true);
-    }
-    if let Some(r) = in_progress {
-        let label: String = r.label.chars().take(34).collect();
-        return (format!("Agent working · {label}"), ACCENT, true);
-    }
-    match state.last_agent_activity {
-        _ if ready => ("Revision ready for your review".into(), READY, false),
-        Some(t) if recent => (format!("Agent working · {}", ago(t.elapsed())), ACCENT, true),
-        _ if listening => ("Agent listening for feedback".into(), INFO, false),
-        Some(t) => (format!("Agent idle · last seen {}", ago(t.elapsed())), SUBTLE, false),
-        None => ("No agent connected".into(), SUBTLE, false),
-    }
-}
-
-/// When the label from `agent_presence` next changes on its own, without any input.
-fn agent_presence_changes_in(state: &UiState) -> Option<std::time::Duration> {
-    use std::time::Duration;
-    let listening = state
-        .agent_listening
-        .and_then(|t| Duration::from_secs(3).checked_sub(t.elapsed()));
-    // "5s ago" counts up every second at first, then the label only changes by the minute.
-    let seen = state
-        .last_agent_activity
-        .map(|t| Duration::from_secs(if t.elapsed().as_secs() < 60 { 1 } else { 30 }));
-    listening.into_iter().chain(seen).min()
-}
-
 fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
     egui::TopBottomPanel::bottom("studio_status")
         .frame(
@@ -1929,17 +1844,15 @@ fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let drafts = scene.draft_count();
-                let (agent_text, color, _) = agent_presence(scene, state);
+                let (agent_text, color) = agent::summary(scene, state);
                 ui.label(RichText::new(icon::ROBOT).size(13.0).color(color));
                 ui.label(small_muted(agent_text)).on_hover_ui(|ui| {
                     ui.set_max_width(420.0);
                     eyebrow(ui, "Recent agent activity");
-                    if state.activity.is_empty() {
-                        ui.label(small_muted("Agent operations appear here."));
+                    if state.agent.steps().next().is_none() {
+                        ui.label(small_muted("What the agent does appears here."));
                     }
-                    for line in state.activity.iter().rev().take(10) {
-                        ui.label(small_muted(line));
-                    }
+                    agent::recent(ui, state, 10);
                     ui.separator();
                     ui.label(small_muted("Agents call wait_for_feedback to pick up comments as soon as you send them."));
                 });
@@ -1947,7 +1860,8 @@ fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
                     ui.separator();
                     ui.label(RichText::new(format!("{} {} not sent", icon::PAPER_PLANE_TILT, plural(drafts, "comment", "comments"))).small().color(WARN));
                 }
-                if let Some(BusyOperation { name, started, .. }) = &state.busy_operation {
+                // The agent's own are in its line already.
+                if let Some(BusyOperation { name, started, .. }) = state.busy_operation.as_ref().filter(|_| !state.agent.is_running()) {
                     ui.separator();
                     ui.spinner();
                     ui.label(
@@ -4114,12 +4028,10 @@ fn scene_inspect_tab(
             }
             ui.add_space(8.0);
             eyebrow(ui, "Agent activity");
-            if state.activity.is_empty() {
-                ui.label(small_muted("Agent operations appear here."));
+            if state.agent.steps().next().is_none() {
+                ui.label(small_muted("What the agent does appears here."));
             }
-            for line in state.activity.iter().rev().take(8) {
-                ui.label(small_muted(line));
-            }
+            agent::recent(ui, state, 12);
         });
 }
 
@@ -4166,7 +4078,9 @@ fn draw_review_panel(
                 (icon_text(icon::GIT_DIFF, &revision_label), "Compare agent changes before accepting"),
             ]);
             ui.add_space(4.0);
-            if let Some(BusyOperation { name, started, can_cancel }) = state.busy_operation.clone() {
+            agent::card_now(ui, scene, state);
+            // An operation of the user's own, such as an export.
+            if let Some(BusyOperation { name, started, can_cancel }) = state.busy_operation.clone().filter(|_| !state.agent.is_running()) {
                 card()
                     .stroke(egui::Stroke::new(1.0_f32, INFO.gamma_multiply(0.5)))
                     .show(ui, |ui| {
@@ -4972,12 +4886,15 @@ fn draw_viewport(
                     None => clusters.push((pos, vec![c])),
                 }
             }
+            let presence = state.agent.presence(scene);
             for (pos, list) in &clusters {
                 let active_in = list.iter().position(|c| scene.active_comment_id == Some(c.id));
                 let lead = list[active_in.unwrap_or(0)];
                 let active = active_in.is_some();
                 let hovered = list.iter().any(|c| state.feedback.hovered == Some(c.id));
-                let color = if active || hovered { ACCENT } else { feedback::Stage::of(lead).badge().1 };
+                let live = agent::on_pin(ctx, &presence, list);
+                let color = if active || hovered || live.is_some() { ACCENT } else { agent::badge(state, lead).1 };
+                let bold = hovered || live.is_some_and(|(_, bold)| bold);
                 egui::Area::new(egui::Id::new(("comment_pin", list[0].id)))
                     .pivot(egui::Align2::CENTER_BOTTOM)
                     .fixed_pos(*pos - egui::vec2(0.0, 7.0))
@@ -4991,6 +4908,10 @@ fn draw_viewport(
                         } else {
                             format!("#{:02}", lead.id)
                         };
+                        let label = match live {
+                            Some((phase, _)) => format!("{label} · {phase}"),
+                            None => label,
+                        };
                         let text = RichText::new(label)
                             .font(medium_font(12.5))
                             .color(if active { ON_ACCENT } else { color });
@@ -4998,7 +4919,7 @@ fn draw_viewport(
                             .add(
                                 egui::Button::new(text)
                                     .fill(if active { ACCENT } else { OVERLAY })
-                                    .stroke(egui::Stroke::new(if hovered { 2.4_f32 } else { 1.2 }, color))
+                                    .stroke(egui::Stroke::new(if bold { 2.4_f32 } else { 1.2 }, color))
                                     .corner_radius(8)
                                     .min_size(egui::vec2(0.0, 25.0)),
                             )
@@ -5006,7 +4927,7 @@ fn draw_viewport(
                                 ui.set_max_width(300.0);
                                 for c in list.iter().take(6) {
                                     ui.horizontal_wrapped(|ui| {
-                                        let (status, color) = feedback::Stage::of(c).badge();
+                                        let (status, color) = agent::badge(state, c);
                                         ui.label(semibold(format!("#{:02} · {status}", c.id), 13.0).color(color));
                                         let (target, detail) = comment_targets(c);
                                         truncated(ui, small_muted(target), &detail);
@@ -6350,14 +6271,11 @@ mod tests {
     /// The header says "listening" for three seconds; it has to be drawn again to stop.
     #[test]
     fn agent_label_asks_to_be_redrawn_when_it_changes() {
-        use std::time::{Duration, Instant};
-        let mut state = UiState::default();
-        assert_eq!(agent_presence_changes_in(&state), None);
-        state.agent_listening = Some(Instant::now());
-        let wait = agent_presence_changes_in(&state).unwrap();
-        assert!(wait > Duration::from_millis(2500) && wait <= Duration::from_secs(3), "{wait:?}");
-        state.last_agent_activity = Some(Instant::now());
-        assert!(agent_presence_changes_in(&state).unwrap() <= Duration::from_secs(1));
+        let (scene, mut state) = (Scene::empty(), UiState::default());
+        assert_eq!(agent::changes_in(&scene, &state), None);
+        state.agent.begin("get_feedback_state", &serde_json::json!({}), &scene);
+        assert_eq!(agent::summary(&scene, &state).0, "Agent listening for feedback");
+        assert!(agent::changes_in(&scene, &state).unwrap() <= std::time::Duration::from_secs(1));
     }
 
     #[test]

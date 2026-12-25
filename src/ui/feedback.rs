@@ -425,7 +425,7 @@ pub(super) fn comments_tab(
                         ui.label(semibold(group.len().to_string(), 13.0).color(SUBTLE));
                     });
                     if stages.contains(&Stage::Sent) {
-                        delivery(ui, scene, state);
+                        agent::delivery(ui, scene, state);
                     }
                     for c in group {
                         card(ui, state, c);
@@ -545,27 +545,6 @@ fn review_card(ui: &mut egui::Ui, state: &mut UiState, r: &crate::review::Revisi
     ui.add_space(2.0);
 }
 
-/// Whether what was sent has reached an agent.
-fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &UiState) {
-    let read = state.agent_read == Some(scene.feedback_batch);
-    let listening = state.agent_listening.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
-    let working = scene.revisions.iter().rev().find(|r| r.status == RevisionStatus::InProgress);
-    let busy = state.last_agent_activity.is_some_and(|t| t.elapsed().as_secs() < 30);
-    let (glyph, text, color) = if let Some(r) = working {
-        (icon::ROBOT, format!("Working on “{}”", r.label), INFO)
-    } else if read {
-        (icon::CHECKS, "The agent has read these".to_string(), MUTED)
-    } else if listening {
-        (icon::ROBOT, "Agent listening".to_string(), MUTED)
-    } else if busy {
-        (icon::ROBOT, "The agent is busy. It gets these next.".to_string(), MUTED)
-    } else {
-        (icon::PLUGS, "No agent is listening yet. It gets these as soon as one is.".to_string(), WARN)
-    };
-    ui.label(RichText::new(icon_text(glyph, &text)).small().color(color))
-        .on_hover_text("Agents pick up comments with the wait_for_feedback tool.");
-}
-
 /// What the cards of the list have in common.
 struct List<'a> {
     scene: &'a Scene,
@@ -610,6 +589,7 @@ impl List<'_> {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 7.0;
                     thread_header(ui, c, state, comparing || linked.is_some());
+                    agent::live_line(ui, &state.agent.presence(scene), c.id);
                     if !comparing && state.feedback.edit.as_ref().is_some_and(|(id, _)| *id == c.id) {
                         if draft_editor(ui, &mut state.feedback) {
                             *save_edit = Some(c.id);
@@ -743,7 +723,7 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
         ui.spacing_mut().interact_size.y = 22.0;
         ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
         ui.label(semibold(format!("#{:02}", c.id), 13.0).color(MUTED));
-        let (label, color) = Stage::of(c).badge();
+        let (label, color) = agent::badge(state, c);
         pill(ui, label, color);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -1277,6 +1257,19 @@ mod tests {
             }
         }
 
+        /// A tool call by the agent, as `main.rs` handles it.
+        fn agent(&mut self, tool: &str, args: serde_json::Value) -> serde_json::Value {
+            let call = self.editor.ui.agent.begin(tool, &args, &self.editor.scene);
+            let r = self.editor.call(tool, args);
+            if let Some(call) = call {
+                self.editor.ui.agent.end(call, r.ok, &r.message);
+            }
+            assert!(r.ok, "{tool}: {}", r.message);
+            self.frame(vec![]);
+            self.frame(vec![]);
+            r.data
+        }
+
         fn at(&self, text: &str) -> egui::Pos2 {
             let found = self.texts.iter().find(|(t, _)| t.contains(text));
             found.unwrap_or_else(|| panic!("no “{text}” in {:?}", self.texts)).1
@@ -1307,6 +1300,39 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_says_what_the_agent_does_and_what_it_waits_for() {
+        let mut w = Window::new(&["Rounder corners", "A taller back"]);
+        w.agent("get_comments", json!({}));
+        assert!(w.shows("Reading") && w.shows("Read by the agent"));
+        let id = w.agent("begin_revision", json!({"label": "Round corners", "comment_ids": [1]}))["revision_id"].clone();
+        w.agent("report_progress", json!({"text": "Rounding the front", "comment_id": 1, "step": 1, "steps": 3}));
+        assert!(w.shows("Rounding the front") && w.shows("Step 1 of 3") && w.shows("Working on #01 first"));
+        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Working on #01 · Spatial Studio");
+        w.editor.ui.agent.pretend_silence(std::time::Duration::from_secs(200));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(w.shows("No sign of the agent for 3m 20s") && w.shows("Silent for 3m 20s"));
+        w.agent("add_primitive", json!({"shape": "cube", "name": "Corner"}));
+        assert!(!w.shows("No sign of the agent") && w.shows("Building"));
+        w.agent("finish_revision", json!({"revision_id": id, "summary": "Rounder"}));
+        assert!(w.shows("The agent can start on these once you have reviewed “Round corners”"));
+        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Ready for your review · Spatial Studio");
+    }
+
+    #[test]
+    fn progress_that_cannot_be_shown_is_refused() {
+        let mut w = Window::new(&["Rounder corners"]);
+        for bad in [
+            json!({"text": " "}),
+            json!({"text": "Rounding", "comment_id": 9}),
+            json!({"text": "Rounding", "step": 1}),
+            json!({"text": "Rounding", "step": 4, "steps": 3}),
+        ] {
+            assert!(!w.editor.call("report_progress", bad.clone()).ok, "{bad}");
+        }
+    }
+
+    #[test]
     fn what_needs_the_user_comes_first() {
         let mut w = Window::new(&["Old question", "Being worked on", "Just sent", "Not sent"]);
         w.editor.scene.comments[3].draft = true;
@@ -1319,11 +1345,9 @@ mod tests {
         for pair in order.windows(2) {
             assert!(w.at(pair[0]).y < w.at(pair[1]).y, "{pair:?}");
         }
-        w.editor.ui.last_agent_activity = Some(std::time::Instant::now());
-        w.frame(vec![]);
+        w.agent("get_scene_info", json!({}));
         assert!(w.shows("The agent is busy"));
-        assert!(w.editor.call("get_comments", json!({})).ok);
-        w.frame(vec![]);
+        w.agent("get_comments", json!({}));
         assert!(w.shows("The agent has read these"));
 
         // Escape puts the answer away without losing it; sending it gives the turn to the agent.
