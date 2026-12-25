@@ -6,14 +6,6 @@ use std::collections::{HashMap, HashSet};
 
 type QPt = (i32, i32, i32);
 
-fn quantize(p: Vec3) -> QPt {
-    (
-        (p.x * 500.0).round() as i32,
-        (p.y * 500.0).round() as i32,
-        (p.z * 500.0).round() as i32,
-    )
-}
-
 /// Signed volume of a closed mesh; negative means faces are wound inside-out.
 ///
 /// A bent face counts as the average of its fans from every corner, not as the triangles it is
@@ -106,9 +98,10 @@ fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
         s
     };
     // Weld by position so split-vertex meshes behave like connected ones.
+    let grid = mesh.weld_grid(crate::mesh::SELECT_WELD);
     let mut rep: HashMap<QPt, usize> = HashMap::new();
     let weld = |vi: usize, rep: &mut HashMap<QPt, usize>, mesh: &Mesh| -> usize {
-        *rep.entry(quantize(mesh.positions[vi])).or_insert(vi)
+        *rep.entry(grid.place(mesh.positions[vi])).or_insert(vi)
     };
     let mut directed = HashSet::new();
     let mut vertex_normal: HashMap<usize, Vec3> = HashMap::new();
@@ -164,7 +157,7 @@ fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
     for &fi in &selected {
         for i in 0..mesh.faces[fi].len() {
             let vi = mesh.faces[fi][i];
-            if let Some(w) = rep.get(&quantize(mesh.positions[vi])) {
+            if let Some(w) = rep.get(&grid.place(mesh.positions[vi])) {
                 if let Some(&nv) = new_vertex.get(w) {
                     mesh.faces[fi][i] = nv;
                 }
@@ -178,14 +171,14 @@ fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
     // Drop the old border (and every coincident vertex of neighbouring faces).
     let drops: HashMap<QPt, Vec3> = inward
         .keys()
-        .map(|&w| (quantize(mesh.positions[w]), normal_of(w) * width))
+        .map(|&w| (grid.place(mesh.positions[w]), normal_of(w) * width))
         .collect();
     let new_set: HashSet<usize> = new_vertex.values().copied().collect();
     for vi in 0..mesh.positions.len() {
         if new_set.contains(&vi) {
             continue;
         }
-        if let Some(d) = drops.get(&quantize(mesh.positions[vi])) {
+        if let Some(d) = drops.get(&grid.place(mesh.positions[vi])) {
             mesh.positions[vi] -= *d;
         }
     }

@@ -510,10 +510,11 @@ pub fn smooth_vertices(mesh: &mut Mesh, strength: f32, iterations: usize) {
             .copied()
             .collect()
     };
-    let key = |p: Vec3| ((p.x * 2000.0).round() as i64, (p.y * 2000.0).round() as i64, (p.z * 2000.0).round() as i64);
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let key = |p: Vec3| grid.place(p);
     for _ in 0..iterations.clamp(1, 50) {
         // Neighbours by welded position, so split vertices move together.
-        let mut neighbours: HashMap<(i64, i64, i64), (Vec3, f32)> = HashMap::new();
+        let mut neighbours: HashMap<(i32, i32, i32), (Vec3, f32)> = HashMap::new();
         for face in &mesh.faces {
             let n = face.len();
             for i in 0..n {
@@ -802,12 +803,15 @@ pub struct MeshReport {
 }
 
 pub fn check_mesh(mesh: &Mesh) -> MeshReport {
-    let key = |p: Vec3| ((p.x * 2000.0).round() as i64, (p.y * 2000.0).round() as i64, (p.z * 2000.0).round() as i64);
-    let mut edges: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
-    let mut directed: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let key = |p: Vec3| grid.place(p);
+    let mut edges: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
+    let mut directed: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
     let mut degenerate = 0;
+    let (min, max) = mesh.bounds();
+    let empty = 1e-10 * (max - min).max_element().min(1.0).powi(2);
     for (fi, face) in mesh.faces.iter().enumerate() {
-        if face.len() < 3 || mesh.face_area(fi) < 1e-10 {
+        if face.len() < 3 || mesh.face_area(fi) <= empty {
             degenerate += 1;
         }
         // A face too thin to have an area still joins its neighbours, unless welding turns it
@@ -890,6 +894,45 @@ mod tests {
         let mesh = loft(&[ring(0.0, 1.0), ring(1.0, 0.6), ring(2.0, 0.9)], true, false, [0.8; 3]).unwrap();
         assert!(closed(&mesh));
         assert!(loft(&[ring(0.0, 1.0), ring(1.0, 1.0)[..5].to_vec()], true, false, [0.8; 3]).is_err());
+    }
+
+    /// Corners closer than 0.5 mm counted as one when checking and closer than 2 mm when
+    /// selecting, whatever the size of the part, so small parts looked broken or grown together.
+    #[test]
+    fn small_parts_behave_like_large_ones() {
+        // Two rings that almost touch, a ball with a missing face, and a block with fine detail.
+        let mut rings = Mesh::torus(1.0, 0.3, 24, 12);
+        let other = crate::modeling::transformed(&rings, glam::Mat4::from_translation(Vec3::Y * 0.61));
+        crate::modeling::append(&mut rings, &other);
+        let mut ball = Mesh::sphere(1.0, 32, 64);
+        ball.selected_faces.insert(300);
+        ball.delete_selected(crate::mesh::EditElementMode::Face);
+        let mut block = Mesh::cube(1.0);
+        (0..4).for_each(|_| { block.subdivide_or_loop_cut(); });
+        for large in [rings, ball, block] {
+            let facts = |scale: f32| {
+                let mut mesh = large.clone();
+                mesh.positions.iter_mut().for_each(|p| *p *= scale);
+                let report = check_mesh(&mesh);
+                let piece = mesh.compute_connected_component(5).len();
+                let surface = mesh.compute_smart_surface(5, 30.0).len();
+                mesh.selected_faces = [5].into();
+                mesh.grow_selection();
+                let grown = mesh.selected_faces.len();
+                crate::modeling::bevel_selected(&mut mesh, 0.004 * scale).unwrap();
+                let bevelled = check_mesh(&mesh);
+                let volume = (bevelled.signed_volume / scale.powi(3) * 1000.0).round();
+                (
+                    (report.boundary_edges, report.non_manifold_edges, report.degenerate_faces, report.components),
+                    (piece, surface, grown),
+                    (bevelled.boundary_edges, bevelled.non_manifold_edges, volume),
+                )
+            };
+            let expected = facts(1.0);
+            for scale in [0.1, 0.01, 0.001] {
+                assert_eq!(facts(scale), expected, "at {scale}");
+            }
+        }
     }
 
     #[test]
