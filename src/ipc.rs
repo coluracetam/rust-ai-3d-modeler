@@ -1433,7 +1433,11 @@ fn dispatch(
                             "No faces selected to extrude. Pass `select_faces` or `select_faces_by_normal` (e.g. [0, 1, 0]).",
                         );
                     }
-                    obj.mesh.extrude_selected_faces(distance);
+                    if !obj.mesh.extrude_selected_faces(distance) {
+                        return IpcResponse::error(
+                            "The selection has no open border to extrude from; select a region, not a whole closed part",
+                        );
+                    }
                     obj.voxel_grid = None;
                 }
                 "inset" | "inset_faces" => {

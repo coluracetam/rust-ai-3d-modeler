@@ -1387,81 +1387,119 @@ impl Mesh {
         self.recalculate_normals();
     }
 
-    /// Extrude all selected faces along their average normal (or individual face normals) by `distance`.
-    /// Creates connecting side-wall quads along the boundary edges of the selected face region.
+    /// Raises the selected faces by `distance` and closes the gap with walls.
+    ///
+    /// Every connected region goes its own way, along its average normal. Where that cancels out,
+    /// as on a band around a column, each corner moves away from its own faces instead. A closed
+    /// region has no border to raise it from and stays; false when nothing could be raised.
     pub fn extrude_selected_faces(&mut self, distance: f32) -> bool {
-        if self.selected_faces.is_empty() {
-            return false;
-        }
-
-        let selected: Vec<usize> = self.selected_faces.iter().copied().collect();
-
-        // Compute average normal of selected faces
-        let mut avg_normal = Vec3::ZERO;
-        for &fi in &selected {
-            if fi < self.faces.len() {
-                avg_normal += self.face_normal(fi);
+        let (points, _) = self.welded_points();
+        let mut raised = false;
+        for region in self.selected_regions(&points) {
+            // An edge is on the border when no face of the region has it the other way round.
+            let edges = |mesh: &Self| -> Vec<(usize, usize)> {
+                region.iter().map(|&fi| &mesh.faces[fi])
+                    .flat_map(|f| (0..f.len()).map(|i| (f[i], f[(i + 1) % f.len()])))
+                    .collect()
+            };
+            let edges = edges(self);
+            let directed: HashSet<(u32, u32)> = edges.iter().map(|&(u, v)| (points[u], points[v])).collect();
+            let border: Vec<(usize, usize)> = edges.into_iter()
+                .filter(|&(u, v)| points[u] != points[v] && !directed.contains(&(points[v], points[u])))
+                .collect();
+            if border.is_empty() {
+                continue;
             }
-        }
-        avg_normal = if avg_normal.length_squared() > 1e-6 {
-            avg_normal.normalize()
-        } else {
-            Vec3::Y
-        };
+            raised = true;
 
-        // Count directed edges `(u, v)` in the selected faces.
-        // An edge `(u, v)` is on the region boundary if its reverse `(v, u)` is NOT in the selected faces.
-        let mut directed_edges = HashSet::new();
-        for &fi in &selected {
-            let face = &self.faces[fi];
-            let n = face.len();
-            for i in 0..n {
-                directed_edges.insert((face[i], face[(i + 1) % n]));
+            let normals: Vec<Vec3> = region.iter().map(|&fi| self.face_normal(fi)).collect();
+            let average = normals.iter().sum::<Vec3>() / normals.len() as f32;
+            let mut offsets: HashMap<u32, Vec3> = HashMap::new();
+            if average.length() < 0.1 {
+                // Each different normal counts once, however many faces share it.
+                let mut around: HashMap<u32, Vec<Vec3>> = HashMap::new();
+                for (&fi, &n) in region.iter().zip(&normals) {
+                    for &vi in &self.faces[fi] {
+                        let seen = around.entry(points[vi]).or_default();
+                        if n != Vec3::ZERO && seen.iter().all(|s| s.dot(n) < 0.999) {
+                            seen.push(n);
+                        }
+                    }
+                }
+                offsets.extend(around.into_iter().map(|(point, normals)| {
+                    let way = normals.iter().sum::<Vec3>().normalize_or(normals.first().copied().unwrap_or(Vec3::Y));
+                    // Further out at a corner, so that the faces themselves move by `distance`.
+                    let slope = normals.iter().map(|n| way.dot(*n)).fold(1.0f32, f32::min).max(0.35);
+                    (point, way * (distance / slope))
+                }));
             }
-        }
+            let straight = average.normalize_or(Vec3::Y);
 
-        let mut boundary_edges = Vec::new();
-        for &(u, v) in &directed_edges {
-            if !directed_edges.contains(&(v, u)) {
-                boundary_edges.push((u, v));
-            }
-        }
-
-        // Duplicate all vertices belonging to the selected faces
-        let mut vert_map: HashMap<usize, usize> = HashMap::new();
-        for &fi in &selected {
-            let face = &self.faces[fi];
-            for &vi in face {
-                vert_map.entry(vi).or_insert_with(|| {
-                    let new_idx = self.positions.len();
-                    let new_pos = self.positions[vi] + avg_normal * distance;
-                    let color = self.colors.get(vi).copied().unwrap_or([0.78, 0.80, 0.84]);
-                    self.positions.push(new_pos);
-                    self.normals.push(avg_normal);
-                    self.colors.push(color);
-                    new_idx
-                });
-            }
-        }
-
-        // Update selected faces to use the new extruded vertices
-        for &fi in &selected {
-            for vi in &mut self.faces[fi] {
-                if let Some(&new_vi) = vert_map.get(vi) {
-                    *vi = new_vi;
+            let mut raised_to: HashMap<usize, usize> = HashMap::new();
+            for &fi in &region {
+                for i in 0..self.faces[fi].len() {
+                    let vi = self.faces[fi][i];
+                    let new = *raised_to.entry(vi).or_insert_with(|| {
+                        let offset = offsets.get(&points[vi]).copied().unwrap_or(straight * distance);
+                        let color = self.colors.get(vi).copied().unwrap_or([0.78, 0.80, 0.84]);
+                        let position = self.positions[vi] + offset;
+                        self.positions.push(position);
+                        self.normals.push(straight);
+                        self.colors.push(color);
+                        self.positions.len() - 1
+                    });
+                    self.faces[fi][i] = new;
                 }
             }
+            self.faces.extend(border.into_iter().map(|(u, v)| vec![u, v, raised_to[&v], raised_to[&u]]));
         }
-
-        // Create side walls for each boundary edge `(u, v)`
-        for (u, v) in boundary_edges {
-            let u_new = vert_map[&u];
-            let v_new = vert_map[&v];
-            self.faces.push(vec![u, v, v_new, u_new]);
+        if raised {
+            self.recalculate_normals();
         }
+        raised
+    }
 
-        self.recalculate_normals();
-        true
+    /// The selected faces in groups that are joined along edges.
+    fn selected_regions(&self, points: &[u32]) -> Vec<Vec<usize>> {
+        let mut selected: Vec<usize> = self.selected_faces.iter().copied()
+            .filter(|&fi| self.faces.get(fi).is_some_and(|f| f.len() >= 3))
+            .collect();
+        selected.sort_unstable();
+        let edges = |fi: usize| {
+            let face = &self.faces[fi];
+            (0..face.len()).map(move |i| {
+                let (a, b) = (points[face[i]], points[face[(i + 1) % face.len()]]);
+                (a.min(b), a.max(b))
+            })
+        };
+        let mut at_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for &fi in &selected {
+            for edge in edges(fi) {
+                at_edge.entry(edge).or_default().push(fi);
+            }
+        }
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut regions = Vec::new();
+        for &first in &selected {
+            if !seen.insert(first) {
+                continue;
+            }
+            let mut region = vec![first];
+            let mut next = 0;
+            while let Some(&fi) = region.get(next) {
+                next += 1;
+                for edge in edges(fi) {
+                    // Every edge is looked at once.
+                    for other in at_edge.remove(&edge).unwrap_or_default() {
+                        if seen.insert(other) {
+                            region.push(other);
+                        }
+                    }
+                }
+            }
+            regions.push(region);
+        }
+        regions
     }
 
     /// Inset each selected face by `inset_factor` (in `0.05..0.95`) and optional `depth` offset along normal.
@@ -1517,7 +1555,8 @@ impl Mesh {
 
     /// Loop cut / Subdivide:
     /// If faces are selected (or all faces if none selected), subdivides quads into 4 quads and triangles into 3 quads / 4 triangles,
-    /// inserting edge midpoints (loop cuts across quad strips).
+    /// inserting edge midpoints (loop cuts across quad strips). Faces next to them keep their shape
+    /// and get the new corners on the shared edges, so that a closed part stays closed.
     pub fn subdivide_or_loop_cut(&mut self) -> bool {
         if self.faces.is_empty() {
             return false;
@@ -1551,13 +1590,36 @@ impl Mesh {
             new_idx
         };
 
+        let (points, _) = self.welded_points();
+        let edge = |face: &[usize], i: usize| {
+            let (a, b) = (points[face[i]], points[face[(i + 1) % face.len()]]);
+            (a.min(b), a.max(b))
+        };
+        let divided: HashSet<(u32, u32)> = target_faces.iter()
+            .filter_map(|&fi| self.faces.get(fi).filter(|f| f.len() >= 3))
+            .flat_map(|face| (0..face.len()).map(|i| edge(face, i)))
+            .collect();
+
         let mut new_faces = Vec::with_capacity(self.faces.len() * 4);
         let mut new_selected_faces = HashSet::new();
 
         for fi in 0..self.faces.len() {
             let face = self.faces[fi].clone();
             if !target_faces.contains(&fi) || face.len() < 3 {
-                new_faces.push(face);
+                if face.len() < 3 || !(0..face.len()).any(|i| divided.contains(&edge(&face, i))) {
+                    new_faces.push(face);
+                    continue;
+                }
+                // The fan of the face as it was, for when no new corner is a better start.
+                let first = self.bent_fan_start(&face).unwrap_or(0);
+                let mut corners = Vec::with_capacity(face.len() * 2);
+                for i in (0..face.len()).map(|i| (first + i) % face.len()) {
+                    corners.push(face[i]);
+                    if divided.contains(&edge(&face, i)) {
+                        corners.push(get_midpoint(self, face[i], face[(i + 1) % face.len()]));
+                    }
+                }
+                new_faces.push(self.start_at_best_corner(corners));
                 continue;
             }
 
@@ -1594,6 +1656,27 @@ impl Mesh {
         self.selected_faces = new_selected_faces;
         self.recalculate_normals();
         true
+    }
+
+    /// Turns a face so that the fan from its first corner has no empty or flipped triangle, if one
+    /// of its corners allows that. A corner in the middle of an edge is a bad neighbour to start next to.
+    fn start_at_best_corner(&self, mut face: Vec<usize>) -> Vec<usize> {
+        let at = |i: usize| self.positions[face[i % face.len()]];
+        let count = face.len();
+        let whole: Vec3 = (1..count - 1).map(|i| (at(i) - at(0)).cross(at(i + 1) - at(0))).sum();
+        let worst = |start: usize| {
+            (1..count - 1)
+                .map(|i| (at(start + i) - at(start)).cross(at(start + i + 1) - at(start)).dot(whole))
+                .fold(f32::MAX, f32::min)
+        };
+        let good = 1e-4 * whole.length_squared();
+        let start = (0..count).find(|&start| worst(start) > good).unwrap_or_else(|| {
+            // At least the first triangle, which gives the face its normal.
+            let first = |start: usize| (at(start + 1) - at(start)).cross(at(start + 2) - at(start)).dot(whole);
+            (0..count).max_by(|&a, &b| first(a).total_cmp(&first(b))).unwrap_or(0)
+        });
+        face.rotate_left(start);
+        face
     }
 
     /// Delete currently selected faces (or faces incident to selected vertices/edges).
@@ -2303,6 +2386,90 @@ impl Mesh {
                 c.cmpge(min).all() && c.cmple(max).all()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod face_edit_tests {
+    use super::*;
+    use crate::modeling::signed_volume;
+
+    /// How many edges are not shared by exactly two faces that run opposite ways, by position.
+    fn open_edges(mesh: &Mesh) -> usize {
+        let (points, _) = mesh.welded_points();
+        let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+        for face in mesh.faces.iter() {
+            for i in 0..face.len() {
+                let (a, b) = (points[face[i]], points[face[(i + 1) % face.len()]]);
+                *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+            }
+        }
+        edges.values().filter(|&&n| n != 0).count()
+    }
+
+    fn select(mut mesh: Mesh, faces: impl IntoIterator<Item = usize>) -> Mesh {
+        mesh.selected_faces = faces.into_iter().collect();
+        mesh
+    }
+
+    /// The same shape with corners of its own for every face, as in imported files.
+    fn split(mesh: &Mesh) -> Mesh {
+        let positions = mesh.faces.iter().flatten().map(|&v| mesh.positions[v]).collect();
+        let mut next = 0;
+        let faces = mesh.faces.iter().map(|f| f.iter().map(|_| { next += 1; next - 1 }).collect()).collect();
+        Mesh::new(positions, faces)
+    }
+
+    #[test]
+    fn dividing_some_faces_keeps_the_part_closed() {
+        let shapes = [Mesh::cube(1.0), Mesh::sphere(1.0, 8, 12), Mesh::cylinder(0.5, 1.0, 9), Mesh::torus(1.0, 0.3, 12, 8)];
+        for mesh in shapes.iter().flat_map(|m| [m.clone(), split(m)]) {
+            for chosen in [vec![0], vec![0, 1], vec![1, 4, 5]] {
+                let mut divided = select(mesh.clone(), chosen.clone());
+                let corners: usize = chosen.iter().map(|&f| mesh.faces[f].len()).sum();
+                assert!(divided.subdivide_or_loop_cut());
+                assert_eq!(divided.faces.len(), mesh.faces.len() - chosen.len() + corners);
+                assert_eq!(divided.selected_faces.len(), corners);
+                assert_eq!(open_edges(&divided), 0);
+                assert!((signed_volume(&divided) - signed_volume(&mesh)).abs() < 2e-2 * signed_volume(&mesh));
+                // No face lost its direction to a corner in the middle of an edge.
+                assert!((0..divided.faces.len()).all(|f| divided.face_normal(f).length() > 0.99));
+                for face in divided.faces.iter() {
+                    for t in divided.face_triangles(face) {
+                        let [a, b, c] = t.map(|i| divided.positions[face[i]]);
+                        assert!((b - a).cross(c - a).length() > 1e-6, "empty triangle in {face:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_region_is_raised_its_own_way() {
+        // Faces 0 and 1 of a cube are opposite sides: the average of their normals is nothing.
+        for cube in [Mesh::cube(1.0), split(&Mesh::cube(1.0))] {
+            let mut mesh = select(cube.clone(), [0, 1]);
+            assert!(mesh.face_normal(0).dot(mesh.face_normal(1)) < -0.99);
+            assert!(mesh.extrude_selected_faces(0.5));
+            assert!((signed_volume(&mesh) - 2.0).abs() < 1e-5, "{}", signed_volume(&mesh));
+            assert_eq!((mesh.faces.len(), open_edges(&mesh)), (14, 0));
+            // Two sides that meet move together, with no wall between them.
+            let next = (1..6).find(|&f| mesh.face_normal(0).dot(cube.face_normal(f)).abs() < 0.1).unwrap();
+            let mut mesh = select(cube.clone(), [0, next]);
+            assert!(mesh.extrude_selected_faces(0.5));
+            assert_eq!((mesh.faces.len(), open_edges(&mesh)), (12, 0));
+            // The four sides around: each moves out by the distance.
+            let sides = (0..6).filter(|&f| cube.face_normal(f).y.abs() < 0.1);
+            let mut mesh = select(cube.clone(), sides);
+            assert!(mesh.extrude_selected_faces(0.5));
+            let (min, max) = mesh.bounds();
+            assert!((max - min - Vec3::new(2.0, 1.0, 2.0)).length() < 1e-5, "{min} {max}");
+            assert_eq!(open_edges(&mesh), 0);
+            // All of it has no border.
+            let mut mesh = select(cube.clone(), 0..6);
+            assert!(!mesh.extrude_selected_faces(0.5));
+            assert_eq!(mesh.positions[..], cube.positions[..]);
+        }
     }
 }
 

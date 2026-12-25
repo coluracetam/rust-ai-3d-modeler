@@ -52,7 +52,43 @@ fn finish(mut mesh: Mesh, color: [f32; 3]) -> Mesh {
 ///
 /// The selected region shrinks inward by `width`, its old border drops by `width` along the
 /// region normal (taking neighbouring faces with it), and a chamfer strip joins the two.
+/// A width that does not fit is refused, and the message says which one does.
 pub fn bevel_selected(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
+    let bevel = |width: f32| {
+        let mut wide = mesh.clone();
+        let edges = bevel_region(&mut wide, width)?;
+        Ok::<_, String>((edges, (!folds(mesh, &wide)).then_some(wide)))
+    };
+    if let (edges, Some(done)) = bevel(width)? {
+        *mesh = done;
+        return Ok(edges);
+    }
+    let (mut fits, mut folded) = (0.0, width);
+    for _ in 0..24 {
+        let middle = (fits + folded) * 0.5;
+        if bevel(middle)?.1.is_some() { fits = middle } else { folded = middle }
+    }
+    // Rounded down to two digits.
+    let place = fits.max(1e-9).log10().floor() as i32 - 1;
+    let fits = (fits / 10f32.powi(place)).floor() * 10f32.powi(place);
+    let decimals = (-place).max(0) as usize;
+    Err(format!("A bevel of {width} is wider than the faces it cuts into; up to {fits:.decimals$} fits here"))
+}
+
+/// Whether an edge of a face in `before` turned round in `after`, where the same faces come first.
+fn folds(before: &Mesh, after: &Mesh) -> bool {
+    before.faces.iter().zip(after.faces.iter()).any(|(old, new)| {
+        let edge = |mesh: &Mesh, face: &[usize], i: usize| {
+            mesh.positions[face[(i + 1) % face.len()]] - mesh.positions[face[i]]
+        };
+        (0..old.len()).any(|i| {
+            let was = edge(before, old, i);
+            was != Vec3::ZERO && was.dot(edge(after, new, i)) <= 1e-4 * was.length_squared()
+        })
+    })
+}
+
+fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
     if mesh.selected_faces.is_empty() {
         return Err("No faces selected to bevel".into());
     }
@@ -1489,6 +1525,21 @@ mod tests {
         assert!(approx(max_y, 1.0, 1e-4));
         let top_face = &m.faces[top];
         assert!(top_face.iter().all(|&i| m.positions[i].x.abs() <= 0.8 + 1e-4));
+    }
+
+    /// A bevel wider than the part once blew a 1 m cube up to 118 cubic metres.
+    #[test]
+    fn bevels_that_do_not_fit_are_refused() {
+        let mut cube = Mesh::cube(1.0);
+        cube.selected_faces.insert(0);
+        for width in [0.5, 0.8, 5.0] {
+            let untouched = cube.positions.to_vec();
+            let error = bevel_selected(&mut cube, width).unwrap_err();
+            assert!(error.contains("up to 0.49 fits"), "{error}");
+            assert_eq!(cube.positions[..], untouched[..]);
+        }
+        bevel_selected(&mut cube, 0.49).unwrap();
+        assert!(signed_volume(&cube) < 1.0);
     }
 
     #[test]
