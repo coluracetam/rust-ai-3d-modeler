@@ -6445,10 +6445,9 @@ mod library_view_tests {
     /// with the save form open, filtered and searched.
     #[test]
     fn library_view_lays_out() {
-        let _guard = crate::library::TEST_ROOT.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("rust_modeler_library_view_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        unsafe { std::env::set_var("RUST_MODELER_LIBRARY", &root) };
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
 
         let mut scene = Scene::empty();
         scene.project_name = "Oak bookshelf".into();
@@ -6528,7 +6527,7 @@ mod library_view_tests {
 
         // The Projects screen and the action toast lay out with and without projects.
         let projects = root.join("projects");
-        unsafe { std::env::set_var("RUST_MODELER_PROJECTS", &projects) };
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &projects);
         let frame_projects = |scene: &Scene, state: &mut UiState| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
@@ -6576,7 +6575,6 @@ mod library_view_tests {
         let at = spot.position_for(&stool);
         let (_, max) = spot.bounds.unwrap();
         assert!(at.x - stool.size[0] * 0.5 > max.x && spot.picked.is_none());
-        unsafe { std::env::remove_var("RUST_MODELER_PROJECTS") };
         state.library.open = true;
 
         // A filter whose folder is gone falls back to everything.
@@ -6585,7 +6583,6 @@ mod library_view_tests {
         assert!(state.library.filter.is_none());
         assert!(state.library.open);
 
-        unsafe { std::env::remove_var("RUST_MODELER_LIBRARY") };
         let _ = std::fs::remove_dir_all(&root);
     }
 }

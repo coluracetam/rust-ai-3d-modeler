@@ -149,6 +149,28 @@ pub fn data_dir() -> PathBuf {
         .join("rust_modeler")
 }
 
+/// A folder set in the environment.
+#[cfg(not(test))]
+pub fn env_folder(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Tests share one environment and run side by side, so each sets folders for its own thread.
+#[cfg(test)]
+pub fn env_folder(key: &str) -> Option<PathBuf> {
+    TEST_FOLDERS.with_borrow(|folders| folders.get(key).cloned())
+}
+
+#[cfg(test)]
+pub fn set_test_folder(key: &'static str, folder: &Path) {
+    TEST_FOLDERS.with_borrow_mut(|folders| folders.insert(key, folder.to_path_buf()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOLDERS: std::cell::RefCell<std::collections::HashMap<&'static str, PathBuf>> = Default::default();
+}
+
 /// The scene being worked on, saved or not: written after every change and loaded on start.
 pub fn live_scene_path() -> PathBuf {
     data_dir().join("scene.json")
@@ -156,9 +178,7 @@ pub fn live_scene_path() -> PathBuf {
 
 /// Projects folder: `$RUST_MODELER_PROJECTS`, else `projects` in the app's data folder.
 pub fn projects_dir() -> PathBuf {
-    let dir = std::env::var_os("RUST_MODELER_PROJECTS")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    let dir = env_folder("RUST_MODELER_PROJECTS")
         .unwrap_or_else(|| data_dir().join("projects"));
     if dir.is_absolute() {
         dir
@@ -396,12 +416,11 @@ mod tests {
     fn switching_projects_saves_the_one_being_left() {
         use crate::ipc::{IpcRequest, execute_ipc_command};
         use serde_json::json;
-        let _guard = crate::library::TEST_ROOT.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("rust_modeler_switch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        unsafe { std::env::set_var("RUST_MODELER_PROJECTS", &dir) };
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
         let library = dir.join("library");
-        unsafe { std::env::set_var("RUST_MODELER_LIBRARY", &library) };
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &library);
 
         let mut scene = Scene::empty();
         scene.project_name = "Castle".into();
@@ -465,12 +484,12 @@ mod tests {
         assert_eq!(scene.project_path.as_deref(), castle.to_str());
         let bad_folder = dir.join("not-a-folder");
         fs::write(&bad_folder, "keep me").unwrap();
-        unsafe { std::env::set_var("RUST_MODELER_PROJECTS", &bad_folder) };
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &bad_folder);
         let failed = run(&mut scene, "new_project", json!({ "asset": saved_asset.data["asset"], "save": true, "save_current": true }));
         assert!(!failed.ok);
         assert_eq!(scene.project_path.as_deref(), castle.to_str());
         assert_eq!(scene.objects[0].name, "Tower/Roof");
-        unsafe { std::env::set_var("RUST_MODELER_PROJECTS", &dir) };
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
 
         let again = run(&mut scene, "new_project", json!({ "asset": saved_asset.data["asset"], "save": true, "save_current": true }));
         assert!(again.ok, "{}", again.message);
@@ -487,8 +506,6 @@ mod tests {
         assert!(plain.ok && scene.project_path.is_none());
         assert_eq!(list_projects(&dir).len(), 3);
 
-        unsafe { std::env::remove_var("RUST_MODELER_PROJECTS") };
-        unsafe { std::env::remove_var("RUST_MODELER_LIBRARY") };
         let _ = fs::remove_dir_all(&dir);
     }
 
