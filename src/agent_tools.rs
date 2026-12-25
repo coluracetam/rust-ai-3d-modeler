@@ -25,6 +25,21 @@ pub const GEOMETRY: &[&str] = &[
     "paint_faces",
     "set_texture",
 ];
+/// `edit_mesh` operations with lengths or angles. They run on the part at the size it has in the
+/// scene, so a cube stretched into a board is edited like a real board.
+pub const REAL_SIZE_OPS: &[&str] = &[
+    "extrude",
+    "extrude_faces",
+    "inset",
+    "inset_faces",
+    "bevel",
+    "chamfer",
+    "translate_selected",
+    "rotate_selected",
+    "weld",
+    "merge_vertices",
+    "decimate",
+];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
     "add_mesh",
@@ -335,7 +350,7 @@ fn object_report(obj: &SceneObject) -> Value {
         "degenerate_faces": r.degenerate_faces,
         "inconsistent_winding_edges": r.inconsistent_edges,
         "connected_pieces": r.components,
-        "signed_volume": r.signed_volume,
+        "signed_volume": r.signed_volume * obj.transform.scale.element_product().abs(),
         "issues": issues,
     })
 }
@@ -492,6 +507,9 @@ pub fn dispatch(
             let obj = &scene.objects[idx];
             let model = obj.transform.matrix();
             let normal_mat = model.inverse().transpose();
+            let world_area = |fi: usize| {
+                normal_mat.transform_vector3(obj.mesh.face_area_vector(fi)).length() * model.determinant().abs()
+            };
             let explicit: Option<Vec<usize>> = args.get("faces").and_then(|v| v.as_array()).map(|a| {
                 a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect()
             });
@@ -519,7 +537,7 @@ pub fn dispatch(
             let total = faces.len();
             let limit = usize_arg(args, "max_faces", 60).min(2000);
             let offset = usize_arg(args, "offset", 0);
-            let area: f32 = faces.iter().map(|&f| obj.mesh.face_area(f)).sum();
+            let area: f32 = faces.iter().map(|&f| world_area(f)).sum();
             let bounds = faces_world_bounds(obj, faces.iter().copied());
             let listed: Vec<Value> = faces
                 .iter()
@@ -530,7 +548,7 @@ pub fn dispatch(
                         "index": fi,
                         "center": round3(model.transform_point3(obj.mesh.face_center(fi))),
                         "normal": round3(normal_mat.transform_vector3(obj.mesh.face_normal(fi)).normalize_or_zero()),
-                        "area": obj.mesh.face_area(fi),
+                        "area": world_area(fi),
                         "corners": obj.mesh.faces[fi].len(),
                     });
                     if bool_arg(args, "include_vertices", false) {
@@ -815,13 +833,12 @@ pub fn dispatch(
                     .compute_smart_surface(tri!(need_seed(seed, count)), f32_arg(args, "crease_deg", 32.0)),
                 "normal" => {
                     let n = parse_vec3(&args["normal"], Vec3::Y).normalize_or_zero();
-                    let local = if world {
-                        obj.transform.inverse_matrix().transform_vector3(n).normalize_or_zero()
-                    } else {
-                        n
+                    let to_space = if world { model.inverse().transpose() } else { Mat4::IDENTITY };
+                    let facing = |f: usize| {
+                        to_space.transform_vector3(obj.mesh.face_normal(f)).normalize_or_zero().dot(n)
                     };
                     let min_dot = f32_arg(args, "min_dot", 0.65);
-                    (0..count).filter(|&f| obj.mesh.face_normal(f).dot(local) >= min_dot).collect()
+                    (0..count).filter(|&f| facing(f) >= min_dot).collect()
                 }
                 "similar" => {
                     if obj.mesh.selected_faces.is_empty() {
@@ -1008,7 +1025,10 @@ pub fn dispatch(
             if !bool_arg(args, "selected_only", true) {
                 obj.mesh.selected_faces.clear();
             }
+            let scale = obj.transform.scale.abs();
+            crate::modeling::stretch(&mut obj.mesh, scale);
             let moved = tri!(ops::deform(&mut obj.mesh, axis, kind));
+            crate::modeling::stretch(&mut obj.mesh, scale.recip());
             let b = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             IpcResponse::success(
                 format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
