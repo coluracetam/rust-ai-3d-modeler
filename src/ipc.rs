@@ -1447,7 +1447,12 @@ fn dispatch(
                 obj.mesh.bump_version();
             } else if !args["select_faces_by_normal"].is_null() {
                 let target_n =
-                    parse_vec3(&args["select_faces_by_normal"], Vec3::Y).normalize_or_zero();
+                    parse_vec3(&args["select_faces_by_normal"], Vec3::ZERO).normalize_or_zero();
+                if target_n == Vec3::ZERO {
+                    return IpcResponse::error(
+                        "select_faces_by_normal must be a non-zero [x, y, z] vector",
+                    );
+                }
                 let min_dot = args.get("min_dot").and_then(|v| v.as_f64()).unwrap_or(0.65) as f32;
                 obj.mesh.selected_faces.clear();
                 for fi in 0..obj.mesh.faces.len() {
@@ -1506,16 +1511,31 @@ fn dispatch(
                     obj.voxel_grid = None;
                 }
                 "translate_selected" => {
+                    if obj.mesh.selected_faces.is_empty() {
+                        return IpcResponse::error(
+                            "No faces selected to translate. Pass `select_faces` or `select_faces_by_normal`.",
+                        );
+                    }
                     let delta = parse_vec3(&args["delta"], Vec3::ZERO);
                     obj.mesh.translate_selected(delta, EditElementMode::Face);
                     obj.voxel_grid = None;
                 }
                 "scale_selected" => {
+                    if obj.mesh.selected_faces.is_empty() {
+                        return IpcResponse::error(
+                            "No faces selected to scale. Pass `select_faces` or `select_faces_by_normal`.",
+                        );
+                    }
                     let scale = parse_vec3(&args["scale"], Vec3::ONE);
                     obj.mesh.scale_selected(scale, EditElementMode::Face);
                     obj.voxel_grid = None;
                 }
                 "rotate_selected" => {
+                    if obj.mesh.selected_faces.is_empty() {
+                        return IpcResponse::error(
+                            "No faces selected to rotate. Pass `select_faces` or `select_faces_by_normal`.",
+                        );
+                    }
                     let deg = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
                     let q = Quat::from_euler(
                         glam::EulerRot::XYZ,
@@ -1527,6 +1547,11 @@ fn dispatch(
                     obj.voxel_grid = None;
                 }
                 "delete_selected" => {
+                    if obj.mesh.selected_faces.is_empty() {
+                        return IpcResponse::error(
+                            "No faces selected to delete. Pass `select_faces` or `select_faces_by_normal`.",
+                        );
+                    }
                     obj.mesh.delete_selected(EditElementMode::Face);
                     obj.voxel_grid = None;
                 }

@@ -1187,3 +1187,45 @@ fn imported_models_keep_their_parts() {
     assert_eq!(h.scene.objects.len(), count);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn edit_mesh_keeps_painted_parts_watertight_compacts_deletes_and_guards_empty_normal_matches() {
+    let mut e = Editor::new();
+    let id = e.scene.objects[0].id;
+
+    // Painting the top face splits its corners; scaling/translating it must still stay watertight.
+    assert!(e.call("paint_faces", json!({"object_id": id, "faces": [4], "color": [0.9, 0.2, 0.2]})).ok);
+    assert!(e.call("edit_mesh", json!({"object_id": id, "operation": "scale_selected", "select_faces": [4], "scale": [0.5, 1.0, 0.5]})).ok);
+    assert!(e.call("edit_mesh", json!({"object_id": id, "operation": "translate_selected", "select_faces": [4], "delta": [0, 0.5, 0]})).ok);
+    let check = e.call("check_mesh", json!({"object_id": id}));
+    assert!(check.ok && check.data["parts"][0]["watertight"] == true, "{}", check.data);
+
+    // Zero or unmatched select_faces_by_normal fails cleanly instead of succeeding as a no-op.
+    let zero_n = e.call("edit_mesh", json!({"object_id": id, "operation": "translate_selected", "select_faces_by_normal": [0, 0, 0], "delta": [0, 1, 0]}));
+    assert!(!zero_n.ok && zero_n.message.contains("non-zero"), "{}", zero_n.message);
+    let no_match = e.call("edit_mesh", json!({"object_id": id, "operation": "delete_selected", "select_faces_by_normal": [1, 1, 1], "min_dot": 0.999}));
+    assert!(!no_match.ok && no_match.message.contains("No faces selected"), "{}", no_match.message);
+
+    // Bridging touching faces on a cube is rejected instead of making collapsed quads.
+    let touch = e.call("edit_mesh", json!({"object_id": id, "operation": "bridge", "select_faces": [0, 4]}));
+    assert!(!touch.ok && touch.message.contains("share a corner"), "{}", touch.message);
+
+    // Insetting opposite faces then bridging them produces a watertight tunnel.
+    let mut e2 = Editor::new();
+    let id2 = e2.scene.objects[0].id;
+    assert!(e2.call("edit_mesh", json!({"object_id": id2, "operation": "inset", "select_faces": [4, 5], "inset_factor": 0.4})).ok);
+    assert!(e2.call("edit_mesh", json!({"object_id": id2, "operation": "bridge", "select_faces": [4, 5]})).ok);
+    let tunnel = e2.call("check_mesh", json!({"object_id": id2}));
+    assert!(tunnel.ok && tunnel.data["parts"][0]["watertight"] == true, "{}", tunnel.data);
+
+    // Deleting extruded top faces shrinks world bounds instead of keeping orphaned vertices.
+    assert!(e2.call("edit_mesh", json!({"object_id": id2, "operation": "extrude", "select_faces_by_normal": [0, 1, 0], "distance": 3.0})).ok);
+    let info_tall = e2.call("get_scene_info", json!({}));
+    assert!(info_tall.data["objects"][0]["world_bounds_max"][1].as_f64().unwrap() > 3.5);
+    let top_faces: Vec<usize> = (0..e2.scene.objects[0].mesh.faces.len())
+        .filter(|&fi| e2.scene.objects[0].mesh.face_center(fi).y > 1.05)
+        .collect();
+    assert!(e2.call("edit_mesh", json!({"object_id": id2, "operation": "delete_selected", "select_faces": top_faces})).ok);
+    let info_short = e2.call("get_scene_info", json!({}));
+    assert!(info_short.data["objects"][0]["world_bounds_max"][1].as_f64().unwrap() < 1.05, "{}", info_short.data);
+}

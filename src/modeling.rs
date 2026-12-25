@@ -117,11 +117,12 @@ fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
             *vertex_normal.entry(u).or_default() += n;
         }
     }
-    let boundary: Vec<(usize, usize)> = directed
+    let mut boundary: Vec<(usize, usize)> = directed
         .iter()
         .copied()
         .filter(|&(u, v)| !directed.contains(&(v, u)))
         .collect();
+    boundary.sort_unstable();
     if boundary.is_empty() {
         return Err("The selection has no open border to bevel; select a region, not a whole closed part".into());
     }
