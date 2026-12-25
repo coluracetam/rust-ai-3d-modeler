@@ -1360,4 +1360,31 @@ mod tests {
         assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
         assert!(crate::project::live_scene_path().starts_with(&data));
     }
+
+    /// Checked-in MCP configs must stay portable across machines and invoke `scripts/mcp.sh`.
+    #[test]
+    fn mcp_configs_point_to_the_launcher_script() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let launcher = root.join("scripts/mcp.sh").canonicalize().unwrap();
+        let plugin_root = root.join(".agents/plugins/rust-modeler-mcp");
+
+        for (rel, expand_plugin_root) in [
+            (".mcp.json", false),
+            (".agents/plugins/rust-modeler-mcp/mcp_config.json", true),
+        ] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            assert!(!text.contains("/home/") && !text.contains("/Users/"), "{rel} contains a machine-specific path");
+            let config: Value = serde_json::from_str(&text).unwrap();
+            let server = &config["mcpServers"]["rust-modeler"];
+            assert_eq!(server["command"], "sh", "{rel} should launch through sh");
+            let arg = server["args"][0].as_str().unwrap();
+            let resolved = if expand_plugin_root {
+                assert!(arg.starts_with("${PLUGIN_ROOT}/"), "{rel} should resolve relative to ${{PLUGIN_ROOT}}");
+                std::path::PathBuf::from(arg.replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy()))
+            } else {
+                root.join(arg)
+            };
+            assert_eq!(resolved.canonicalize().unwrap(), launcher, "{rel} does not point to scripts/mcp.sh");
+        }
+    }
 }
