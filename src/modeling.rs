@@ -929,11 +929,7 @@ pub fn boolean(
                     append(&mut joined, &placed);
                     Ok(joined)
                 }
-                BooleanOp::Subtract => {
-                    let mut kept = target.clone();
-                    kept.selected_faces.clear();
-                    Ok(kept)
-                }
+                BooleanOp::Subtract => Err(NOTHING_TO_CUT.into()),
                 BooleanOp::Intersect => {
                     Err("The parts do not overlap, so their intersection is empty".into())
                 }
@@ -947,6 +943,7 @@ pub fn boolean(
     if a.is_empty() || b.is_empty() {
         return Err("Both parts need faces for a boolean".into());
     }
+    let (whole, cutter) = (extent(&a), extent(&b));
     // BSP recursion depth grows with polygon count; give it a large stack.
     let polys = std::thread::Builder::new()
         .stack_size(512 << 20)
@@ -956,6 +953,16 @@ pub fn boolean(
         .map_err(|_| "Boolean failed".to_string())?;
     if polys.is_empty() {
         return Err("The boolean produced no geometry (the parts may not overlap as expected)".into());
+    }
+    if op == BooleanOp::Subtract {
+        let left = extent(&polys);
+        // Measured against the tool, so a small hole in a large part counts.
+        let same = |before: f64, after: f64, tool: f64| {
+            (before - after).abs() <= (1e-6 * tool.abs()).max(1e-13 * before.abs())
+        };
+        if same(whole.0, left.0, cutter.0) && same(whole.1, left.1, cutter.1) {
+            return Err(NOTHING_TO_CUT.into());
+        }
     }
     let solids = || {
         [(target, target_to_solver), (tool, to_solver * tool_m.as_dmat4())].iter().all(|&(mesh, m)| {
@@ -969,6 +976,20 @@ pub fn boolean(
     }
     mesh.recalculate_normals();
     Ok(mesh)
+}
+
+const NOTHING_TO_CUT: &str =
+    "The tool part does not reach into the target, so there is nothing to cut. measure tells how far apart they are";
+
+/// The volume inside the polygons and the area they cover. A cut changes at least one of them.
+fn extent(polys: &[Poly]) -> (f64, f64) {
+    let triangles = polys.iter().flat_map(|poly| {
+        let at = |i: usize| poly.verts[i].pos;
+        (1..poly.verts.len().max(2) - 1).map(move |i| (at(0), at(i), at(i + 1)))
+    });
+    triangles.fold((0.0, 0.0), |(volume, area), (a, b, c)| {
+        (volume + a.dot(b.cross(c)) / 6.0, area + (b - a).cross(c - a).length() * 0.5)
+    })
 }
 
 /// One polygon while its seams are being closed: corners as indices into the welded points.
@@ -1572,9 +1593,9 @@ mod tests {
         let moved = Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0));
         let joined = boolean(&a, moved, &a, far, BooleanOp::Union, [1.0; 3]).unwrap();
         assert!(joined.positions.iter().any(|p| (p.y + 5.5).abs() < 1e-4));
-        let kept = boolean(&a, Mat4::IDENTITY, &a, far, BooleanOp::Subtract, [1.0; 3]).unwrap();
-        assert_eq!(kept.faces.len(), a.faces.len());
-        assert!(boolean(&a, Mat4::IDENTITY, &a, far, BooleanOp::Intersect, [1.0; 3]).is_err());
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            assert!(boolean(&a, Mat4::IDENTITY, &a, far, op, [1.0; 3]).is_err());
+        }
     }
 
     #[test]

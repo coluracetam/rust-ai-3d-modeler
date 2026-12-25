@@ -35,6 +35,7 @@ mod tool_check;
 #[cfg(test)]
 mod coat_tests;
 pub mod ui;
+mod tool_effect;
 mod viewport_input;
 pub mod voxel;
 
