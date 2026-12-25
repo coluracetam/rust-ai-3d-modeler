@@ -99,8 +99,11 @@ impl Studio {
 
     /// A tool call by the agent, which also shows up as agent activity.
     pub fn agent(&mut self, tool: &str, args: Value) -> Value {
-        self.state.last_agent_activity = Some(std::time::Instant::now());
+        let call = self.state.agent.begin(tool, &args, &self.scene);
         let response = self.run(&IpcRequest { tool: tool.into(), args });
+        if let Some(call) = call {
+            self.state.agent.end(call, response.ok, &response.message);
+        }
         assert!(response.ok, "{tool}: {}", response.message);
         response.data
     }
@@ -383,4 +386,65 @@ fn ui_preview_small_window() {
     s.save(&dir.join("1-list.png"));
     s.click("Review changes");
     s.save(&dir.join("2-review.png"));
+}
+
+/// Every way the window tells what the agent is doing.
+#[test]
+#[ignore = "writes pictures of the agent at work to UI_PREVIEW"]
+fn ui_preview_agent() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder")).join("agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = reading_corner();
+    for (part, text) in [("Lamp", "Make this a real lamp with a shade."), ("Table/Top", "Round the corners of the table top.")] {
+        scene.selected_object = scene.objects.iter().position(|o| o.name == part);
+        let _ = scene.add_comment_for_selection(text, 0.3);
+    }
+    scene.clear_all_selections();
+    let ids: Vec<u64> = scene.comments.iter().map(|c| c.id).collect();
+    let mut s = Studio::new(scene, 1440.0, 900.0, 2.0);
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    let mut n = 0;
+    let mut shot = |s: &mut Studio, name: &str| {
+        n += 1;
+        s.settle();
+        s.save(&dir.join(format!("{n:02}-{name}.png")));
+    };
+    let pause = std::time::Duration::from_millis(1600);
+    shot(&mut s, "nobody");
+    let _ = s.state.agent.begin("get_feedback_state", &json!({}), &s.scene);
+    shot(&mut s, "listening");
+    s.agent("get_comments", json!({}));
+    shot(&mut s, "reading");
+    std::thread::sleep(pause);
+    shot(&mut s, "thinking");
+    s.agent("select_comment_region", json!({"comment_id": ids[0]}));
+    s.agent("query_geometry", json!({}));
+    let revision = s.agent("begin_revision", json!({"label": "A real lamp", "comment_ids": [ids[0]]}))["revision_id"].clone();
+    s.agent("clear_selection", json!({}));
+    s.agent("report_progress", json!({"text": "Drawing the lampshade", "comment_id": ids[0], "step": 2, "steps": 3}));
+    std::thread::sleep(pause);
+    shot(&mut s, "says-what");
+    s.agent("transform_object", json!({"name": "Lamp", "scale": [0.4, 1.0, 0.4]}));
+    s.agent("add_primitive", json!({"shape": "cylinder", "name": "Lamp/Shade", "scale": [0.16, 0.1, 0.16], "position": [1.1, 1.25, 0.1]}));
+    shot(&mut s, "building");
+    // A long operation runs, after a step that did not work.
+    let boolean = json!({"object_id": s.scene.objects[0].id, "operation": "subtract"});
+    let failed = s.state.agent.begin("boolean", &boolean, &s.scene).unwrap();
+    s.state.agent.end(failed, false, "The parts do not touch");
+    let remesh = s.state.agent.begin("voxel_remesh", &json!({"name": "Lamp/Shade"}), &s.scene).unwrap();
+    let started = std::time::Instant::now() - std::time::Duration::from_secs(4);
+    s.state.busy_operation = Some(BusyOperation { name: "voxel remesh".into(), started, can_cancel: true });
+    shot(&mut s, "long-operation");
+    s.state.busy_operation = None;
+    s.state.agent.end(remesh, true, "");
+    s.state.agent.pretend_silence(std::time::Duration::from_secs(250));
+    shot(&mut s, "silent");
+    s.agent("finish_revision", json!({"revision_id": revision, "summary": "A foot, a stem and a shade."}));
+    shot(&mut s, "waits-for-review");
+    s.agent("accept_revision", json!({"revision_id": revision}));
+    s.agent("update_comment", json!({"comment_id": ids[1], "reply": "All four corners, or only the front ones?"}));
+    let _ = s.state.agent.begin("get_feedback_state", &json!({}), &s.scene);
+    shot(&mut s, "asks");
+    panel_strips(&dir, 2.0, 432.0);
 }

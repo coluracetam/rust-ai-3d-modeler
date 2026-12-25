@@ -414,7 +414,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
         receiver,
         reply,
         tool: "voxel_remesh".into(),
-        started: std::time::Instant::now(),
+        call: None,
         before: workspace(&app.scene),
     });
     assert!(app.cancel_operation().ok);
@@ -471,7 +471,7 @@ fn background_export_keeps_inspection_changes() {
         receiver,
         reply,
         tool: "export_model".into(),
-        started: std::time::Instant::now(),
+        call: None,
         before: workspace(&app.scene),
     });
     app.scene.objects[0].mesh.selected_faces.insert(0);

@@ -289,7 +289,7 @@ pub fn is_geometry_tool(tool: &str) -> bool {
 /// when a different project replaces the scene.
 pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.toast = None;
-    ui_state.agent_read = None;
+    ui_state.agent.forget_comments();
     ui_state.frame_changes = None;
     ui_state.hover_preview_faces.clear();
     ui_state.hover_preview_obj_id = None;
@@ -325,6 +325,7 @@ pub fn is_read_only(tool: &str) -> bool {
             | "export_model"
             | "wait_for_feedback"
             | "list_projects"
+            | "report_progress"
     ) || crate::agent_tools::READ_ONLY.contains(&tool)
         || crate::library::READ_ONLY.contains(&tool)
 }
@@ -340,7 +341,6 @@ pub fn execute_ipc_command(
     show_wireframe: &mut bool,
     show_grid: &mut bool,
 ) -> IpcResponse {
-    let start = std::time::Instant::now();
     // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
     let before = (is_geometry_tool(&req.tool) || req.tool == "batch")
         .then(|| (scene.clone(), history.clone()));
@@ -371,15 +371,6 @@ pub fn execute_ipc_command(
     if !is_read_only(&req.tool) {
         // Some commands replace meshes or edit them without bumping their versions.
         ui_state.target_sections = None;
-        ui_state.activity.push(format!(
-            "{} · {} · {:.2}s",
-            req.tool,
-            if response.ok { "Done" } else { "Failed" },
-            start.elapsed().as_secs_f32()
-        ));
-        if ui_state.activity.len() > 24 {
-            ui_state.activity.remove(0);
-        }
         if response.ok {
             ui_state.scene_dirty_for_disk = true;
             ui_state.last_error = None;
@@ -752,6 +743,23 @@ fn dispatch(
             let revisions: Vec<_> = scene.revisions.iter().map(|r| json!({"id":r.id,"label":r.label,"comment_id":r.comment_id,"comment_ids":r.comment_ids().collect::<Vec<_>>(),"status":r.status,"summary":r.summary,"screenshots":r.screenshots,"changed_objects":scene.changed_objects(r.id)})).collect();
             IpcResponse::success("Revision history", json!({"revisions":revisions}))
         }
+        // `AgentActivity` shows it; here it is only checked.
+        "report_progress" => {
+            if args["text"].as_str().is_none_or(|t| t.trim().is_empty()) {
+                return IpcResponse::error("Say in `text` what you are doing now");
+            }
+            if let Some(id) = args["comment_id"].as_u64()
+                && !scene.comments.iter().any(|c| c.id == id)
+            {
+                return IpcResponse::error(format!("There is no comment {id}"));
+            }
+            match (args["step"].as_u64(), args["steps"].as_u64()) {
+                (None, None) => {}
+                (Some(step), Some(steps)) if (1..=steps).contains(&step) => {}
+                _ => return IpcResponse::error("`step` counts from 1 up to `steps`; give both or neither"),
+            }
+            IpcResponse::success("Shown to the user if the window is open", json!({}))
+        }
         "update_comment" => {
             let id = args.get("comment_id").and_then(|v| v.as_u64()).unwrap_or(0);
             if args.get("status").is_some() && scene.pending_revision_for(id).is_some() {
@@ -816,7 +824,7 @@ fn dispatch(
             history.record("MCP: Clear Scene", scene);
             scene.objects.clear();
             scene.selected_object = None;
-            ui_state.status_message = "MCP cleared scene".to_string();
+            ui_state.status_message = "Cleared the scene".to_string();
             IpcResponse::success("Cleared all objects from scene", json!({}))
         }
 
@@ -915,7 +923,7 @@ fn dispatch(
                 obj.transform.scale = scale;
                 let id = obj.id;
                 let name = obj.name.clone();
-                ui_state.status_message = format!("MCP added '{name}' (ID {id})");
+                ui_state.status_message = format!("Added '{name}'");
                 IpcResponse::success(
                     format!("Added {shape} '{name}' with object_id={id}"),
                     json!({ "object_id": id, "index": idx, "name": name }),
@@ -1200,7 +1208,7 @@ fn dispatch(
                 "rotation_deg": obj.transform.rotation_deg.to_array(),
                 "scale": obj.transform.scale.to_array(),
             });
-            ui_state.status_message = format!("MCP transformed '{}'", obj.name);
+            ui_state.status_message = format!("Moved or resized '{}'", obj.name);
             IpcResponse::success(format!("Updated transform for '{}'", obj.name), data)
         }
 
@@ -1284,7 +1292,7 @@ fn dispatch(
             }
 
             obj.mesh.bump_version();
-            ui_state.status_message = format!("MCP textured '{}'", obj.name);
+            ui_state.status_message = format!("Changed the look of '{}'", obj.name);
 
             IpcResponse::success(
                 format!("Updated material & texturing for '{}'", obj.name),
@@ -1547,7 +1555,7 @@ fn dispatch(
             if let Some(scale) = stretch {
                 crate::modeling::stretch(&mut obj.mesh, scale.recip());
             }
-            ui_state.status_message = format!("MCP mesh edit '{op}' on '{}'", obj.name);
+            ui_state.status_message = format!("Edited '{}' ({op})", obj.name);
             IpcResponse::success(
                 if op_detail.is_empty() {
                     format!("Executed mesh edit '{op}' on '{}'", obj.name)
@@ -1666,7 +1674,7 @@ fn dispatch(
             obj.mesh = mesh;
             obj.voxel_grid = None;
 
-            ui_state.status_message = format!("MCP sculpted '{}' with {:?}", obj.name, brush);
+            ui_state.status_message = format!("Sculpted '{}' with {:?}", obj.name, brush);
             IpcResponse::success(
                 format!("Applied {:?} sculpt stroke on '{}'", brush, obj.name),
                 json!({
@@ -1767,7 +1775,7 @@ fn dispatch(
                 );
             }
 
-            ui_state.status_message = format!("MCP applied voxel {:?} to '{}'", op, obj.name);
+            ui_state.status_message = format!("Applied voxel {:?} to '{}'", op, obj.name);
             IpcResponse::success(
                 format!("Applied voxel {:?} to '{}'", op, obj.name),
                 json!({
@@ -1807,7 +1815,7 @@ fn dispatch(
             // The steps of the grid are not edges of the shape.
             obj.sharp_angle = 180.0;
 
-            ui_state.status_message = format!("MCP voxel-remeshed '{}' at {}³", obj.name, res);
+            ui_state.status_message = format!("Rebuilt '{}' from voxels at {}³", obj.name, res);
             IpcResponse::success(
                 format!("Voxel-remeshed '{}' at resolution {}", obj.name, res),
                 json!({
@@ -1896,7 +1904,7 @@ fn dispatch(
                 return IpcResponse::error("The action is no longer the latest undo step");
             }
             if let Some(lbl) = history.undo(scene) {
-                ui_state.status_message = format!("MCP Undid: {lbl}");
+                ui_state.status_message = format!("Undid: {lbl}");
                 IpcResponse::success(format!("Undid action: {lbl}"), json!({ "undone": lbl }))
             } else {
                 IpcResponse::error("Nothing to undo")
@@ -1905,7 +1913,7 @@ fn dispatch(
 
         "redo" => {
             if let Some(lbl) = history.redo(scene) {
-                ui_state.status_message = format!("MCP Redid: {lbl}");
+                ui_state.status_message = format!("Redid: {lbl}");
                 IpcResponse::success(format!("Redid action: {lbl}"), json!({ "redone": lbl }))
             } else {
                 IpcResponse::error("Nothing to redo")
@@ -2192,7 +2200,7 @@ fn dispatch(
         }
 
         "get_comments" => {
-            ui_state.agent_read = Some(scene.feedback_batch);
+            ui_state.agent.read_comments(scene);
             let include_resolved = args
                 .get("include_resolved")
                 .and_then(|v| v.as_bool())

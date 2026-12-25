@@ -1,5 +1,6 @@
 #![recursion_limit = "512"]
 
+mod agent_activity;
 mod agent_tools;
 mod autosave;
 mod bake;
@@ -98,8 +99,9 @@ struct BackgroundOperation {
     receiver: mpsc::Receiver<BackgroundResult>,
     reply: mpsc::Sender<IpcResponse>,
     tool: String,
-    started: std::time::Instant,
     before: Workspace,
+    /// Set when an agent asked for this, not the user.
+    call: Option<agent_activity::Call>,
 }
 
 impl BackgroundOperation {
@@ -156,8 +158,8 @@ impl BackgroundOperation {
             receiver,
             reply: reply_tx,
             tool,
-            started,
             before,
+            call: None,
         }
     }
 }
@@ -194,6 +196,8 @@ pub struct ModelerApp {
     repaint_at: Option<std::time::Instant>,
     /// Frames still to draw after input or a command, see `FOLLOW_UP_FRAMES`.
     follow_ups: u8,
+    /// What the title bar shows now.
+    title: String,
 }
 
 /// Frames drawn after the one that handles an input or a command. The interface is laid out from
@@ -247,6 +251,7 @@ impl ModelerApp {
             saver: autosave::SceneSaver::default(),
             repaint_at: None,
             follow_ups: 0,
+            title: String::new(),
         }
     }
 }
@@ -258,6 +263,9 @@ impl ModelerApp {
             return IpcResponse::error("Wait for the export to finish");
         }
         if let Some(operation) = self.background.take() {
+            if let Some(call) = operation.call {
+                self.ui_state.agent.end(call, false, "Cancelled");
+            }
             let _ = operation
                 .reply
                 .send(IpcResponse::error("Operation cancelled; result discarded"));
@@ -266,6 +274,12 @@ impl ModelerApp {
             IpcResponse::success("Operation cancelled", serde_json::json!({}))
         } else {
             IpcResponse::error("No operation is running")
+        }
+    }
+
+    fn agent_answered(&mut self, call: Option<agent_activity::Call>, response: &IpcResponse) {
+        if let Some(call) = call {
+            self.ui_state.agent.end(call, response.ok, &response.message);
         }
     }
 
@@ -310,14 +324,8 @@ impl ModelerApp {
             ui::update_pending_anchor_from_selection(&mut self.scene);
             self.saver.request();
         }
-        self.ui_state.activity.push(format!(
-            "{} · {} · {:.2}s",
-            operation.tool,
-            if result.response.ok { "Done" } else { "Failed" },
-            operation.started.elapsed().as_secs_f32()
-        ));
-        if self.ui_state.activity.len() > 24 {
-            self.ui_state.activity.remove(0);
+        if let Some(call) = operation.call {
+            self.ui_state.agent.end(call, result.response.ok, &result.response.message);
         }
         self.ui_state.status_message = result.response.message.clone();
         if !result.response.ok {
@@ -1096,21 +1104,17 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             event_loop.exit();
             return;
         }
-        if event.request.tool == "get_feedback_state" {
-            // An agent is listening for feedback; not an edit worth logging.
-            self.ui_state.agent_listening = Some(std::time::Instant::now());
-        } else {
-            self.ui_state.last_agent_activity = Some(std::time::Instant::now());
-        }
+        let call = self.ui_state.agent.begin(&event.request.tool, &event.request.args, &self.scene);
         if event.request.tool == "cancel_operation" {
             let response = self.cancel_operation();
+            self.agent_answered(call, &response);
             let _ = event.reply_tx.send(response);
             return;
         }
         if self.background.is_some() && !ipc::allowed_during_operation(&event.request.tool) {
-            let _ = event.reply_tx.send(IpcResponse::error(
-                "Wait for the current operation to finish",
-            ));
+            let response = IpcResponse::error("Wait for the current operation to finish");
+            self.agent_answered(call, &response);
+            let _ = event.reply_tx.send(response);
             return;
         }
         if (matches!(
@@ -1134,14 +1138,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             || library::HEAVY.contains(&event.request.tool.as_str()))
             && self.background.is_none()
         {
-            self.background = Some(BackgroundOperation::start(
+            let mut operation = BackgroundOperation::start(
                 event,
                 &self.scene,
                 &self.camera,
                 &self.history,
                 &mut self.ui_state,
                 self.gpu.as_ref(),
-            ));
+            );
+            operation.call = call;
+            self.background = Some(operation);
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
             }
@@ -1173,6 +1179,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             &mut show_wire,
             &mut show_grid,
         );
+        self.agent_answered(call, &resp);
 
         if resp.ok && !ipc::is_read_only(&event.request.tool) {
             self.persist();
@@ -1336,8 +1343,18 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 gpu.window.request_redraw();
             }
         }
-        // Whatever is due first wakes the loop: a pending save or egui's next frame.
-        let next_wake = self.saver.next_wake().into_iter().chain(self.repaint_at).min();
+        // Not part of drawing: a window that is covered or minimized is not drawn, and that is
+        // when the task bar has to tell how far the agent is.
+        if let Some(gpu) = &self.gpu {
+            let title = ui::window_title(&self.scene, &self.ui_state);
+            if title != self.title {
+                gpu.window.set_title(&title);
+                self.title = title;
+            }
+        }
+        let title_check = ui::agent_changes_in(&self.scene, &self.ui_state).map(|d| std::time::Instant::now() + d);
+        // Whatever is due first wakes the loop: a pending save, egui's next frame or the title.
+        let next_wake = self.saver.next_wake().into_iter().chain(self.repaint_at).chain(title_check).min();
         let wait_until = |event_loop: &ActiveEventLoop, at: std::time::Instant| {
             let at = next_wake.map_or(at, |s| s.min(at));
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
@@ -1580,6 +1597,9 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     if request.tool == "cancel_operation" {
                         if self.background.as_ref().is_some_and(|op| !ipc::is_export(&op.tool)) {
                             let operation = self.background.take().unwrap();
+                            if let Some(call) = operation.call {
+                                self.ui_state.agent.end(call, false, "Cancelled by you");
+                            }
                             let _ = operation.reply.send(IpcResponse::error("Operation cancelled; result discarded"));
                             self.ui_state.busy_operation = None;
                             self.ui_state.status_message = "Operation cancelled · live geometry preserved".into();
