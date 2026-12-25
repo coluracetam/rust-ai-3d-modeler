@@ -945,7 +945,6 @@ fn dispatch(
             };
             let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(true);
             history.record("MCP: Mirror", scene);
-            let mirrored = crate::modeling::mirrored(&scene.objects[idx].mesh, axis);
             let mut reflection = Vec3::ONE;
             reflection[axis] = -1.0;
             let reflection = glam::Mat4::from_scale(reflection);
@@ -954,10 +953,13 @@ fn dispatch(
             let id = if merge {
                 let obj = &mut scene.objects[idx];
                 warnings.extend(missing_labels(obj.add_layers(labels)));
-                crate::modeling::append(&mut obj.mesh, &mirrored);
+                let selected = std::mem::take(&mut obj.mesh.selected_faces);
+                obj.mesh = crate::modeling::join_copies(&obj.mesh, &[glam::Mat4::IDENTITY, reflection]);
+                obj.mesh.selected_faces = selected;
                 obj.voxel_grid = None;
                 obj.id
             } else {
+                let mirrored = crate::modeling::mirrored(&scene.objects[idx].mesh, axis);
                 scene.selected_object = Some(idx);
                 let Some(new_idx) = scene.duplicate_selected() else {
                     return IpcResponse::error("Could not copy the object");
@@ -1005,13 +1007,17 @@ fn dispatch(
                 let base = scene.objects[idx].mesh.clone();
                 let stretch = glam::Mat4::from_scale(scene.objects[idx].transform.scale);
                 let unstretch = stretch.inverse();
-                let obj = &mut scene.objects[idx];
+                let mut transforms = Vec::with_capacity(count);
+                transforms.push(glam::Mat4::IDENTITY);
                 let mut m = glam::Mat4::IDENTITY;
                 for _ in 1..count {
                     m = step * m;
-                    let copy = crate::modeling::transformed(&base, unstretch * m * stretch);
-                    crate::modeling::append(&mut obj.mesh, &copy);
+                    transforms.push(unstretch * m * stretch);
                 }
+                let obj = &mut scene.objects[idx];
+                let selected = std::mem::take(&mut obj.mesh.selected_faces);
+                obj.mesh = crate::modeling::join_copies(&base, &transforms);
+                obj.mesh.selected_faces = selected;
                 obj.voxel_grid = None;
             } else {
                 // Copies follow the step along the source object's own axes.

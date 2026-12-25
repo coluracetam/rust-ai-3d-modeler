@@ -200,14 +200,22 @@ pub fn import_file(path: &Path) -> Result<Import, String> {
 
 /// All parts as one, with their colours on its vertices.
 pub fn join(parts: &[SceneObject]) -> SceneObject {
-    let mut mesh = Mesh::new(Vec::new(), Vec::new());
+    let verts: usize = parts.iter().map(|p| p.mesh.positions.len()).sum();
+    let faces: usize = parts.iter().map(|p| p.mesh.faces.len()).sum();
+    let mut positions = Vec::with_capacity(verts);
+    let mut colors = Vec::with_capacity(verts);
+    let mut out_faces = Vec::with_capacity(faces);
     for part in parts {
-        let mut placed = crate::modeling::transformed(&part.mesh, part.transform.matrix());
-        for color in placed.colors.iter_mut() {
-            *color = [0, 1, 2].map(|k| color[k] * part.color[k]);
-        }
-        crate::modeling::append(&mut mesh, &placed);
+        crate::modeling::join_transformed_into(
+            &mut positions,
+            &mut colors,
+            &mut out_faces,
+            &part.mesh,
+            part.transform.matrix(),
+            Some(part.color),
+        );
     }
+    let mesh = crate::modeling::mesh_from_parts(positions, colors, out_faces);
     SceneObject::new_mesh(0, "", mesh, [1.0; 3])
 }
 
