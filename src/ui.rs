@@ -2913,11 +2913,7 @@ fn library_export_form(
 
 /// `~/game` -> `/home/me/game`.
 fn expand_home(path: &str) -> String {
-    let path = path.trim();
-    match (path.strip_prefix('~'), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-        _ => path.to_string(),
-    }
+    crate::project::expand_home(path)
 }
 
 fn library_asset_tip(ui: &mut egui::Ui, asset: &crate::library::AssetInfo) {
