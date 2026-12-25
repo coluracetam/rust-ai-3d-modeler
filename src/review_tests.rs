@@ -1098,3 +1098,35 @@ fn voxel_tools_keep_the_part_they_are_used_on() {
     h.call("undo", json!({}));
     assert!(h.scene.objects.iter().all(|o| o.id != sheet), "undo should remove the sheet");
 }
+
+/// `.obj` and `.stl` once held the whole scene, whatever parts and scale were asked for, and any
+/// other ending was filled with `.obj` text.
+#[test]
+fn every_export_format_writes_the_parts_that_were_asked_for() {
+    let mut h = Editor::new();
+    h.scene = Scene::empty();
+    for (name, x) in [("Chair/Seat", 0.0), ("Chair/Leg", 4.0), ("Lamp", 8.0)] {
+        assert!(h.call("add_primitive", json!({"shape": "cube", "size": 1.0, "name": name, "position": [x, 0, 0]})).ok);
+    }
+    let folder = std::env::temp_dir().join(format!("rust_modeler_formats_{}", std::process::id()));
+    for ext in ["glb", "obj", "stl"] {
+        let path = folder.join(format!("part.{ext}"));
+        let done = h.call("export_model", json!({"path": path, "names": ["Lamp"], "scale": 3.0}));
+        assert!(done.ok, "{}", done.message);
+        assert_eq!((&done.data["parts"], &done.data["triangles"]), (&json!(1), &json!(12)), "{ext}");
+        assert_eq!(done.data["size"], json!([3.0, 3.0, 3.0]), "{ext}");
+        let done = h.call("export_model", json!({"path": path, "group": "Chair"}));
+        assert_eq!(done.data["parts"], 2, "{ext}");
+        assert_eq!(h.call("export_model", json!({"path": path})).data["parts"], 3, "{ext}");
+    }
+    let refused = |h: &mut Editor, args: serde_json::Value, reason: &str| {
+        let r = h.call("export_model", args.clone());
+        assert!(!r.ok && r.message.contains(reason), "{args}: {}", r.message);
+    };
+    refused(&mut h, json!({"path": folder.join("part.obj"), "merge": true}), "`merge` only works for .glb");
+    refused(&mut h, json!({"path": folder.join("part.stl"), "max_triangles": 50}), "`max_triangles` only works for .glb");
+    refused(&mut h, json!({"path": folder.join("part.fbx")}), "must end in .glb, .obj or .stl");
+    refused(&mut h, json!({"path": folder.join("part.gltf")}), "same format");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+    std::fs::remove_dir_all(&folder).unwrap();
+}

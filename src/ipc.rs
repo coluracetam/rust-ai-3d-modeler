@@ -1873,67 +1873,99 @@ fn dispatch(
                 .and_then(|s| s.to_str())
                 .unwrap_or("obj")
                 .to_lowercase();
-            if matches!(ext.as_str(), "glb" | "gltf") {
-                // Game-ready glTF: chosen parts (default: everything visible), with options.
-                let chosen = ["all", "object_ids", "names", "group"].iter().any(|k| !args[*k].is_null())
-                    || args["selection"].as_bool().unwrap_or(false);
-                let indices = if chosen {
-                    match crate::library::parts_from_args(scene, args) {
-                        Ok(indices) => indices,
-                        Err(e) => return IpcResponse::error(e),
-                    }
-                } else {
-                    crate::library::visible_parts(scene)
-                };
-                let parts: Vec<&crate::scene::SceneObject> =
-                    indices.iter().map(|&i| &scene.objects[i]).collect();
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Model");
-                // Inside a Godot project the file is written the way Godot's importer needs it.
-                let options = crate::gltf::GltfOptions {
-                    root_name: stem.to_string(),
-                    godot: crate::gltf::godot_resource_path(path).is_some(),
-                    ..Default::default()
-                };
-                let report = match options.with_args(args).and_then(|o| crate::gltf::export_glb(&parts, path, &o)) {
+            if !matches!(ext.as_str(), "glb" | "obj" | "stl") {
+                return IpcResponse::error(format!(
+                    "Cannot write {}: the path must end in .glb, .obj or .stl{}",
+                    path.display(),
+                    if ext == "gltf" { " (.glb is the same format in one file)" } else { "" }
+                ));
+            }
+            // Chosen parts, or everything visible.
+            let chosen = ["all", "object_ids", "names", "group"].iter().any(|k| !args[*k].is_null())
+                || args["selection"].as_bool().unwrap_or(false);
+            let indices = if chosen {
+                match crate::library::parts_from_args(scene, args) {
+                    Ok(indices) => indices,
+                    Err(e) => return IpcResponse::error(e),
+                }
+            } else {
+                crate::library::visible_parts(scene)
+            };
+            let parts: Vec<&crate::scene::SceneObject> =
+                indices.iter().map(|&i| &scene.objects[i]).collect();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Model");
+            // Inside a Godot project the file is written the way Godot's importer needs it.
+            let options = crate::gltf::GltfOptions {
+                root_name: stem.to_string(),
+                godot: crate::gltf::godot_resource_path(path).is_some(),
+                ..Default::default()
+            };
+            let options = match options.with_args(args) {
+                Ok(options) => options,
+                Err(e) => return IpcResponse::error(e),
+            };
+            if ext != "glb" {
+                let glb_only = [
+                    ("merge", options.merge),
+                    ("collision", options.collision != crate::gltf::Collision::None),
+                    ("max_triangles", options.max_triangles.is_some()),
+                    ("bake_texture", options.bake_texture.is_some()),
+                ];
+                if let Some((option, _)) = glb_only.iter().find(|(_, used)| *used) {
+                    return IpcResponse::error(format!(
+                        "`{option}` only works for .glb files; leave it out or export a .glb"
+                    ));
+                }
+                let report = match io::export_plain(&parts, path, &options) {
                     Ok(report) => report,
                     Err(e) => return IpcResponse::error(e),
                 };
-                let mut data = report.to_json();
-                data["path"] = json!(path_str);
                 let mut message = format!(
-                    "Exported {} part(s) to {} ({} triangles, {} material(s))",
+                    "Exported {} part(s) to {} ({} triangles)",
                     report.parts,
                     path.display(),
-                    report.triangles,
-                    report.materials
+                    report.triangles
                 );
-                if report.textures > 0 {
-                    message.push_str(&format!(", {} px texture", report.texture_size));
-                }
-                if let Some((_, res)) = crate::gltf::godot_resource_path(path) {
-                    data["godot_path"] = json!(res);
-                    message.push_str(&format!(" · {res}"));
-                }
                 if let Some(warning) = report.warnings.first() {
                     message.push_str(&format!(" · {warning}"));
                 }
                 ui_state.status_message = message.clone();
-                return IpcResponse::success(message, data);
+                return IpcResponse::success(
+                    message,
+                    json!({
+                        "path": path_str,
+                        "parts": report.parts,
+                        "triangles": report.triangles,
+                        "size": report.size,
+                        "warnings": report.warnings,
+                    }),
+                );
             }
-            let res = match ext.as_str() {
-                "stl" => io::export_stl_file(scene, path),
-                _ => io::export_obj_file(scene, path),
+            let report = match crate::gltf::export_glb(&parts, path, &options) {
+                Ok(report) => report,
+                Err(e) => return IpcResponse::error(e),
             };
-            match res {
-                Ok(()) => {
-                    ui_state.status_message = format!("MCP exported to {}", path.display());
-                    IpcResponse::success(
-                        format!("Exported scene to {}", path.display()),
-                        json!({ "path": path_str }),
-                    )
-                }
-                Err(e) => IpcResponse::error(e),
+            let mut data = report.to_json();
+            data["path"] = json!(path_str);
+            let mut message = format!(
+                "Exported {} part(s) to {} ({} triangles, {} material(s))",
+                report.parts,
+                path.display(),
+                report.triangles,
+                report.materials
+            );
+            if report.textures > 0 {
+                message.push_str(&format!(", {} px texture", report.texture_size));
             }
+            if let Some((_, res)) = crate::gltf::godot_resource_path(path) {
+                data["godot_path"] = json!(res);
+                message.push_str(&format!(" · {res}"));
+            }
+            if let Some(warning) = report.warnings.first() {
+                message.push_str(&format!(" · {warning}"));
+            }
+            ui_state.status_message = message.clone();
+            IpcResponse::success(message, data)
         }
 
         "import_model" => {
