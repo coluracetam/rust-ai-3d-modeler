@@ -689,6 +689,18 @@ fn dispatch(
                 .get("revision_id")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            if let Some(r) = scene.revisions.iter().find(|r| r.id == id) {
+                if req.tool == "cancel_revision" && r.status == crate::review::RevisionStatus::ReadyForReview {
+                    return IpcResponse::error(
+                        "Only an in-progress revision can be cancelled; use revert_revision for a finished one",
+                    );
+                }
+                if req.tool == "revert_revision" && r.status == crate::review::RevisionStatus::InProgress {
+                    return IpcResponse::error(
+                        "Finish the revision before reverting it, or use cancel_revision",
+                    );
+                }
+            }
             let before = scene.clone();
             match scene.review_revision(id, req.tool == "accept_revision") {
                 Ok(()) => {
@@ -729,8 +741,13 @@ fn dispatch(
                     .get("revision_id")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                if !scene.revisions.iter().any(|r| r.id == id) {
+                let Some(revision) = scene.revisions.iter().find(|r| r.id == id) else {
                     return IpcResponse::error("Revision not found");
+                };
+                if !revision.can_compare() {
+                    return IpcResponse::error(
+                        "That revision's geometry was dropped to keep the project small; only its summary remains",
+                    );
                 }
                 scene.preview_revision = Some((
                     id,
@@ -778,8 +795,13 @@ fn dispatch(
                 if let Err(e) = scene.set_comment_status(id, status) {
                     return IpcResponse::error(e);
                 }
-                // The user reopened it; a reply wakes the agent by itself.
-                if status == crate::scene::CommentStatus::Open && crate::scene::is_user(author) && reply.is_none() {
+                // The user reopened it; a reply wakes the agent by itself. Drafts stay private.
+                let is_draft = scene.comments.iter().find(|c| c.id == id).is_some_and(|c| c.draft);
+                if !is_draft
+                    && status == crate::scene::CommentStatus::Open
+                    && crate::scene::is_user(author)
+                    && reply.is_none()
+                {
                     scene.wake_agent();
                 }
             }
@@ -1858,7 +1880,8 @@ fn dispatch(
                 camera.target = parse_vec3(&args["target"], camera.target);
             }
             if let Some(d) = args.get("distance").and_then(|v| v.as_f64()) {
-                camera.distance = (d as f32).clamp(crate::camera::MIN_DISTANCE, 200.0);
+                camera.distance =
+                    (d as f32).clamp(crate::camera::MIN_DISTANCE, crate::camera::MAX_DISTANCE);
             }
             if let Some(yaw) = args.get("yaw_deg").and_then(|v| v.as_f64()) {
                 camera.yaw = (yaw as f32).to_radians();
@@ -1873,14 +1896,21 @@ fn dispatch(
             if !args["eye"].is_null() {
                 let eye = parse_vec3(&args["eye"], camera.eye());
                 let look_at = if args["look_at"].is_null() {
-                    eye + camera.forward()
+                    eye + camera.forward() * camera.distance
                 } else {
                     parse_vec3(&args["look_at"], camera.target)
                 };
+                if (eye - look_at).length() < 1e-4 {
+                    return IpcResponse::error("eye and look_at must be different points");
+                }
                 camera.look_from(eye, look_at);
             } else if !args["look_at"].is_null() {
+                let eye = camera.eye();
                 let look_at = parse_vec3(&args["look_at"], camera.target);
-                camera.look_from(camera.eye(), look_at);
+                if (eye - look_at).length() < 1e-4 {
+                    return IpcResponse::error("eye and look_at must be different points");
+                }
+                camera.look_from(eye, look_at);
             }
             match preset.as_deref() {
                 Some("front") => camera.set_view_front(),
@@ -2153,7 +2183,8 @@ fn dispatch(
                 snap_cam.target = parse_vec3(&args["target"], snap_cam.target);
             }
             if let Some(d) = args.get("distance").and_then(|v| v.as_f64()) {
-                snap_cam.distance = (d as f32).clamp(crate::camera::MIN_DISTANCE, 200.0);
+                snap_cam.distance =
+                    (d as f32).clamp(crate::camera::MIN_DISTANCE, crate::camera::MAX_DISTANCE);
             }
             if let Some(yaw) = args.get("yaw_deg").and_then(|v| v.as_f64()) {
                 snap_cam.yaw = (yaw as f32).to_radians();
@@ -2216,6 +2247,24 @@ fn dispatch(
                 .filter(|c| include_resolved || !c.resolved)
                 .filter(|c| include_drafts || !c.draft)
                 .map(|c| {
+                    let resolved = scene.resolved_targets(c);
+                    let first = resolved.first();
+                    let object_id = first.map_or(c.object_id, |t| t.object_id);
+                    let object_name = match resolved.len() {
+                        0 => c.object_name.clone(),
+                        1 => resolved[0].object_name.clone(),
+                        n => {
+                            let names: Vec<&str> = resolved.iter().map(|t| t.object_name.as_str()).collect();
+                            format!("{n} Parts ({})", names.join(", "))
+                        }
+                    };
+                    let selected_faces = first
+                        .map(|t| t.selected_faces.clone())
+                        .unwrap_or_else(|| if c.volume.is_some() { Vec::new() } else { c.selected_faces.clone() });
+                    let local_anchor = first.map_or(c.local_anchor, |t| t.local_anchor);
+                    let surface_normal = first.map_or(c.surface_normal, |t| t.surface_normal);
+                    let local_bounds_min = first.map_or(c.local_bounds_min, |t| t.local_bounds_min);
+                    let local_bounds_max = first.map_or(c.local_bounds_max, |t| t.local_bounds_max);
                     json!({
                         "id": c.id,
                         "is_general": c.is_general || (c.object_id == 0 && c.volume.is_none()),
@@ -2226,21 +2275,21 @@ fn dispatch(
                             "min": v.min().to_array(),
                             "max": v.max().to_array(),
                             "space": "world",
-                            "contains_geometry": !scene.faces_in_volume(v).is_empty(),
+                            "contains_geometry": !resolved.is_empty(),
                         })),
-                        "object_id": c.object_id,
-                        "object_name": c.object_name,
+                        "object_id": object_id,
+                        "object_name": object_name,
                         "comment": c.comment,
                         "world_anchor": scene.current_comment_anchor(c).to_array(),
-                        "local_anchor": c.local_anchor.to_array(),
-                        "surface_normal": c.surface_normal.to_array(),
+                        "local_anchor": local_anchor.to_array(),
+                        "surface_normal": surface_normal.to_array(),
                         "selection_radius": c.selection_radius,
-                        "selected_faces_count": c.selected_faces.len(),
-                        "selected_faces": c.targets.first().and_then(|t| scene.target_faces(t)).unwrap_or_else(|| c.selected_faces.clone()),
-                        "local_bounds_min": c.local_bounds_min.to_array(),
-                        "local_bounds_max": c.local_bounds_max.to_array(),
-                        "targets_count": c.targets.len().max(if c.is_general { 0 } else { 1 }),
-                        "targets": scene.resolved_targets(c),
+                        "selected_faces_count": selected_faces.len(),
+                        "selected_faces": selected_faces,
+                        "local_bounds_min": local_bounds_min.to_array(),
+                        "local_bounds_max": local_bounds_max.to_array(),
+                        "targets_count": resolved.len(),
+                        "targets": resolved,
                         "status": c.status,
                         "needs_reattachment": scene.comment_needs_reattachment(c),
                         "replies": c.replies,
@@ -2488,6 +2537,9 @@ fn dispatch(
                         obj.mesh.clear_selection();
                     }
                     scene.pending_anchor = None;
+                    if updated.volume.is_some() && scene.active_comment_id == Some(cid) {
+                        scene.selection_volume = None;
+                    }
                 }
                 ui_state.status_message = format!(
                     "AI {} Comment #{cid}",

@@ -1390,15 +1390,19 @@ pub fn frame_all(scene: &Scene, camera: &mut OrbitCamera) {
         }
     }
     if min.x <= max.x {
-        camera.target = (min + max) * 0.5;
-        camera.distance =
-            ((max - min).length() * 0.45 / (camera.fov_y_radians * 0.5).sin()).clamp(crate::camera::MIN_DISTANCE, 200.0);
+        crate::agent_tools::frame_camera(camera, (min, max), 1.15);
     }
 }
 
 pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
+    if !scene.has_any_selection()
+        && let Some(volume) = &scene.selection_volume
+    {
+        crate::agent_tools::frame_camera(camera, (volume.min(), volume.max()), 1.2);
+        return;
+    }
     for (i, object) in scene.objects.iter().enumerate() {
         if !object.visible {
             continue;
@@ -1427,11 +1431,7 @@ pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
         }
     }
     if min.x <= max.x {
-        camera.target = (min + max) * 0.5;
-        let radius = (max - min).length() * 0.5;
-        let half = (camera.fov_y_radians * 0.5)
-            .min(((camera.fov_y_radians * 0.5).tan() * camera.aspect).atan());
-        camera.distance = (radius / half.sin().max(0.1) * 1.2).clamp(crate::camera::MIN_DISTANCE, 200.0);
+        crate::agent_tools::frame_camera(camera, (min, max), 1.2);
     }
 }
 
