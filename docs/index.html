@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spatial Studio guide</title>
+<meta name="description" content="How to use Spatial Studio: point at a 3D model, say what should change, and review what your AI agent built.">
+<meta property="og:title" content="Spatial Studio guide">
+<meta property="og:description" content="Point at a 3D model, say what should change, and review what your AI agent built.">
+<meta property="og:image" content="https://coluracetam.github.io/rust-ai-3d-modeler/guide/media/tour.webp">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="guide/icon.svg" type="image/svg+xml">
+<link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="guide/site.css">
+<script src="guide/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to the guide</a>
+<header class="top">
+  <a class="brand" href="#content"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
+  <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+</header>
+
+<section class="hero">
+  <div class="hero-text">
+    <h1>Point at it, say what should change, and let your agent build it</h1>
+    <p>Spatial Studio is a 3D app for working with an AI agent such as Claude Code or Codex. You mark a place in the model and write a comment. The agent does the modelling. You compare before and after, then accept the result or ask for changes.</p>
+    <p class="go"><a class="button" href="#install">Install it</a> <a href="#window">Learn the window</a></p>
+  </div>
+<figure class="clip">
+  <video src="guide/media/comment-workflow.mp4" poster="guide/media/comment-workflow.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="The whole loop: marking a spot on a table with a 3D box, asking for a vase with three tulips, watching the agent build it, comparing before and after, and accepting"></video>
+  <ol>
+    <li data-t="0">Mark the place with a 3D box</li>
+    <li data-t="8.35">Say what you want there</li>
+    <li data-t="12.65">Send it to the agent</li>
+    <li data-t="15">The agent builds it inside your box</li>
+    <li data-t="21.1">Review it: drag the divider between before and after</li>
+    <li data-t="32.15">Accept it, or ask for changes</li>
+  </ol>
+</figure>
+</section>
+
+<div class="page">
+<details class="toc" open>
+  <summary>Contents</summary>
+  <nav aria-label="Contents">
+    <p>Start</p>
+    <ul>
+      <li><a href="#install">Install and start</a></li>
+      <li><a href="#connect">Connect your agent</a></li>
+      <li><a href="#listen">Keep it listening</a></li>
+    </ul>
+    <p>Use it</p>
+    <ul>
+      <li><a href="#window">The window</a></li>
+      <li><a href="#move">Move around</a></li>
+      <li><a href="#select">Select what you mean</a></li>
+      <li><a href="#comment">Write a comment</a></li>
+      <li><a href="#send">Send it and answer</a></li>
+      <li><a href="#watch">Watch the agent work</a></li>
+      <li><a href="#review">Review the result</a></li>
+    </ul>
+    <p>Go further</p>
+    <ul>
+      <li><a href="#parts">Parts and saved views</a></li>
+      <li><a href="#inspect">Look inside and measure</a></li>
+      <li><a href="#library">Asset library</a></li>
+      <li><a href="#projects">Projects and saving</a></li>
+      <li><a href="#export">Import and export</a></li>
+      <li><a href="#ask">What you can ask for</a></li>
+    </ul>
+    <p>Look up</p>
+    <ul>
+      <li><a href="#keys">Keys and commands</a></li>
+      <li><a href="#trouble">When something is wrong</a></li>
+    </ul>
+  </nav>
+</details>
+
+<main id="content">
+
+<section id="install">
+<h2>Install and start</h2>
+<p>You build the app yourself, which takes a few commands. You need:</p>
+<ul>
+  <li><b>Linux or macOS.</b> It does not build on Windows, because the window and the agent talk over a Unix socket.</li>
+  <li><b>A current Rust.</b> Get it from <a href="https://rustup.rs">rustup.rs</a>, or run <code>rustup update stable</code> if you have it.</li>
+  <li><b>A graphics driver</b> with Vulkan (Linux) or Metal (macOS).</li>
+</ul>
+<pre><code>git clone https://github.com/coluracetam/rust-ai-3d-modeler
+cd rust-ai-3d-modeler
+cargo run</code></pre>
+<p>The first build takes a while. After that the window opens within seconds. The first time, you see a sample scene, a cathedral on floating islands. Later it opens with whatever you had last.</p>
+<p>To start empty, press <kbd>Ctrl</kbd>+<kbd>N</kbd>, type a name and click <b>Create</b>.</p>
+<p class="note"><b>On a Mac,</b> use <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd> for saving, undo, projects, the command list and sending. The app shows the right keys in its menus.</p>
+</section>
+
+<section id="connect">
+<h2>Connect your agent</h2>
+<p>The app has no AI of its own. It gives your agent the tools to see and change the scene, through a standard called MCP. Set this up once. In the examples, replace <code>/path/to/rust-ai-3d-modeler</code> with the folder you cloned.</p>
+
+<h3>Claude Code</h3>
+<p>If you start Claude Code inside the project folder, it finds the app by itself and asks whether you want to use it. To have it in every folder, run this once:</p>
+<pre><code>claude mcp add --scope user rust-modeler -- sh "/path/to/rust-ai-3d-modeler/scripts/mcp.sh"</code></pre>
+<p>Type <code>/mcp</code> in Claude Code to check that <b>rust-modeler</b> is connected.</p>
+
+<h3>Codex</h3>
+<p>Add this to <code>~/.codex/config.toml</code>. The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
+<pre><code>[mcp_servers.rust-modeler]
+command = "/path/to/rust-ai-3d-modeler/target/debug/rust_modeler"
+args = ["--mcp"]
+tool_timeout_sec = 3600
+env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
+
+<h3>Cursor and other programs</h3>
+<p>Most programs read a list of MCP servers from a JSON file. For Cursor that is <code>~/.cursor/mcp.json</code>:</p>
+<pre><code>{
+  "mcpServers": {
+    "rust-modeler": {
+      "command": "sh",
+      "args": ["/path/to/rust-ai-3d-modeler/scripts/mcp.sh"]
+    }
+  }
+}</code></pre>
+<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>. Change the path in its <code>mcp_config.json</code> to your own folder first.</p>
+
+<h3>Check that it works</h3>
+<p>Ask your agent:</p>
+<pre><code>Open Spatial Studio and tell me what is in the scene.</code></pre>
+<p>It opens the window if it is closed and lists the parts. The top bar shows what the agent is doing meanwhile.</p>
+</section>
+
+<section id="listen">
+<h2>Keep it listening</h2>
+<p>An agent only acts when somebody talks to it. So tell it once that it should wait for you in the app:</p>
+<pre><code>Listen for my comments in Spatial Studio and keep listening until I tell you to stop.</code></pre>
+<p>From then on you can stay in the window. Every comment you send wakes the agent, and after each piece of work it goes back to waiting.</p>
+<figure class="clip">
+  <video src="guide/media/listening.mp4" poster="guide/media/listening.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Sending two comments while no agent is there, copying the sentence for the agent, and the agent picking the comments up"></video>
+  <ol>
+    <li data-t="0">Send your comments. If no agent is there, they wait for one</li>
+    <li data-t="3.35">Copy the sentence that makes an agent listen</li>
+    <li data-t="7.9">Paste it into your agent, once</li>
+    <li data-t="9.8">It picks up everything you have sent</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>You don't have to remember the sentence.</b> When no agent is there, the app shows <b>Copy what to tell your agent</b> under your comments.</li>
+  <li><b>In Claude Code</b> you can also type <code>/mcp__rust-modeler__listen</code>. It waits in the background, so you can go on chatting with it.</li>
+  <li><b>It stops</b> when you tell it to, or when you close the window.</li>
+  <li><b>Nothing gets lost.</b> Comments you send while nobody listens are kept for the next agent that does.</li>
+</ul>
+<p class="note">The app reminds the agent to keep waiting every time it finishes something, but the agent decides. If yours stops early, say the sentence again.</p>
+</section>
+
+<section id="window">
+<h2>The window</h2>
+<p>The model is in the middle, its parts are on the left, and your talk with the agent is on the right.</p>
+<figure class="tour">
+  <div>
+    <img src="guide/media/tour.webp" width="1420" height="860" loading="lazy" alt="The Spatial Studio window with a small living room, the list of parts on the left and two comments on the right">
+    <a href="#w1" style="left:13.1%;top:3.3%" aria-label="1, see below">1</a>
+    <a href="#w2" style="left:36.3%;top:3.3%" aria-label="2, see below">2</a>
+    <a href="#w3" style="left:77.9%;top:3.3%" aria-label="3, see below">3</a>
+    <a href="#w4" style="left:8.9%;top:10.1%" aria-label="4, see below">4</a>
+    <a href="#w5" style="left:23.2%;top:55.8%" aria-label="5, see below">5</a>
+    <a href="#w6" style="left:37.6%;top:10.3%" aria-label="6, see below">6</a>
+    <a href="#w7" style="left:45.1%;top:10.3%" aria-label="7, see below">7</a>
+    <a href="#w8" style="left:58.3%;top:46.9%" aria-label="8, see below">8</a>
+    <a href="#w9" style="left:28.5%;top:91.9%" aria-label="9, see below">9</a>
+    <a href="#w10" style="left:65.5%;top:85.5%" aria-label="10, see below">10</a>
+    <a href="#w11" style="left:83.8%;top:10.1%" aria-label="11, see below">11</a>
+    <a href="#w12" style="left:80.3%;top:97.9%" aria-label="12, see below">12</a>
+  </div>
+</figure>
+<ol class="parts">
+  <li id="w1"><b>Project menu.</b> Switch projects, save, export, and choose the units.</li>
+  <li id="w2"><b>Command search.</b> Every action by name. <kbd>Ctrl</kbd>+<kbd>K</kbd> opens it.</li>
+  <li id="w3"><b>Agent.</b> Whether it listens, works, or waits for you. Click it to go to what it is about.</li>
+  <li id="w4"><b>Scene.</b> Four tabs: the parts, inspection, saved views and the library.</li>
+  <li id="w5"><b>Tools.</b> Six ways to select, then the ruler, fly mode, framing and the list of keys.</li>
+  <li id="w6"><b>Tool options.</b> These change with the tool you picked.</li>
+  <li id="w7"><b>View controls.</b> Lighting, edges, grid, ghosting, the section plane and the camera.</li>
+  <li id="w8"><b>Pins.</b> Each comment sits where you left it. Click one to open it.</li>
+  <li id="w9"><b>Selection bar.</b> What is selected, with buttons to grow, shrink, invert and comment.</li>
+  <li id="w10"><b>Axes.</b> Click one to look straight along it.</li>
+  <li id="w11"><b>Feedback.</b> Your comments, and the revisions the agent made for them.</li>
+  <li id="w12"><b>Status.</b> The agent, unsent comments, the last action and the size of the scene.</li>
+</ol>
+</section>
+
+<section id="move">
+<h2>Move around</h2>
+<figure class="clip">
+  <video src="guide/media/navigate.mp4" poster="guide/media/navigate.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Turning, sliding and zooming the view, moving it to a selected chair, and looking along two axes"></video>
+  <ol>
+    <li data-t="0">Turn: hold Alt and drag, or drag with the middle mouse button</li>
+    <li data-t="5.2">Slide: drag with the right mouse button</li>
+    <li data-t="8.9">Zoom: scroll</li>
+    <li data-t="12.4">Select something and press F to move the view to it</li>
+    <li data-t="16.55">Click an axis to look straight along it</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>You want to</th><th>Do this</th></tr></thead>
+<tbody>
+<tr><td>Turn around the model</td><td>Drag with the middle button, or hold <kbd>Alt</kbd> and drag</td></tr>
+<tr><td>Slide the view</td><td>Drag with the right button, or hold <kbd>Shift</kbd> and drag with the middle one</td></tr>
+<tr><td>Zoom</td><td>Scroll</td></tr>
+<tr><td>Move to the selection</td><td><kbd>F</kbd>. With nothing selected it shows everything</td></tr>
+<tr><td>Look from the front, right or top</td><td>Click an axis, or open the <b>Persp</b> menu at the top right</td></tr>
+<tr><td>Turn off perspective</td><td><b>Persp</b> menu, <b>Orthographic</b></td></tr>
+</tbody></table></div>
+
+<h3>Fly through large scenes</h3>
+<p>Fly mode works like walking through a game. Use it when a scene is too big to turn around.</p>
+<figure class="clip">
+  <video src="guide/media/fly.mp4" poster="guide/media/fly.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Flying past a table to look at the room from the other side, then selecting the lamp with a click"></video>
+  <ol>
+    <li data-t="0">Press the key left of 1, or the plane button</li>
+    <li data-t="1.6">W A S D moves, the mouse looks around</li>
+    <li data-t="4.9">Q goes down, E goes up</li>
+    <li data-t="6.9">Click selects what is under the crosshair</li>
+    <li data-t="9.6">Esc leaves fly mode</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>Key</th><th>In fly mode</th></tr></thead>
+<tbody>
+<tr><td><kbd>`</kbd></td><td>Starts and ends it. The key is left of <kbd>1</kbd> on a US keyboard. The plane button does the same</td></tr>
+<tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></td><td>Move. The arrow keys work too</td></tr>
+<tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Down and up. <kbd>Space</kbd> also goes up</td></tr>
+<tr><td><kbd>Shift</kbd> / <kbd>Ctrl</kbd></td><td>Faster and slower while you hold it</td></tr>
+<tr><td>Scroll</td><td>Sets the normal speed</td></tr>
+<tr><td>Click</td><td>Selects what is under the crosshair, with the tool you picked</td></tr>
+<tr><td><kbd>Esc</kbd> or right-click</td><td>Leaves. The view then turns around what you were looking at</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="select">
+<h2>Select what you mean</h2>
+<p>What you select tells the agent exactly which faces you are talking about. Pick a tool on the left of the 3D view or press its number. <kbd>Tab</kbd> steps through them.</p>
+
+<h3 id="box">3D box <kbd>6</kbd></h3>
+<p><b>If you are not sure which tool to use, take this one.</b> The others can only pick what is already there. The 3D box also marks a place where nothing exists yet, and tells the agent how big the new thing should be.</p>
+<figure class="clip">
+  <video src="guide/media/select-3d-box.mp4" poster="guide/media/select-3d-box.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Placing a 3D box on a table, lifting it, resizing it with the coloured dots, typing an exact size and naming it Flower vase"></video>
+  <ol>
+    <li data-t="0">Press 6, then click a surface to place the box</li>
+    <li data-t="3.25">Drag the centre dot to move the box</li>
+    <li data-t="5.75">Drag a coloured dot to move just that side</li>
+    <li data-t="10.45">Or type the exact size</li>
+    <li data-t="15.55">Name it, so the agent knows what it is for</li>
+    <li data-t="17.8">It is a real 3D volume: check it from any side</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>You want to</th><th>Do this</th></tr></thead>
+<tbody>
+<tr><td>Place it</td><td>Press <kbd>6</kbd> and click a surface. The box centres on that spot, so half of it starts inside the surface</td></tr>
+<tr><td>Move it</td><td>Drag the purple dot in the middle. It follows the mouse across your view, so look from the side to lift it and from above to slide it</td></tr>
+<tr><td>Resize one side</td><td>Drag a coloured dot: red for width (X), green for height (Y), blue for depth (Z). The opposite side stays put</td></tr>
+<tr><td>Set an exact size</td><td>Click <b>X</b>, <b>Y</b> or <b>Z</b> at the top of the view and type, or drag the number sideways</td></tr>
+<tr><td>Name it</td><td>Fill in <b>Name this region</b>. The agent sees the name</td></tr>
+<tr><td>Remove it</td><td>Click the bin next to the name, or press <kbd>Esc</kbd></td></tr>
+</tbody></table></div>
+<div class="pair">
+<figure class="clip">
+  <video src="guide/media/select-3d-box-inside.mp4" poster="guide/media/select-3d-box-inside.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Shrinking a 3D box around part of a shelf until only the books are selected"></video>
+  <figcaption><b>Take everything inside.</b> Shrink the box around a group to select just those pieces, across several objects if you need to.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-3d-box-move.mp4" poster="guide/media/select-3d-box-move.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking an armchair, the floor and a table to move the same named box between them"></video>
+  <figcaption><b>Use the same box again.</b> Click another surface and the box jumps there, with its size and name.</figcaption>
+</figure>
+</div>
+<p><b>What counts as inside?</b> A face is selected when its middle is in the box. That includes faces hidden behind others, so you don't have to turn the view. Parts you have hidden are left out. The box always lines up with the X, Y and Z axes, and there is one at a time.</p>
+
+<h3 id="tools">The other tools</h3>
+<p>What you are about to select lights up in cyan before you click.</p>
+<div class="pair">
+<figure class="clip">
+  <video src="guide/media/select-part.mp4" poster="guide/media/select-part.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking three books adds them to the selection, and clicking one again removes it"></video>
+  <figcaption><b>Part <kbd>1</kbd></b> takes one connected piece. Click it again to take it out.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-surface.mp4" poster="guide/media/select-surface.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking the table top and the lamp shade, then lowering the crease angle so a click picks one strip"></video>
+  <figcaption><b>Surface <kbd>2</kbd></b> stops at sharp edges. Lower <b>Crease</b> to stop at gentler ones, raise it to flow over them.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-layer.mp4" poster="guide/media/select-layer.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking one book selects every book in the object"></video>
+  <figcaption><b>Layer <kbd>3</kbd></b> takes the whole object with one click.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-box.mp4" poster="guide/media/select-box.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Dragging boxes over two rows of books, then removing a few with Ctrl and drag"></video>
+  <figcaption><b>Box <kbd>4</kbd></b> takes the faces you can see in the rectangle. Turn on <b>Through</b> for hidden ones too. <kbd>Ctrl</kbd>+<kbd>C</kbd> switches this tool on and off.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-face.mp4" poster="guide/media/select-face.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking floor tiles, then turning on Path to fill the tiles between clicks"></video>
+  <figcaption><b>Face <kbd>5</kbd></b> takes single polygons. With <b>Path</b> on, each click also fills the faces since the last one.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/refine-selection.mp4" poster="guide/media/refine-selection.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Growing a selection on an armchair, shrinking it, inverting it, and selecting all faces that point the same way"></video>
+  <figcaption><b>Adjust any selection</b> with the bar at the bottom or the keys below.</figcaption>
+</figure>
+</div>
+
+<h3>Add, remove and adjust</h3>
+<p><b>Add</b> is on when you start, so each click adds to the selection, also across different objects. With it off, a click starts over and <kbd>Shift</kbd>+click adds.</p>
+<div class="wide"><table>
+<thead><tr><th>Do this</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td><kbd>Ctrl</kbd>+click, or <kbd>Ctrl</kbd>+drag with Box</td><td>Takes it out of the selection</td></tr>
+<tr><td><kbd>]</kbd> / <kbd>[</kbd></td><td>Grows or shrinks by one ring of faces</td></tr>
+<tr><td><kbd>I</kbd></td><td>Swaps selected and unselected faces on the selected parts</td></tr>
+<tr><td>Wand button</td><td>Adds faces with a similar direction, size or colour</td></tr>
+<tr><td><kbd>A</kbd></td><td>Takes every face of the active part</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Clears everything</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="comment">
+<h2>Write a comment</h2>
+<p>Select something, press <kbd>M</kbd>, type, and press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>. The comment is saved as a draft and pinned to that place. The agent doesn't get it yet, so you can walk through the model and collect as many as you like.</p>
+<figure class="clip">
+  <video src="guide/media/comment-draft.mp4" poster="guide/media/comment-draft.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Selecting a lamp shade and a table top and saving a draft comment on each"></video>
+  <ol>
+    <li data-t="0">Click what should change</li>
+    <li data-t="2.15">Press M and say what you want</li>
+    <li data-t="5.7">Ctrl+Enter saved it as a draft. Now the next place</li>
+    <li data-t="7.65">The Comment button does the same as M</li>
+    <li data-t="10.45">Both wait as drafts until you send them</li>
+  </ol>
+</figure>
+<p>To talk about the model as a whole, choose <b>Whole scene</b> instead of <b>Selection</b>.</p>
+
+<h3>When words are not enough</h3>
+<figure class="clip">
+  <video src="guide/media/comment-details.mp4" poster="guide/media/comment-details.webp" width="1124" height="788" preload="none" controls muted loop playsinline aria-label="Naming two selected books, attaching a snapshot and sending the comment at once"></video>
+  <ol>
+    <li data-t="0">Select two places for one comment</li>
+    <li data-t="3">Say what should happen with them</li>
+    <li data-t="4.35">Give each place a name</li>
+    <li data-t="8.45">Attach a picture of the view</li>
+    <li data-t="10.6">Skip the draft and send it at once</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Name or remove regions</b> gives each selected place a name, so you can write "swap the left one and the right one".</li>
+  <li><b>Snapshot</b> attaches what you see. You can also drop pictures on the window, or type an <b>Image path</b>.</li>
+  <li><b>Dimensions &amp; constraints</b> holds exact sizes and things that must not change, such as "opening +20 mm" or "keep the base".</li>
+  <li><b>Send immediately</b> skips the draft. It stays on until you turn it off.</li>
+</ul>
+
+<h3>What the agent gets</h3>
+<p>Your words, the exact faces, the names you gave, the position and size of the place, and your pictures. For an empty 3D box it gets the box's name, position and size, with a note that nothing is there. So "Put a vase here" is a complete request.</p>
+<p class="note"><b>Comments that work well</b> name one change each and say what should stay the same. "Make the legs 5 cm longer, keep the seat where it is" leaves less room for surprises than "taller, please".</p>
+</section>
+
+<section id="send">
+<h2>Send it and answer</h2>
+<p><b>Send all</b> hands every draft to the agent, also ones a filter hides. <b>Send</b> on a card sends just that one. With a single draft the button says <b>Send to agent</b>.</p>
+<figure class="clip">
+  <video src="guide/media/comment-send.mp4" poster="guide/media/comment-send.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Sending three drafts, then answering a question from the agent"></video>
+  <ol>
+    <li data-t="0">Send all hands your drafts to the agent</li>
+    <li data-t="4.65">A question from the agent moves the comment to Your turn</li>
+    <li data-t="5.95">Reply right there</li>
+  </ol>
+</figure>
+<p>The list is sorted by whose turn it is: <b>Your turn</b> on top, then your <b>Drafts</b>, then what is <b>With the agent</b>. If the agent has a question, answer with <b>Reply</b>. A reply goes out at once.</p>
+
+<h3>Pins and what they mean</h3>
+<div class="wide"><table>
+<thead><tr><th>Pin</th><th>Where the comment stands</th></tr></thead>
+<tbody>
+<tr><td><span class="pin amber">#01</span> Amber</td><td>A draft, not sent yet</td></tr>
+<tr><td><span class="pin grey">#01</span> Grey</td><td>Sent. The card says <b>Read by the agent</b> once it has it</td></tr>
+<tr><td><span class="pin blue">#01</span> Blue</td><td>The agent is working on it</td></tr>
+<tr><td><span class="pin teal">#01</span> Teal</td><td>Your turn: a question, or work to review</td></tr>
+</tbody></table></div>
+
+<h3>Change your mind</h3>
+<ul>
+  <li><b>Edit draft</b> changes the words and leaves the pin where it is.</li>
+  <li><b>Locate</b> selects the place again and moves the view there.</li>
+  <li><b>Mark done</b> closes a comment you no longer need. <b>Reopen</b> sends it to the agent again.</li>
+  <li>The <b>···</b> menu copies the text or deletes the comment. <b>Undo</b> in the message that appears brings it back.</li>
+  <li>If a comment says <b>Geometry changed</b>, the faces it was pinned to are gone. Select the new place and click <b>Attach current selection</b>.</li>
+</ul>
+<p>With many comments, search by number, part name or text, or turn on <b>Selected</b> to see only those on the selected parts. The small number beside a part in the list opens its comments.</p>
+</section>
+
+<section id="watch">
+<h2>Watch the agent work</h2>
+<p>You can always see what the agent is doing, on which comment, and for how long.</p>
+<figure class="clip">
+  <video src="guide/media/agent-working.mp4" poster="guide/media/agent-working.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="The window while an agent reads two comments, widens a lampshade, adds a brass rim to a table, checks the result and hands it over"></video>
+  <ol>
+    <li data-t="0">The header shows that the agent is listening</li>
+    <li data-t="3.35">Reading: it has your comments and looks at the place you marked</li>
+    <li data-t="6.25">In its own words: what it does, and how far it is</li>
+    <li data-t="11.55">Then it looks at the result and checks the model</li>
+    <li data-t="13.85">Your turn: the result is ready to review</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>It says</th><th>The agent is</th></tr></thead>
+<tbody>
+<tr><td><b>Listening</b></td><td>Waiting for your next comment</td></tr>
+<tr><td><b>Reading</b></td><td>Getting your comments and looking at the place you marked</td></tr>
+<tr><td><b>Thinking</b></td><td>Between two steps. The app can't see what it thinks about</td></tr>
+<tr><td><b>Building</b></td><td>Changing the model. The card names the part</td></tr>
+<tr><td><b>Looking</b></td><td>Taking pictures of its own work</td></tr>
+<tr><td><b>Checking</b></td><td>Searching for holes, flipped faces and loose parts</td></tr>
+<tr><td><b>Writing</b></td><td>Writing to you</td></tr>
+</tbody></table></div>
+<p>You find this in the top bar, on a card above your comments, on the comment and its pin, in the status bar, and in the window title, so the taskbar shows it when you are in another program. Agents can also describe the step in their own words, such as "Widening the lampshade, step 1 of 3".</p>
+<ul>
+  <li><b>You can keep working.</b> Turn the view, write more comments and send them. The agent takes them next.</li>
+  <li><b>Long steps have a Cancel operation button.</b> It drops that step's result and leaves the model as it was.</li>
+  <li><b>After three minutes without a sign</b> the app says so. The agent may still be thinking. If its session has ended, your comments stay for the next one.</li>
+  <li><b>The last steps</b> are listed under <b>Inspect</b>, <b>Agent activity</b>, and when you hover over the agent in the top bar.</li>
+</ul>
+</section>
+
+<section id="review">
+<h2>Review the result</h2>
+<p>When the work is ready, the agent hands it over as a <b>revision</b>. Click <b>Review changes</b>. The view moves to what changed and splits in two, with before on the left of the divider and after on the right.</p>
+<figure class="clip">
+  <video src="guide/media/comment-review.mp4" poster="guide/media/comment-review.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Dragging the divider to see the old and the new lamp and table, flipping with Space, and accepting"></video>
+  <ol>
+    <li data-t="0">Open the finished work</li>
+    <li data-t="2.95">Drag the divider: before is on the left, after on the right</li>
+    <li data-t="11.65">Or press Space to flip the whole view</li>
+    <li data-t="15.05">Happy with it? Accept</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>Do this</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Drag the divider</td><td>Wipes between before and after</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Flips the whole view between them</td></tr>
+<tr><td><b>Before</b> / <b>Split</b> / <b>After</b></td><td>Shows one side only, or both</td></tr>
+<tr><td>Click a part under "changed parts"</td><td>Moves the view to that part</td></tr>
+<tr><td><kbd>F</kbd></td><td>Moves back to everything that changed</td></tr>
+<tr><td><b>Highlight changed parts</b></td><td>Colours what is different</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Closes the comparison, so you can decide later</td></tr>
+</tbody></table></div>
+<p>You can turn, slide and zoom while you compare. Then click <b>Accept</b> to keep the result and close its comments.</p>
+
+<h3 id="changes">Ask for changes</h3>
+<p><b>Request changes</b> undoes the work and sends your notes to the agent, which tries again.</p>
+<figure class="clip">
+  <video src="guide/media/comment-request-changes.mp4" poster="guide/media/comment-request-changes.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Asking for yellow tulips and a smaller vase, watching the agent rebuild them, comparing again and accepting"></video>
+  <ol>
+    <li data-t="0">Not quite right? Click Request changes</li>
+    <li data-t="4.7">Say what should be different</li>
+    <li data-t="8.7">The agent tries again</li>
+    <li data-t="13.8">Compare again, then accept</li>
+  </ol>
+</figure>
+
+<h3 id="revisions">All revisions</h3>
+<p>The <b>Revisions</b> tab lists everything the agent has handed over, with the comments each one answers. The arrow button beside <b>Request changes</b> undoes a revision without sending notes.</p>
+<figure><img src="guide/media/revisions.webp" width="1420" height="860" loading="lazy" alt="The Revisions tab with one revision ready for review and an accepted one below it"></figure>
+<ul>
+  <li><b>One at a time.</b> The agent can't start the next revision until you have decided about this one. You can't switch projects either.</li>
+  <li><b>One undo step.</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back a whole revision and keeps newer comments.</li>
+  <li><b>History stays small.</b> Only the two latest reviewed revisions keep their shapes for comparing. Older ones keep their summary.</li>
+</ul>
+</section>
+
+<section id="parts">
+<h2>Parts and saved views</h2>
+<p>The <b>Parts</b> tab lists everything in the scene. Parts named like <code>Lamp/Shade</code> are grouped under <b>Lamp</b>.</p>
+<figure class="clip">
+  <video src="guide/media/parts-list.mp4" poster="guide/media/parts-list.webp" width="1100" height="756" preload="none" controls muted loop playsinline aria-label="Selecting a part in the list, moving to it, hiding a group, isolating the lampshade and searching"></video>
+  <ol>
+    <li data-t="0">Click a part to select it</li>
+    <li data-t="2.55">Double-click it to move the view there</li>
+    <li data-t="3.95">The eye hides a part, or a whole group</li>
+    <li data-t="6.85">Isolate leaves only the selection on screen</li>
+    <li data-t="10.75">Show every part again</li>
+    <li data-t="12.6">Search when the list is long</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Click</b> selects a part. <b>Double-click</b> also moves the view to it.</li>
+  <li><b>The eye</b> hides a part or a whole group. The eye above the list shows everything again.</li>
+  <li><b>Isolate</b> hides all but the selection.</li>
+  <li><b>The bin</b> or <kbd>Del</kbd> deletes the selected parts. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings them back.</li>
+</ul>
+<p>In the <b>Saved</b> tab, the bookmark, you can keep two things under a name: the current <b>selection</b>, to point at the same place later, and the current <b>view</b>, to return to the same camera angle. Both are stored in the project.</p>
+</section>
+
+<section id="inspect">
+<h2>Look inside and measure</h2>
+<h3>Cut and ghost</h3>
+<p>The knife button cuts the model with a plane, so you can look into closed shapes and select what is behind. The ghost button fades everything except your selection.</p>
+<figure class="clip">
+  <video src="guide/media/inspect.mp4" poster="guide/media/inspect.webp" width="1100" height="756" preload="none" controls muted loop playsinline aria-label="Cutting a room with a movable plane in two directions, then fading everything except the table top"></video>
+  <ol>
+    <li data-t="0">Cut the model with a plane to see inside</li>
+    <li data-t="2.45">Drag Position to move the cut</li>
+    <li data-t="7.65">X, Y and Z choose the direction, Flip the side</li>
+    <li data-t="13.3">Ghost fades everything except the selection</li>
+  </ol>
+</figure>
+
+<h3>Measure</h3>
+<figure class="clip">
+  <video src="guide/media/measure.mp4" poster="guide/media/measure.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Measuring a table top, adding a third point for an angle and putting the numbers into a comment"></video>
+  <ol>
+    <li data-t="0">Pick the ruler and click two points</li>
+    <li data-t="5.95">A third point gives the angle</li>
+    <li data-t="8.4">Add the numbers to a comment</li>
+  </ol>
+</figure>
+<p>Click the ruler, then two points on the model for the distance. A third point gives the angle at the middle one. <b>Add to comment</b> puts the numbers and the exact points into your comment. Choose metres, centimetres, millimetres or inches in the project menu.</p>
+
+<h3>See the shape</h3>
+<p>The buttons at the top right change how the model is drawn, not the model itself. <b>Lit</b> shows colours and materials. <b>Clay</b> paints everything alike, which shows dents and uneven curves. <b>Wireframe</b> and <b>edges</b> show how the faces are laid out.</p>
+</section>
+
+<section id="library">
+<h2>Asset library</h2>
+<p>The library keeps models you want to use again. Every project shares it, and your agent can use it too: "Use the desk lamp from my library".</p>
+<figure class="clip">
+  <video src="guide/media/library.mp4" poster="guide/media/library.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Saving a lamp to the library, then adding an armchair from the library at a chosen spot"></video>
+  <ol>
+    <li data-t="0">Select the parts you want to keep</li>
+    <li data-t="3.5">In the Library tab, save them under a name</li>
+    <li data-t="15.15">Click the place where the next piece should stand</li>
+    <li data-t="17">Open library shows everything you have saved</li>
+    <li data-t="21.5">Add puts a copy into the scene, in any project</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Save</b> the whole model or only the selected parts. Assets are sorted into sections and subsections, such as Furniture and Lamps.</li>
+  <li><b>Add</b> puts a copy where you last clicked in the scene. With nothing selected it stands beside what is already there.</li>
+  <li><b>Open</b> starts a new project with just that asset, to work on it alone.</li>
+  <li><b>Export</b> writes one asset, or everything you see, as files for Godot or Blender.</li>
+  <li><b>Deleted assets</b> go to a <code>.trash</code> folder inside the library.</li>
+</ul>
+</section>
+
+<section id="projects">
+<h2>Projects and saving</h2>
+<p>A project holds the model, your comments, saved views and the revision history. <kbd>Ctrl</kbd>+<kbd>O</kbd> shows them all with a picture. <kbd>Ctrl</kbd>+<kbd>N</kbd> starts a new one and saves the one you are leaving.</p>
+<figure><img src="guide/media/projects.webp" width="1420" height="860" loading="lazy" alt="The Projects view with three saved projects and a field for a new one"></figure>
+<ul>
+  <li><b>You don't lose unsaved work.</b> The app stores the scene as you go and opens with it again, also when it never got a name.</li>
+  <li><b>Named projects</b> say <b>Autosave on</b> in the top bar. <kbd>Ctrl</kbd>+<kbd>S</kbd> writes the project file and keeps the previous version beside it as <code>.bak</code>.</li>
+  <li><b>Go back</b> with <b>Recover autosave</b> in the project menu. It loads the latest automatic copy of the project.</li>
+  <li><b>Files from elsewhere</b> open at the bottom of the Projects view. They end in <code>.spatial.json</code>.</li>
+</ul>
+<p>Projects are in <code>~/.local/share/rust_modeler/projects</code> and the library is in <code>~/.local/share/rust_modeler/library</code>. To keep them somewhere else, set <code>RUST_MODELER_PROJECTS</code> or <code>RUST_MODELER_LIBRARY</code> to a folder before you start the app and your agent.</p>
+</section>
+
+<section id="export">
+<h2>Import and export</h2>
+<p>Choose <b>Export model</b> in the project menu.</p>
+<figure><img src="guide/media/export.webp" width="1420" height="860" loading="lazy" alt="The Export model dialog set to GLB with a baked texture"></figure>
+<div class="wide"><table>
+<thead><tr><th>Format</th><th>Good for</th></tr></thead>
+<tbody>
+<tr><td><b>GLB</b></td><td>Games, Blender and the web. Keeps names, colours and materials</td></tr>
+<tr><td><b>OBJ</b></td><td>Other 3D programs</td></tr>
+<tr><td><b>STL</b></td><td>3D printing. Shape only, no colours</td></tr>
+</tbody></table></div>
+<p>GLB has options for games:</p>
+<ul>
+  <li><b>Merge parts that share a material</b> makes the file faster to draw. Turn it off to move parts separately later.</li>
+  <li><b>Collision</b> adds simple shapes that Godot uses for physics.</li>
+  <li><b>Triangle budget</b> simplifies the model to about that many triangles.</li>
+  <li><b>Bake colours into a texture</b> stores painted detail in a picture, so it stays sharp on a much simpler model.</li>
+</ul>
+<p>Save inside a Godot project and Godot picks the file up by itself.</p>
+<p><b>To import</b> an OBJ, STL or GLB file, ask your agent: "Import ~/models/chair.glb". For a file made in millimetres, say so, and it scales it.</p>
+</section>
+
+<section id="ask">
+<h2>What you can ask for</h2>
+<p>You don't need to know the agent's tools. These are the kinds of work they cover, with things you could say.</p>
+<div class="wide"><table class="ask">
+<thead><tr><th>Kind of work</th><th>For example</th></tr></thead>
+<tbody>
+<tr><td>Build from simple shapes</td><td>"Build a round side table with a turned leg."</td></tr>
+<tr><td>Follow an outline or a path</td><td>"Add a handrail that follows the stairs."</td></tr>
+<tr><td>Cut and join</td><td>"Cut an arched window into this wall."</td></tr>
+<tr><td>Repeat and scatter</td><td>"Put 12 of these posts in a circle", "Scatter small stones on the path."</td></tr>
+<tr><td>Bend, twist and taper</td><td>"Bend this branch down a little."</td></tr>
+<tr><td>Sculpt and carve</td><td>"Round this rock off and press a dent into the top."</td></tr>
+<tr><td>Colour and material</td><td>"Make it worn brass", "Moss on everything that faces up."</td></tr>
+<tr><td>Patterns, pictures and text</td><td>"Give the wall bricks", "Put this logo on the front", "Write OPEN on the sign."</td></tr>
+<tr><td>Check and prepare</td><td>"Check for holes and get it under 20,000 triangles."</td></tr>
+</tbody></table></div>
+<p>The <a href="https://github.com/coluracetam/rust-ai-3d-modeler#-complete-mcp-tool-reference">full tool list</a> is on GitHub, with every argument.</p>
+</section>
+
+<section id="keys">
+<h2>Keys and commands</h2>
+<h3>Every action by name</h3>
+<p>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. This is the quickest way to anything whose key or button you don't know.</p>
+<figure class="clip">
+  <video src="guide/media/command-palette.mp4" poster="guide/media/command-palette.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Finding the clay view and the top view by typing in the command list"></video>
+  <ol>
+    <li data-t="0">Press Ctrl+K anywhere</li>
+    <li data-t="1.6">Type a few letters of what you want</li>
+    <li data-t="2.9">Enter runs it</li>
+    <li data-t="4.4">Arrow keys move through the list</li>
+  </ol>
+</figure>
+<h3>Keys</h3>
+<p><kbd>F1</kbd> shows them in the app.</p>
+<div class="keys">
+<table>
+<caption>Select</caption>
+<tbody>
+<tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></td><td>Part, Surface, Layer</td></tr>
+<tr><td><kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd></td><td>Box, Face, 3D box</td></tr>
+<tr><td><kbd>Tab</kbd></td><td>Next tool</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd></td><td>Box on and off</td></tr>
+<tr><td><kbd>Shift</kbd>+click</td><td>Add</td></tr>
+<tr><td><kbd>Ctrl</kbd>+click</td><td>Remove</td></tr>
+<tr><td><kbd>]</kbd> <kbd>[</kbd></td><td>Grow, shrink</td></tr>
+<tr><td><kbd>I</kbd></td><td>Invert</td></tr>
+<tr><td><kbd>A</kbd></td><td>All faces of the part</td></tr>
+<tr><td><kbd>Esc</kbd> or <kbd>C</kbd></td><td>Clear</td></tr>
+</tbody></table>
+<table>
+<caption>Comment and review</caption>
+<tbody>
+<tr><td><kbd>M</kbd></td><td>Write a comment</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Save the draft, send or reply</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Flip before and after</td></tr>
+<tr><td><kbd>F</kbd></td><td>Show what changed</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Leave the comparison</td></tr>
+</tbody></table>
+<table>
+<caption>View</caption>
+<tbody>
+<tr><td>Middle-drag, <kbd>Alt</kbd>+drag</td><td>Turn</td></tr>
+<tr><td>Right-drag</td><td>Slide</td></tr>
+<tr><td>Scroll</td><td>Zoom</td></tr>
+<tr><td><kbd>F</kbd></td><td>Move to the selection</td></tr>
+<tr><td><kbd>`</kbd></td><td>Fly mode</td></tr>
+</tbody></table>
+<table>
+<caption>Project</caption>
+<tbody>
+<tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Commands</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Projects</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New project</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Redo</td></tr>
+<tr><td><kbd>Del</kbd></td><td>Delete the selected parts</td></tr>
+</tbody></table>
+</div>
+</section>
+
+<section id="trouble">
+<h2>When something is wrong</h2>
+<details><summary>"No agent is listening yet"</summary>
+<p>Your comments are safe. Click <b>Copy what to tell your agent</b> and paste it there. If the agent answers that it doesn't know Spatial Studio, it isn't <a href="#connect">connected</a>. In Claude Code, <code>/mcp</code> shows whether <b>rust-modeler</b> is there.</p></details>
+<details><summary>The agent can't start the app's tools</summary>
+<p>Agents give up on a program that takes long to start, and the first build does. Run <code>cargo build</code> in the project folder yourself, then connect again.</p></details>
+<details><summary>"No sign of the agent"</summary>
+<p>It hasn't done anything in the app for three minutes. Look at the agent's own window: it may be thinking, or asking you for permission. If its session has ended, start a new one and tell it to listen.</p></details>
+<details><summary>The agent stops after one comment</summary>
+<p>Tell it again to keep listening until you say stop. In Codex, check that the <a href="#connect">two waiting lines</a> are in its settings.</p></details>
+<details><summary>I can't open another project, or the agent says it can't start</summary>
+<p>A revision is waiting for you. Accept it, ask for changes or undo it in the <b>Revisions</b> tab.</p></details>
+<details><summary>"Geometry changed" on a comment</summary>
+<p>The faces it was pinned to were rebuilt. Select the place it is about now and click <b>Attach current selection</b>.</p></details>
+<details><summary>I hid something and can't find it</summary>
+<p>Click the eye above the parts list to show every part. If the model looks cut off, turn off the section plane with the knife button.</p></details>
+<details><summary>The window doesn't open</summary>
+<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> and read the last lines. On Linux, check that a Vulkan driver is installed. <code>vulkaninfo --summary</code> should list your graphics card.</p></details>
+<details><summary>Two windows are open</summary>
+<p>Close both and start one. The agent only talks to the window that opened last.</p></details>
+<details><summary>How do I update?</summary>
+<p>Run this in the project folder, then restart the window and connect your agent again. Your projects and library stay as they are.</p>
+<pre><code>git pull
+cargo build</code></pre></details>
+<p>Anything else? <a href="https://github.com/coluracetam/rust-ai-3d-modeler/issues">Tell us on GitHub</a>.</p>
+</section>
+
+</main>
+</div>
+<footer>
+  <p>The clips show the app itself with a small sample room. The agent's steps in them were scripted and shortened, a real agent takes longer.</p>
+  <p><a href="https://github.com/coluracetam/rust-ai-3d-modeler">Source code</a> · <a href="https://github.com/coluracetam/rust-ai-3d-modeler/blob/master/AGENTS.md">How it works inside</a></p>
+</footer>
+</body>
+</html>

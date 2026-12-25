@@ -7,6 +7,9 @@ Instead of forcing users to manually extrude vertices or wrestle with complex 3D
 2. **The User inspects the 3D scene in the live GUI**, selects one or more **connected parts**, **crease-bounded surfaces**, **whole layers**, **painted regions** or **boxed areas**—even across multiple objects at once—and writes **Spatial 3D Comments** (or **Scene comments**), optionally with reference images. By default, the user saves drafts and sends them individually or together.
 3. **Any AI Agent (Claude Code, OpenAI Codex, Google Antigravity, Cursor)** waits with `wait_for_feedback`, activates the user's exact 3D face selections via `select_comment_region`, applies the requested changes inside a revision, verifies them with `capture_viewport` / `capture_studio`, and submits the revision with `finish_revision`. The user compares (including a draggable before/after split), accepts, or requests changes—which reopens the comment and wakes the agent again.
 
+> [!NOTE]
+> **New here? Read the [Spatial Studio guide](https://coluracetam.github.io/rust-ai-3d-modeler/).** It explains the whole app step by step, with a clip for almost everything: installing it, connecting your agent, selecting, commenting, reviewing, the asset library, projects and export.
+
 
 ## How to select and comment
 
