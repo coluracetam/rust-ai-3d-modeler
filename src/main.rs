@@ -16,6 +16,7 @@ pub mod history;
 pub mod io;
 pub mod ipc;
 pub mod library;
+mod listen;
 mod live_merge;
 pub mod mcp;
 mod mcp_content;
@@ -1859,7 +1860,7 @@ fn main() {
                     let mut history = UndoHistory::default();
                     let mut ui_state = UiState::default();
                     let resp = mcp::run_tool(&req, |req| {
-                        mcp::send_to_live_gui(req).unwrap_or_else(|| {
+                        mcp::ask_editor(req, |req| {
                             mcp::execute_headless(
                                 req,
                                 &mut scene,

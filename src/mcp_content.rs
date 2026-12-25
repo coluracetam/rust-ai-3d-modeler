@@ -9,6 +9,7 @@ use std::{fs, io};
 pub const INSTRUCTIONS: &str = "Spatial Studio is a 3D modelling app that you control and the user reviews. \
 Units are metres and +Y is up. \
 To answer the user's feedback: get_comments (or wait_for_feedback to wait for it), select_comment_region for the exact faces they mean, begin_revision with the comment_id, edit, look at the result, finish_revision with a summary. The user then accepts it or asks for changes. \
+Keep listening: the user should not have to send you back to the app after every comment. Once they have asked you to work here or to listen, do not end your turn when a revision is finished, a question is asked or no comment is left. Call wait_for_feedback with the last feedback_batch, work on what it returns, and wait again, until the user tells you to stop or it says window_closed. A wait that returns woke=false is normal: call it again without a word. If your program moves the wait to the background, leave it there; it wakes you. \
 The user watches the window while you work: call report_progress with a few plain words when you start on a comment and at each new step, above all before you think or write for long. \
 Look at your work: capture_views and capture_viewport return the picture itself. Call clear_selection first, because selected parts glow. \
 Before finishing, call check_mesh: it finds holes, flipped faces and parts that float or are too heavy for a game. \

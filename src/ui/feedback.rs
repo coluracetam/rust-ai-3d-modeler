@@ -1320,6 +1320,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_without_an_agent_says_how_to_get_one() {
+        let mut w = Window::new(&["Rounder corners"]);
+        assert!(w.shows("No agent is listening yet"));
+        w.click("Copy what to tell your agent");
+        assert!(w.shows("Copied. Paste it into your agent."));
+        w.editor.ui.agent.begin("get_feedback_state", &json!({"new_wait": true}), &w.editor.scene);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(!w.shows("Copy what to tell your agent"));
+    }
+
+    #[test]
     fn progress_that_cannot_be_shown_is_refused() {
         let mut w = Window::new(&["Rounder corners"]);
         for bad in [

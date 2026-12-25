@@ -96,7 +96,7 @@ pub(super) fn header_button(ui: &mut egui::Ui, scene: &Scene, state: &mut UiStat
         match replied {
             Some(c) => ui.label(format!("The agent wrote in comment #{:02}", c.id)),
             None if waiting && matches!(presence, Presence::Absent | Presence::Idle(_)) => {
-                ui.label("Your comments are saved. An agent gets them as soon as it asks for feedback.")
+                ui.label("Your comments are saved. An agent gets them as soon as it listens.")
             }
             None => ui.label(summary(scene, state).0),
         };
@@ -269,7 +269,7 @@ pub(super) fn on_pin(ctx: &egui::Context, presence: &Presence, comments: &[&Spat
 }
 
 /// Whether what was sent has reached the agent, and when it gets to it.
-pub(super) fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &UiState) {
+pub(super) fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
     let sent = || scene.comments.iter().filter(|c| feedback::Stage::of(c) == feedback::Stage::Sent);
     if sent().next().is_none() {
         return;
@@ -294,6 +294,25 @@ pub(super) fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &UiState) {
     };
     ui.add(egui::Label::new(RichText::new(icon_text(glyph, &text)).small().color(color)).wrap())
         .on_hover_text("Agents pick up comments with the wait_for_feedback tool.");
+    invite(ui, state, &presence);
+}
+
+/// When nobody is there: the words that make an agent listen, and keep listening.
+pub(super) fn invite(ui: &mut egui::Ui, state: &mut UiState, presence: &Presence) {
+    if !matches!(presence, Presence::Absent | Presence::Idle(_)) {
+        return;
+    }
+    let text = RichText::new(icon_text(icon::COPY, "Copy what to tell your agent")).font(medium_font(13.0)).color(ACCENT);
+    let resp = ui.add(egui::Button::new(text).frame(false)).on_hover_ui(|ui| {
+        ui.set_max_width(320.0);
+        ui.label(crate::listen::START);
+        ui.label(small_muted("Say it once: the agent then takes every comment you send. In Claude Code you can also type /mcp__rust-modeler__listen."));
+    });
+    if resp.clicked() {
+        ui.ctx().copy_text(crate::listen::START.into());
+        let text = "Copied. Paste it into your agent.".to_string();
+        state.toast = Some(Toast { text, shown: std::time::Instant::now(), undo_id: None, deleted: None });
+    }
 }
 
 /// What the task bar shows, for a user who is in another program meanwhile.

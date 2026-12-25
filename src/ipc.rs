@@ -2277,6 +2277,8 @@ fn dispatch(
                     "feedback_batch": scene.feedback_batch,
                     "open_comments": open,
                     "drafts_pending": scene.draft_count(),
+                    // No revision can begin until the user has decided about this one.
+                    "review_pending": scene.revisions.iter().find(|r| r.status == crate::review::RevisionStatus::ReadyForReview).map(|r| &r.label),
                     "revision_pending": scene.revisions.iter().any(|r| matches!(r.status, crate::review::RevisionStatus::InProgress | crate::review::RevisionStatus::ReadyForReview)),
                 }),
             )
