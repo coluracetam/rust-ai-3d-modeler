@@ -1,6 +1,7 @@
 use crate::camera::OrbitCamera;
 use crate::history::UndoHistory;
 use crate::ipc::{IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command};
+use crate::listen::Listener;
 use crate::renderer::ViewportShading;
 use crate::scene::Scene;
 use crate::ui::UiState;
@@ -10,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 /// Sends an `IpcRequest` to the running GUI over `/tmp/rust_modeler_ipc.sock`.
@@ -584,12 +586,12 @@ fn tool_definitions() -> Value {
         {"name": "batch", "description": "Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.", "inputSchema": {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}}, "stop_on_error": {"type": "boolean"}}, "required": ["commands"]}},
         {
             "name": "wait_for_feedback",
-            "description": "Block until the user sends comments, replies in a thread, reopens a comment, or accepts, reverts or asks for changes on a revision, then return the open comments with `feedback_batch`. `last_review` tells what they decided about your newest revision; a revision reverted without a `change_request` was not wanted, so ask before trying again. `awaits_agent` marks comments where the last word is the user's. Use it to work in a loop: wait, edit inside a revision, finish_revision, then wait again passing the last feedback_batch as since_batch. Without since_batch it returns immediately if open comments are already waiting. Returns woke=false on timeout; just call again.",
+            "description": "Block until the user sends comments, replies in a thread, reopens a comment, or accepts, reverts or asks for changes on a revision, then return the open comments with `feedback_batch`. `last_review` tells what they decided about your newest revision; a revision reverted without a `change_request` was not wanted, so ask before trying again. `awaits_agent` marks comments where the last word is the user's. Use it to work in a loop: wait, edit inside a revision, finish_revision, then wait again passing the last feedback_batch as since_batch. Without since_batch it returns immediately if open comments are already waiting. Keep the loop going until the user tells you to stop: woke=false only means that nothing came yet, so call again without telling the user. window_closed=true means that they closed the app and you can stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "since_batch": { "type": "integer", "description": "The feedback_batch you last handled; wait for a newer one." },
-                    "timeout_seconds": { "type": "number", "description": "Maximum wait (default 600, max 3600)." }
+                    "timeout_seconds": { "type": "number", "description": "Maximum wait, at most 3600. Leave it out: the default is what your program allows." }
                 }
             }
         },
@@ -771,127 +773,167 @@ pub fn run_mcp_stdio_server() {
     let mut fallback_wire = false;
     let mut fallback_grid = true;
 
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut stdout = io::stdout();
-
-    while let Some((msg, use_content_length)) = read_jsonrpc_message(&mut reader) {
-        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = msg.get("id").cloned();
-
-        // Notifications have no "id" and expect no response
-        if id.is_none() {
-            continue;
+    // Reading in a thread of its own keeps the server awake while an agent waits for feedback.
+    let (sender, messages) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(io::stdin().lock());
+        while let Some(message) = read_jsonrpc_message(&mut reader) {
+            if sender.send(message).is_err() {
+                break;
+            }
         }
-        let req_id = id.unwrap();
+    });
+    serve(&messages, &mut io::stdout(), launch_gui_if_needed, |req| {
+        ask_editor(req, |req| {
+            execute_headless(
+                req,
+                &mut fallback_scene,
+                &mut fallback_camera,
+                &mut fallback_history,
+                &mut fallback_ui,
+                &mut fallback_shading,
+                &mut fallback_wire,
+                &mut fallback_grid,
+            )
+        })
+    });
+}
 
-        let response = match method {
-            "initialize" => {
-                let client_proto = msg
-                    .pointer("/params/protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("2024-11-05");
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": client_proto,
-                        "capabilities": {
-                            "tools": {
-                                "listChanged": false
-                            }
-                        },
-                        "serverInfo": {
-                            "name": "rust-modeler-mcp",
-                            "version": "0.1.0"
-                        },
-                        "instructions": crate::mcp_content::INSTRUCTIONS
-                    }
-                })
-            }
-
-            "ping" => {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {}
-                })
-            }
-
-            "tools/list" => {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "tools": crate::mcp_content::tools_with_hints()
-                    }
-                })
-            }
-
-            "tools/call" => {
-                let tool_name = msg
-                    .pointer("/params/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let args = msg
-                    .pointer("/params/arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-
-                let req = IpcRequest {
-                    tool: tool_name,
-                    args,
-                };
-                let ipc_resp = run_tool(&req, |req| {
-                    send_to_live_gui(req).unwrap_or_else(|| {
-                        execute_headless(
-                            req,
-                            &mut fallback_scene,
-                            &mut fallback_camera,
-                            &mut fallback_history,
-                            &mut fallback_ui,
-                            &mut fallback_shading,
-                            &mut fallback_wire,
-                            &mut fallback_grid,
-                        )
-                    })
-                });
-
-                let text_payload = serde_json::to_string_pretty(&json!({
-                    "ok": ipc_resp.ok,
-                    "message": ipc_resp.message,
-                    "data": ipc_resp.data,
-                }))
-                .unwrap_or_else(|_| ipc_resp.message.clone());
-
-                let mut content = vec![json!({ "type": "text", "text": text_payload })];
-                content.extend(crate::mcp_content::pictures(&req.tool, &ipc_resp));
-
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": content,
-                        "isError": !ipc_resp.ok
-                    }
-                })
-            }
-
-            _ => {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("Method not found: {method}")
-                    }
-                })
-            }
-        };
-
-        write_jsonrpc_message(&mut stdout, &response, use_content_length);
+/// Send a call to the open window, or to `headless` when there is none.
+pub fn ask_editor(req: &IpcRequest, headless: impl FnOnce(&IpcRequest) -> IpcResponse) -> IpcResponse {
+    let live = send_to_live_gui(req);
+    let window = live.is_some();
+    let mut response = live.unwrap_or_else(|| headless(req));
+    // Someone who waits for the user has to know when the window is gone.
+    if req.tool == "get_feedback_state" && let Some(data) = response.data.as_object_mut() {
+        data.insert("window".into(), json!(window));
     }
+    response
+}
+
+/// Answer an agent until its program closes the connection.
+fn serve(
+    messages: &Receiver<(Value, bool)>,
+    out: &mut impl Write,
+    launch: impl Fn() -> IpcResponse,
+    mut call: impl FnMut(&IpcRequest) -> IpcResponse,
+) {
+    let mut listener = Listener::default();
+    let mut framed = false;
+    loop {
+        let next = if listener.is_waiting() {
+            messages.recv_timeout(crate::listen::POLL)
+        } else {
+            messages.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let msg = match next {
+            Ok((msg, content_length)) => {
+                framed = content_length;
+                Some(msg)
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            // The session has ended; nobody would read the answer.
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        match msg {
+            Some(msg) => {
+                if let Some(response) = answer(&msg, &mut listener, &launch, &mut call) {
+                    write_jsonrpc_message(out, &response, framed);
+                }
+            }
+            None => {
+                if let Some((id, response)) = listener.poll(&mut call) {
+                    write_jsonrpc_message(out, &tool_result(&id, "wait_for_feedback", &response, None), framed);
+                } else if let Some(progress) = listener.sign_of_life() {
+                    write_jsonrpc_message(out, &progress, framed);
+                }
+            }
+        }
+    }
+}
+
+/// The answer to one message, or `None` when there is nothing to say (yet).
+fn answer(
+    msg: &Value,
+    listener: &mut Listener,
+    launch: impl Fn() -> IpcResponse,
+    call: &mut impl FnMut(&IpcRequest) -> IpcResponse,
+) -> Option<Value> {
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = &msg["params"];
+    // Notifications have no "id" and expect no response
+    let Some(req_id) = msg.get("id") else {
+        if method == "notifications/cancelled" {
+            listener.cancel(&params["requestId"]);
+        }
+        return None;
+    };
+    let result = match method {
+        "initialize" => {
+            listener.connected(params);
+            json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "prompts": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "rust-modeler-mcp",
+                    "version": "0.1.0"
+                },
+                "instructions": crate::mcp_content::INSTRUCTIONS
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": crate::mcp_content::tools_with_hints() }),
+        "prompts/list" => json!({ "prompts": crate::listen::prompts() }),
+        "prompts/get" => match crate::listen::prompt(params["name"].as_str().unwrap_or("")) {
+            Some(prompt) => prompt,
+            None => return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32602, "message": "There is no such prompt" }
+            })),
+        },
+        "tools/call" => {
+            let req = IpcRequest {
+                tool: params["name"].as_str().unwrap_or("").to_string(),
+                args: params.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            };
+            if req.tool == "wait_for_feedback" {
+                // Answered by `serve`, once there is something to say.
+                let (id, replaced) = listener.start(req_id.clone(), params)?;
+                return Some(tool_result(&id, &req.tool, &replaced, None));
+            }
+            let response = run_tool_with(&req, &launch, call);
+            let next = listener.after(&req, &response);
+            return Some(tool_result(req_id, &req.tool, &response, next));
+        }
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }));
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": result }))
+}
+
+/// What a tool answered, with its pictures and what the agent should do next.
+fn tool_result(id: &Value, tool: &str, response: &IpcResponse, next: Option<String>) -> Value {
+    let mut payload = json!({ "ok": response.ok, "message": response.message, "data": response.data });
+    if let Some(next) = next {
+        payload["next"] = json!(next);
+    }
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| response.message.clone());
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    content.extend(crate::mcp_content::pictures(tool, response));
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": content, "isError": !response.ok }
+    })
 }
 
 /// Run one tool call from an agent. `--mcp` and `--cmd` both go through here, so they offer the
@@ -912,60 +954,8 @@ fn run_tool_with(
 ) -> IpcResponse {
     match req.tool.as_str() {
         "launch_gui_window" => launch(),
-        "wait_for_feedback" => wait_for_feedback(&req.args, call),
+        "wait_for_feedback" => crate::listen::wait_for_feedback(&req.args, call),
         _ => call(req),
-    }
-}
-
-/// Block until the user sends feedback, then return the open comments.
-///
-/// Without `since_batch` it returns at once when open comments are waiting; otherwise it waits
-/// for the next batch. Polls the editor (or the headless scene file) so the GUI never blocks.
-pub fn wait_for_feedback(
-    args: &Value,
-    mut call: impl FnMut(&IpcRequest) -> IpcResponse,
-) -> IpcResponse {
-    let timeout = Duration::from_secs_f64(
-        args.get("timeout_seconds")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(600.0)
-            .clamp(1.0, 3600.0),
-    );
-    let since = args.get("since_batch").and_then(|v| v.as_u64());
-    let state_req = IpcRequest {
-        tool: "get_feedback_state".into(),
-        args: json!({}),
-    };
-    let start = std::time::Instant::now();
-    loop {
-        let state = call(&state_req);
-        if !state.ok {
-            return state;
-        }
-        let batch = state.data["feedback_batch"].as_u64().unwrap_or(0);
-        let open = state.data["open_comments"].as_u64().unwrap_or(0);
-        let ready = match since {
-            Some(since) => batch > since,
-            None => open > 0,
-        };
-        if ready {
-            let mut resp = call(&IpcRequest {
-                tool: "get_comments".into(),
-                args: json!({}),
-            });
-            if let Some(data) = resp.data.as_object_mut() {
-                data.insert("woke".into(), json!(true));
-            }
-            resp.message = format!("New feedback (batch {batch}). {}", resp.message);
-            return resp;
-        }
-        if start.elapsed() >= timeout {
-            return IpcResponse::success(
-                "No new feedback yet; call wait_for_feedback again with the same since_batch",
-                json!({"woke": false, "feedback_batch": batch, "open_comments": open}),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -1326,6 +1316,41 @@ mod tests {
             run("get_scene_info"),
             (false, vec!["get_scene_info".to_string()])
         );
+    }
+
+    /// A wait once blocked the server: nothing else was answered, and it went on after the
+    /// session had ended.
+    #[test]
+    fn an_agent_that_waits_can_still_ask_cancel_and_leave() {
+        let (sender, messages) = std::sync::mpsc::channel();
+        let send = |msg: Value| sender.send((msg, false)).unwrap();
+        let wait = |id: u64| json!({"id": id, "method": "tools/call", "params": {"name": "wait_for_feedback", "arguments": {"since_batch": 1}}});
+        send(json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "claude-code"}}}));
+        send(wait(2));
+        send(json!({"id": 3, "method": "ping"}));
+        send(json!({"id": 4, "method": "tools/call", "params": {"name": "get_scene_info"}}));
+        send(json!({"method": "notifications/cancelled", "params": {"requestId": 2}}));
+        send(json!({"id": 5, "method": "prompts/get", "params": {"name": "listen"}}));
+        send(wait(6));
+        let mut sender = Some(sender);
+        let mut asked = 0;
+        let mut out = Vec::new();
+        serve(&messages, &mut out, || panic!("not asked for"), |req| {
+            if req.tool == "get_feedback_state" {
+                asked += 1;
+                // Comments arrive, then the session ends.
+                if asked == 2 {
+                    sender = None;
+                    return IpcResponse::success("", json!({"window": true, "feedback_batch": 2, "open_comments": 1}));
+                }
+            }
+            IpcResponse::success("", json!({"window": true, "feedback_batch": 1, "open_comments": 1}))
+        });
+        let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let ids: Vec<_> = answers.iter().map(|a| a["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [1, 3, 4, 5, 6]);
+        assert!(answers[4]["result"]["content"][0]["text"].as_str().unwrap().contains("New feedback (batch 2)"));
+        assert!(answers[0]["result"]["instructions"].as_str().unwrap().contains("Keep listening"));
     }
 
     /// The suite must not read or write the unsaved work, projects or library of whoever runs it.

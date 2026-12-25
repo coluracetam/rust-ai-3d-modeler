@@ -166,7 +166,17 @@ finish_revision { revision_id, summary, screenshots: [path] }
 wait_for_feedback { since_batch: <feedback_batch from the last call> }
 ```
 
-`wait_for_feedback` polls the editor (or the headless scene file) every half second, so the GUI never blocks. It returns the open comments plus `feedback_batch`; pass that number back as `since_batch` to wait for the next batch. It also wakes when the user replies in a thread, reopens a comment, or accepts, reverts or requests changes on a revision (`last_review` says which). On timeout it returns `woke: false`; call it again.
+`wait_for_feedback` polls the editor (or the headless scene file) every half second, so the GUI never blocks. It returns the open comments plus `feedback_batch`; pass that number back as `since_batch` to wait for the next batch. It also wakes when the user replies in a thread, reopens a comment, or accepts, reverts or requests changes on a revision (`last_review` says which). On timeout it returns `woke: false`; call it again. When the user closes the window it returns `window_closed: true`, and the agent can stop.
+
+**Say it once.** Tell your agent "Listen for my comments in Spatial Studio and keep listening until I tell you to stop", or type `/mcp__rust-modeler__listen` in Claude Code. The server reminds the agent to go back to waiting after every revision and question, so you do not have to send it to the app again. How long one wait lasts depends on the agent's program: an hour in Claude Code (which moves it to the background, so you can go on chatting), 50 seconds in Codex, 10 minutes elsewhere. For Codex, allow longer waits in `~/.codex/config.toml`, so that it does not have to ask every minute:
+
+```toml
+[mcp_servers.rust-modeler]
+command = "/path/to/rust-ai-3d-modeler/target/debug/rust_modeler"
+args = ["--mcp"]
+tool_timeout_sec = 3600
+env = { RUST_MODELER_WAIT_SECONDS = "3500" }
+```
 
 While the agent works, the window shows what it is doing (reading, thinking, building, looking, checking or writing), on which comment and for how long: in the header, on a card above the comments, on the comment and its pin, in the status bar and in the window title. It works that out from the tool calls; between two calls it can only say "Thinking". `report_progress` puts the agent's own words there. After three minutes without a call the window says that there is no sign of the agent.
 

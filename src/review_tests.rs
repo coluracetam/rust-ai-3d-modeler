@@ -659,9 +659,9 @@ fn drafts_are_hidden_until_sent_and_change_requests_reopen_comments() {
     assert_eq!(e.call("get_comments", json!({})).data["count"], 1);
 
     // wait_for_feedback returns at once for waiting comments, and times out otherwise.
-    let resp = crate::mcp::wait_for_feedback(&json!({}), |req| e.call(&req.tool, req.args.clone()));
+    let resp = crate::listen::wait_for_feedback(&json!({}), |req| e.call(&req.tool, req.args.clone()));
     assert_eq!(resp.data["woke"], true);
-    let resp = crate::mcp::wait_for_feedback(
+    let resp = crate::listen::wait_for_feedback(
         &json!({"since_batch": 1, "timeout_seconds": 1}),
         |req| e.call(&req.tool, req.args.clone()),
     );
@@ -695,7 +695,7 @@ fn drafts_are_hidden_until_sent_and_change_requests_reopen_comments() {
     assert_eq!(comment.status, CommentStatus::Open);
     assert_eq!(comment.replies.last().unwrap().text, "Only the top half");
     assert_eq!(e.scene.feedback_batch, 2);
-    let resp = crate::mcp::wait_for_feedback(
+    let resp = crate::listen::wait_for_feedback(
         &json!({"since_batch": 1, "timeout_seconds": 1}),
         |req| e.call(&req.tool, req.args.clone()),
     );

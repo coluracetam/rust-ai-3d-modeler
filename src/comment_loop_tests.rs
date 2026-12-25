@@ -42,7 +42,7 @@ impl Editor {
 /// What the agent gets from `wait_for_feedback`, or `None` when nothing woke it.
 fn wait(e: &mut Editor, since: &mut u64) -> Option<Value> {
     let args = json!({"since_batch": *since, "timeout_seconds": 1});
-    let r = crate::mcp::wait_for_feedback(&args, |req| e.call(&req.tool, req.args.clone()));
+    let r = crate::listen::wait_for_feedback(&args, |req| e.call(&req.tool, req.args.clone()));
     assert!(r.ok, "{}", r.message);
     *since = r.data["feedback_batch"].as_u64().unwrap();
     (r.data["woke"] == true).then_some(r.data)

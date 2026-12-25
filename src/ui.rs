@@ -1854,7 +1854,7 @@ fn draw_status_bar(ctx: &egui::Context, scene: &Scene, state: &UiState) {
                     }
                     agent::recent(ui, state, 10);
                     ui.separator();
-                    ui.label(small_muted("Agents call wait_for_feedback to pick up comments as soon as you send them."));
+                    ui.label(small_muted("An agent that listens gets your comments as soon as you send them."));
                 });
                 if drafts > 0 {
                     ui.separator();
@@ -4382,6 +4382,8 @@ fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
     if !state.auto_send {
         ui.label(small_muted(icon_text(icon::LOCK_SIMPLE, "Drafts stay here until you send them.")));
     }
+    let presence = state.agent.presence(scene);
+    agent::invite(ui, state, &presence);
 }
 
 fn revisions_tab(

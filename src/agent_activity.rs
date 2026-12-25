@@ -140,13 +140,20 @@ impl AgentActivity {
 
     pub fn begin_at(&mut self, tool: &str, args: &Value, scene: &Scene, now: Instant) -> Option<Call> {
         if tool == "get_feedback_state" {
+            // Going back to waiting ends the work in hand. A wait can also go on in the background
+            // while the agent does something else.
+            let gap = self.listening.is_none_or(|t| now.saturating_duration_since(t) >= LISTENING);
+            if args["new_wait"] == true || gap {
+                self.turn = None;
+                self.focus = None;
+                self.note = None;
+            }
             self.listening = Some(now);
             return None;
         }
-        // It was waiting, or has been away: this is new work.
-        let waited = self.listening > self.last;
+        // It has been away: this is new work.
         let away = self.last.is_some_and(|t| now.saturating_duration_since(t) > GONE);
-        if self.turn.is_none() || waited || away {
+        if self.turn.is_none() || away {
             self.turn = Some(now);
             self.focus = None;
             self.note = None;
@@ -262,7 +269,7 @@ impl AgentActivity {
         let blocked = scene.revisions.iter().any(|r| r.status == RevisionStatus::ReadyForReview);
         let to_do = || scene.comments.iter().filter(|c| c.awaits_agent() && self.has_read(c));
         let listening = self.listening.is_some_and(|t| ago(t) < LISTENING);
-        if self.running.is_none() && open.is_none() && listening && self.listening > self.last {
+        if self.running.is_none() && open.is_none() && listening && self.turn.is_none() {
             return Presence::Listening;
         }
         let Some(last) = self.last.map(ago) else {
@@ -491,6 +498,21 @@ mod tests {
         assert_eq!(a.work(S).comments, [2]);
         a.activity.focus = None;
         assert_eq!(a.work(S).comments, [1, 2]);
+    }
+
+    /// Claude Code keeps a long wait going in the background while the user asks for other things.
+    #[test]
+    fn a_wait_in_the_background_does_not_hide_the_work() {
+        let mut a = Agent::new(&[]);
+        a.call("get_feedback_state", json!({"new_wait": true}));
+        assert_eq!(a.after(S), Presence::Listening);
+        a.call("add_primitive", json!({"shape": "cube", "name": "Shelf"}));
+        for _ in 0..5 {
+            a.call("get_feedback_state", json!({"new_wait": false}));
+            assert!(matches!(a.after(S), Presence::Working(_)));
+        }
+        a.call("get_feedback_state", json!({"new_wait": true}));
+        assert_eq!(a.after(S), Presence::Listening);
     }
 
     #[test]
