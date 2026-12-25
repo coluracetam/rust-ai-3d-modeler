@@ -246,6 +246,17 @@ pub fn after_action(
     }
 }
 
+/// Ask for a project file, starting with the one that is open. A project without a file is
+/// offered a free name among the others; there is nothing to recover for it yet.
+fn ask_project_file(state: &mut UiState, scene: &Scene, mode: &str) {
+    state.project_file = match &scene.project_path {
+        Some(path) => path.clone(),
+        None if mode == "save" => crate::project::suggested_path(&scene.project_name).to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    state.project_dialog = Some(mode.into());
+}
+
 fn open_projects(state: &mut UiState, focus_new: bool) {
     state.projects.open = true;
     state.projects.scanned = None;
@@ -320,7 +331,7 @@ impl Default for UiState {
             last_error: None,
             agent: Default::default(),
             project_dialog: None,
-            project_file: "project.spatial.json".into(),
+            project_file: String::new(),
             outliner_search: String::new(),
             feedback: feedback::Feedback::default(),
             review_tab: 0,
@@ -1623,7 +1634,7 @@ pub fn draw_ui(
         if scene.project_path.is_some() {
             action(state, "save_project", serde_json::json!({}));
         } else {
-            state.project_dialog = Some("save".into());
+            ask_project_file(state, scene, "save");
         }
     }
     if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
@@ -1694,11 +1705,11 @@ fn draw_header(
                         ui.close_menu();
                     }
                     if item(ui, icon::FLOPPY_DISK, "Save project as…", "", true) {
-                        state.project_dialog = Some("save".into());
+                        ask_project_file(state, scene, "save");
                         ui.close_menu();
                     }
                     if item(ui, icon::CLOCK_COUNTER_CLOCKWISE, "Recover autosave…", "", true) {
-                        state.project_dialog = Some("recover".into());
+                        ask_project_file(state, scene, "recover");
                         ui.close_menu();
                     }
                     if item(ui, icon::EXPORT, "Export model…", "", true) {
@@ -1753,7 +1764,7 @@ fn draw_header(
                         if scene.project_path.is_some() {
                             action(state, "save_project", json!({}));
                         } else {
-                            state.project_dialog = Some("save".into());
+                            ask_project_file(state, scene, "save");
                         }
                     }
                     ui.add_space(4.0);
@@ -3746,7 +3757,7 @@ fn draw_library_view(
                     state.library.save_open = false;
                     library_open_export(state, &root, None);
                 }
-                ui.allocate_ui(egui::vec2(280.0, 32.0), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(280.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     search_field(ui, &mut state.library.search, "Search assets…");
                 });
             });
@@ -5002,11 +5013,7 @@ fn draw_viewport(
 
         // Contextual hint (bottom-left)
         let mode_hint = if state.fly_active {
-            format!(
-                "Fly · WASD move · Q/E down/up · Shift fast · Ctrl slow · Scroll speed ({:.1} {}/s) · Click selects at the crosshair · Esc exits",
-                state.fly_speed,
-                scene.units
-            )
+            fly_hint(state.fly_speed, scene)
         } else if comparing {
             "Space flips before and after · F frames the changes · Esc goes back".to_string()
         } else if state.measure_active {
@@ -5908,13 +5915,13 @@ fn draw_command_palette(
             if scene.project_path.is_some() {
                 action(state, "save_project", json!({}));
             } else {
-                state.project_dialog = Some("save".into());
+                ask_project_file(state, scene, "save");
             }
         }
-        Cmd::SaveAs => state.project_dialog = Some("save".into()),
+        Cmd::SaveAs => ask_project_file(state, scene, "save"),
         Cmd::Open => open_projects(state, false),
         Cmd::New => open_projects(state, true),
-        Cmd::Recover => state.project_dialog = Some("recover".into()),
+        Cmd::Recover => ask_project_file(state, scene, "recover"),
         Cmd::Export => state.show_io_modal = true,
         Cmd::SendDrafts => feedback::send_all(scene, state),
         Cmd::AutoSend => state.auto_send = !state.auto_send,
@@ -5989,7 +5996,7 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                         action(
                             state,
                             if mode == "save" { "save_project" } else { "open_project" },
-                            json!({"path": state.project_file.trim(), "recover": mode == "recover"}),
+                            json!({"path": expand_home(&state.project_file), "recover": mode == "recover"}),
                         );
                         state.project_dialog = None;
                     }
@@ -6130,99 +6137,128 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
 
     if state.show_shortcuts {
         let mut open = true;
-        let spaced = ["Enter", "K", "N", "S", "Z", "Shift+Z"].map(|k| command_key(k).replace('+', " + "));
-        let [submit_key, palette_key, new_key, save_key, undo_key, redo_key] =
-            spaced.each_ref().map(String::as_str);
-        egui::Window::new("Keyboard shortcuts")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(400.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                for (group, rows) in [
-                    (
-                        "Select",
-                        &[
-                            ("1  2  3", "Part · Surface · Layer"),
-                            ("4  5  6", "Box · Face · 3D box"),
-                            ("3D box", "Click a surface to place it, drag handles to resize"),
-                            ("I", "Invert selection"),
-                            ("Ctrl + C", "Toggle the box selector"),
-                            ("Box: drag", "Select visible faces in a rectangle"),
-                            ("Tab", "Cycle selection mode"),
-                            ("Shift + click", "Add to selection"),
-                            ("Ctrl + click", "Remove from selection"),
-                            ("A", "Select all faces of the active part"),
-                            ("]  /  [", "Grow / shrink selection"),
-                            ("Esc  or  C", "Clear selection"),
-                            ("M", "Write a comment"),
-                            (submit_key, "Save a draft, send or reply"),
-                        ][..],
-                    ),
-                    (
-                        "Navigate",
-                        &[
-                            ("Middle-drag  /  Alt + drag", "Orbit"),
-                            ("Right-drag  /  Shift + middle", "Pan"),
-                            ("Scroll", "Zoom"),
-                            ("F", "Frame selection"),
-                            ("`  (backtick)", "Enter / leave fly mode"),
-                        ][..],
-                    ),
-                    (
-                        "Review",
-                        &[
-                            ("Space", "Flip between before and after"),
-                            ("F", "Frame what changed"),
-                            ("Esc", "Back to the live scene"),
-                        ][..],
-                    ),
-                    (
-                        "Fly mode",
-                        &[
-                            ("W A S D  /  arrows", "Move"),
-                            ("Q  /  E  or  Space", "Down / up"),
-                            ("Mouse", "Look around"),
-                            ("Shift  /  Ctrl", "Fast / slow"),
-                            ("Scroll", "Change fly speed"),
-                            ("Click", "Select at the crosshair"),
-                            ("Esc  /  `  /  right-click", "Leave fly mode"),
-                        ][..],
-                    ),
-                    (
-                        "Project",
-                        &[
-                            (palette_key, "Command palette"),
-                            (new_key, "New project"),
-                            (save_key, "Save project"),
-                            (undo_key, "Undo"),
-                            (redo_key, "Redo"),
-                            ("Drop images", "Attach references to your next comment"),
-                            ("F1  or  ?", "Toggle this panel"),
-                        ][..],
-                    ),
-                ] {
-                    eyebrow(ui, group);
-                    egui::Grid::new(group)
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .show(ui, |ui| {
-                            for (keys, what) in rows {
-                                ui.label(
-                                    RichText::new(*keys).font(medium_font(13.0)).color(ACCENT),
-                                );
-                                ui.label(RichText::new(*what).size(13.5));
-                                ui.end_row();
-                            }
-                        });
-                    ui.add_space(8.0);
-                }
-            });
+        shortcuts_window(ctx, &mut open);
         if !open || (escape && !state.modal_open()) {
             state.show_shortcuts = false;
         }
     }
+}
+
+/// Every key, in two columns where there is room. It scrolls when the window is lower than the list.
+fn shortcuts_window(ctx: &egui::Context, open: &mut bool) {
+    let spaced = ["Enter", "K", "O", "N", "S", "Z", "Shift+Z"].map(|k| command_key(k).replace('+', " + "));
+    let [submit_key, palette_key, projects_key, new_key, save_key, undo_key, redo_key] =
+        spaced.each_ref().map(String::as_str);
+    let groups: [(&str, &[(&str, &str)]); 5] = [
+        (
+            "Select",
+            &[
+                ("1  2  3", "Part · Surface · Layer"),
+                ("4  5  6", "Box · Face · 3D box"),
+                ("3D box", "Click a surface to place it, drag handles to resize"),
+                ("I", "Invert selection"),
+                ("Ctrl + C", "Toggle the box selector"),
+                ("Box: drag", "Select visible faces in a rectangle"),
+                ("Tab", "Cycle selection mode"),
+                ("Shift + click", "Add to selection"),
+                ("Ctrl + click", "Remove from selection"),
+                ("A", "Select all faces of the active part"),
+                ("]  /  [", "Grow / shrink selection"),
+                ("Esc  or  C", "Clear selection"),
+                ("M", "Write a comment"),
+                (submit_key, "Save a draft, send or reply"),
+            ],
+        ),
+        (
+            "Navigate",
+            &[
+                ("Middle-drag  /  Alt + drag", "Orbit"),
+                ("Right-drag  /  Shift + middle", "Pan"),
+                ("Scroll", "Zoom"),
+                ("F", "Frame selection"),
+                ("`  (backtick)", "Enter / leave fly mode"),
+            ],
+        ),
+        (
+            "Review",
+            &[
+                ("Space", "Flip between before and after"),
+                ("F", "Frame what changed"),
+                ("Esc", "Back to the live scene"),
+            ],
+        ),
+        (
+            "Fly mode",
+            &[
+                ("W A S D  /  arrows", "Move"),
+                ("Q  /  E  or  Space", "Down / up"),
+                ("Mouse", "Look around"),
+                ("Shift  /  Ctrl", "Fast / slow"),
+                ("Scroll", "Change fly speed"),
+                ("Click", "Select at the crosshair"),
+                ("Esc  /  `  /  right-click", "Leave fly mode"),
+            ],
+        ),
+        (
+            "Project",
+            &[
+                (palette_key, "Command palette"),
+                (projects_key, "Projects"),
+                (new_key, "New project"),
+                (save_key, "Save project"),
+                (undo_key, "Undo"),
+                (redo_key, "Redo"),
+                ("Del", "Delete the selected parts"),
+                ("Drop images", "Attach references to your next comment"),
+                ("F1  or  ?", "Toggle this panel"),
+            ],
+        ),
+    ];
+    let list = |ui: &mut egui::Ui, groups: &[(&str, &[(&str, &str)])]| {
+        for (group, rows) in groups {
+            eyebrow(ui, group);
+            egui::Grid::new(group).num_columns(2).min_row_height(20.0).spacing([18.0, 5.0]).show(ui, |ui| {
+                for (keys, what) in *rows {
+                    ui.label(RichText::new(*keys).font(medium_font(13.0)).color(ACCENT));
+                    ui.label(RichText::new(*what).size(13.5));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+        }
+    };
+    let screen = ctx.screen_rect().size();
+    egui::Window::new("Keyboard shortcuts")
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            egui::ScrollArea::vertical().max_height((screen.y - 110.0).max(120.0)).show(ui, |ui| {
+                if screen.x < 940.0 {
+                    return list(ui, &groups);
+                }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 28.0;
+                    for half in [&groups[..2], &groups[2..]] {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            list(ui, half);
+                        });
+                    }
+                });
+            });
+        });
+}
+
+/// Speeds are in metres; the user reads them in the project's unit.
+fn fly_hint(speed: f32, scene: &Scene) -> String {
+    format!(
+        "Fly · WASD move · Q/E down/up · Shift fast · Ctrl slow · Scroll speed ({:.1} {}/s) · Click selects at the crosshair · Esc exits",
+        speed * scene.unit_factor(),
+        scene.units
+    )
 }
 
 pub fn measurement_text(points: &[Vec3], factor: f32, unit: &str) -> Option<String> {
@@ -6278,6 +6314,67 @@ mod tests {
         state.agent.begin("get_feedback_state", &serde_json::json!({}), &scene);
         assert_eq!(agent::summary(&scene, &state).0, "Agent listening for feedback");
         assert!(agent::changes_in(&scene, &state).unwrap() <= std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn save_and_recover_start_with_the_right_file() {
+        use crate::ipc::{IpcRequest, execute_ipc_command};
+        let dir = std::env::temp_dir().join(format!("rust_modeler_dialog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
+        let mut scene = Scene::empty();
+        scene.project_name = "Castle".into();
+        let mut state = UiState::default();
+        let save = |scene: &mut Scene, path: &str| {
+            let request = IpcRequest { tool: "save_project".into(), args: serde_json::json!({ "path": path }) };
+            let (mut camera, mut history) = (OrbitCamera::default(), UndoHistory::default());
+            let (shading, state) = (&mut ViewportShading::StudioLit, &mut UiState::default());
+            execute_ipc_command(&request, scene, &mut camera, &mut history, state, shading, &mut false, &mut true)
+        };
+
+        // The projects folder does not exist yet; saving there makes it.
+        ask_project_file(&mut state, &scene, "save");
+        let castle = dir.join("Castle.spatial.json").to_string_lossy().into_owned();
+        assert_eq!(state.project_file, castle);
+        assert!(save(&mut scene, &state.project_file).ok);
+
+        // From then on both dialogs are about the open project.
+        for mode in ["save", "recover"] {
+            state.project_file.clear();
+            ask_project_file(&mut state, &scene, mode);
+            assert_eq!((state.project_file.as_str(), state.project_dialog.as_deref()), (&castle[..], Some(mode)));
+        }
+
+        // Another project with the same title gets a name of its own and has no autosave.
+        scene.project_path = None;
+        ask_project_file(&mut state, &scene, "save");
+        assert_eq!(state.project_file, dir.join("Castle 2.spatial.json").to_string_lossy());
+        ask_project_file(&mut state, &scene, "recover");
+        assert_eq!(state.project_file, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fly_speed_is_shown_in_the_unit_of_the_project() {
+        let mut scene = Scene::empty();
+        assert!(fly_hint(1.5, &scene).contains("(1.5 m/s)"));
+        scene.units = "cm".into();
+        assert!(fly_hint(1.5, &scene).contains("(150.0 cm/s)"));
+    }
+
+    #[test]
+    fn the_key_list_stays_inside_the_window() {
+        for size in [egui::vec2(1920.0, 1000.0), egui::vec2(1280.0, 720.0), egui::vec2(800.0, 600.0)] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let _ = ctx.run(input, |ctx| shortcuts_window(ctx, &mut true));
+            }
+            let window = ctx.memory(|m| m.area_rect(egui::Id::new("Keyboard shortcuts"))).unwrap();
+            assert!(screen.contains_rect(window), "{window:?} is cut off in {size:?}");
+        }
     }
 
     #[test]
