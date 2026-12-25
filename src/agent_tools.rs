@@ -384,6 +384,9 @@ fn points2(v: &Value) -> Vec<Vec2> {
 }
 
 fn place_new_object(scene: &mut Scene, idx: usize, args: &Value) -> Value {
+    if args["name"].is_null() {
+        scene.make_name_free(idx);
+    }
     let obj = &mut scene.objects[idx];
     obj.transform.translation = parse_vec3(&args["position"], Vec3::ZERO);
     obj.transform.rotation_deg = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
@@ -977,7 +980,7 @@ pub fn dispatch(
             let idx = scene.add_mesh_object(name, mesh, color);
             scene.objects[idx].flat_shading = true;
             let data = place_new_object(scene, idx, args);
-            IpcResponse::success(format!("Added '{name}' (object_id={})", data["object_id"]), data)
+            IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
         }
 
         "add_loft" => {
@@ -996,7 +999,7 @@ pub fn dispatch(
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Loft");
             let idx = scene.add_mesh_object(name, mesh, color);
             let data = place_new_object(scene, idx, args);
-            IpcResponse::success(format!("Added '{name}' (object_id={})", data["object_id"]), data)
+            IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
         }
 
         // --------------------------------------------------------------- deformers
@@ -1142,10 +1145,11 @@ pub fn dispatch(
             let default_name = format!("{} Scatter", template.name);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(&default_name).to_string();
             let mut ids = Vec::new();
+            let mut warnings = Vec::new();
             if bool_arg(args, "merge", true) {
                 let mut merged = Mesh::default();
                 for m in &transforms {
-                    crate::modeling::append(&mut merged, &crate::modeling::transformed(&template.mesh, *m * base));
+                    crate::modeling::join(&mut merged, &crate::modeling::transformed(&template.mesh, *m * base));
                 }
                 merged.recalculate_normals();
                 merged.bump_version();
@@ -1155,17 +1159,30 @@ pub fn dispatch(
                 obj.mesh = merged;
                 obj.voxel_grid = None;
                 obj.transform = Default::default();
+                if !obj.textures.is_empty() {
+                    obj.textures.clear();
+                    warnings.push("The copies are without the texture layers; use merge=false to keep them");
+                }
                 ids.push(obj.id);
                 scene.objects.push(obj);
+                if args["name"].is_null() {
+                    scene.make_name_free(scene.objects.len() - 1);
+                }
             } else {
-                for (i, m) in transforms.iter().enumerate() {
+                // The copies share the source's mesh, and each can be turned around its own origin.
+                let taken: HashSet<String> = scene.objects.iter().map(|o| o.name.to_lowercase()).collect();
+                let mut names = (1..).map(|n| format!("{name} {n}")).filter(|n| !taken.contains(&n.to_lowercase()));
+                for m in &transforms {
+                    let (scale, rotation, translation) = (*m * base).to_scale_rotation_translation();
+                    let (x, y, z) = rotation.to_euler(glam::EulerRot::XYZ);
                     let mut obj = template.clone();
                     obj.id = scene.alloc_id();
-                    obj.name = format!("{name} {}", i + 1);
-                    obj.mesh = crate::modeling::transformed(&template.mesh, *m * base);
-                    obj.mesh.recalculate_normals();
+                    obj.name = names.next().unwrap_or_default();
+                    obj.mesh.clear_selection();
                     obj.voxel_grid = None;
-                    obj.transform = Default::default();
+                    obj.transform.translation = translation;
+                    obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+                    obj.transform.scale = scale;
                     ids.push(obj.id);
                     scene.objects.push(obj);
                 }
@@ -1173,7 +1190,7 @@ pub fn dispatch(
             scene.selected_object = scene.objects.iter().position(|o| Some(o.id) == ids.first().copied());
             IpcResponse::success(
                 format!("Scattered {} copies of '{}' onto '{}'", transforms.len(), template.name, scene.objects[tidx].name),
-                json!({"copies": transforms.len(), "object_ids": ids, "merged": ids.len() == 1 && transforms.len() > 1}),
+                json!({"copies": transforms.len(), "object_ids": ids, "merged": ids.len() == 1 && transforms.len() > 1, "warnings": warnings}),
             )
         }
 

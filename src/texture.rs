@@ -2,7 +2,7 @@
 //! image projected straight onto the part from a rectangle in its local space, so it needs no
 //! UV unwrap, survives mesh edits and costs no triangles. The viewport shader, the texture
 //! baker and the tests all evaluate a layer the same way (`TextureLayer::sample`).
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -189,6 +189,29 @@ impl TextureLayer {
         let (u, v) = self.uv(point, normal)?;
         let [r, g, b, a] = self.image.sample(u, v);
         Some([r, g, b, a * self.opacity.clamp(0.0, 1.0)])
+    }
+
+    /// The layer on a copy of the part whose mesh was moved by `m`. On a mirrored copy the image
+    /// moves to the other side but is not reversed, so text can still be read.
+    pub fn moved(&self, m: Mat4) -> Self {
+        let mut layer = self.clone();
+        layer.origin = m.transform_point3(self.origin);
+        layer.u_axis = m.transform_vector3(self.u_axis);
+        layer.v_axis = m.transform_vector3(self.v_axis);
+        if m.determinant() < 0.0 {
+            layer.origin += layer.u_axis;
+            layer.u_axis = -layer.u_axis;
+        }
+        layer.depth = m.transform_vector3(self.normal() * self.depth).dot(layer.normal()).abs();
+        layer
+    }
+
+    /// Whether both layers cover the same rectangle.
+    pub fn same_place(&self, other: &Self) -> bool {
+        let size = self.u_axis.length().max(self.v_axis.length());
+        [(self.origin, other.origin), (self.u_axis, other.u_axis), (self.v_axis, other.v_axis)]
+            .iter()
+            .all(|(a, b)| a.distance(*b) < 1e-3 * size)
     }
 
     /// Length of one image pixel on the surface, in local units.
