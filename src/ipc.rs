@@ -1973,44 +1973,56 @@ fn dispatch(
                 return IpcResponse::error("Missing 'path' argument for import_model");
             };
             let path = Path::new(path_str);
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("obj")
-                .to_lowercase();
-            let res = match ext.as_str() {
-                "stl" => io::import_stl_file(path),
-                "glb" | "gltf" => io::import_glb_file(path),
-                _ => io::import_obj_file(path),
-            };
-            match res {
-                Ok(mesh) => {
-                    history.record("MCP: Import Model", scene);
-                    let name = args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| path.file_stem().and_then(|s| s.to_str()))
-                        .unwrap_or("Imported Model");
-                    let color = if matches!(ext.as_str(), "glb" | "gltf") {
-                        [1.0; 3]
-                    } else {
-                        [0.80, 0.82, 0.85]
-                    };
-                    let idx = scene.add_mesh_object(name, mesh, color);
-                    let obj = &scene.objects[idx];
-                    ui_state.status_message = format!("MCP imported '{}'", obj.name);
-                    IpcResponse::success(
-                        format!("Imported '{}' from {}", obj.name, path.display()),
-                        json!({
-                            "object_id": obj.id,
-                            "name": obj.name,
-                            "vertices": obj.mesh.positions.len(),
-                            "faces": obj.mesh.faces.len(),
-                        }),
-                    )
-                }
-                Err(e) => IpcResponse::error(e),
+            let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
+            if !(scale.is_finite() && scale > 0.0) {
+                return IpcResponse::error("Scale must be a positive number");
             }
+            let io::Import { mut parts, warnings } = match io::import_file(path) {
+                Ok(import) => import,
+                Err(e) => return IpcResponse::error(e),
+            };
+            if args["merge"].as_bool().unwrap_or(false) && parts.len() > 1 {
+                parts = vec![io::join(&parts)];
+            }
+            for part in &mut parts {
+                part.transform.translation *= scale;
+                part.transform.scale *= scale;
+                if let Err(e) = part.check_placement() {
+                    return IpcResponse::error(e);
+                }
+            }
+            let name = args["name"].as_str().or_else(|| path.file_stem().and_then(|s| s.to_str()));
+            let name = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Imported Model");
+            history.record("MCP: Import Model", scene);
+            let indices = crate::library::add_parts(scene, name, parts);
+            let parts: Vec<&crate::scene::SceneObject> = indices.iter().map(|&i| &scene.objects[i]).collect();
+            let count = |of: fn(&Mesh) -> usize| parts.iter().map(|p| of(&p.mesh)).sum::<usize>();
+            let mut message = match parts[..] {
+                [part] => format!("Imported '{}' from {}", part.name, path.display()),
+                _ => {
+                    let group = parts[0].name.split('/').next().unwrap_or(name);
+                    format!("Imported {} parts as '{group}/…' from {}", parts.len(), path.display())
+                }
+            };
+            for warning in &warnings {
+                message.push_str(&format!(" · {warning}"));
+            }
+            ui_state.status_message = message.clone();
+            IpcResponse::success(
+                message,
+                json!({
+                    "object_id": parts[0].id,
+                    "name": parts[0].name,
+                    "vertices": count(|m| m.positions.len()),
+                    "faces": count(|m| m.faces.len()),
+                    "parts": parts.iter().map(|p| json!({
+                        "object_id": p.id,
+                        "name": p.name,
+                        "faces": p.mesh.faces.len(),
+                    })).collect::<Vec<_>>(),
+                    "warnings": warnings,
+                }),
+            )
         }
 
         "capture_studio" => {

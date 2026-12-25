@@ -1982,17 +1982,12 @@ mod tests {
         let options = crate::gltf::GltfOptions::default();
         for ext in ["obj", "stl", "glb"] {
             let path = std::env::temp_dir().join(format!("test_modeler_roundtrip.{ext}"));
-            let mesh = match ext {
-                "glb" => {
-                    crate::gltf::export_glb(&parts, &path, &options).expect("GLB export should succeed");
-                    io::import_glb_file(&path)
-                }
-                _ => {
-                    io::export_plain(&parts, &path, &options).expect("export should succeed");
-                    if ext == "obj" { io::import_obj_file(&path) } else { io::import_stl_file(&path) }
-                }
+            if ext == "glb" {
+                crate::gltf::export_glb(&parts, &path, &options).expect("GLB export should succeed");
+            } else {
+                io::export_plain(&parts, &path, &options).expect("export should succeed");
             }
-            .expect("import should succeed");
+            let mesh = io::join(&io::import_file(&path).expect("import should succeed").parts).mesh;
             assert!(!mesh.positions.is_empty() && !mesh.faces.is_empty(), "{ext}");
             let _ = std::fs::remove_file(&path);
         }

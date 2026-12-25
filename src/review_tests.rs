@@ -1130,3 +1130,41 @@ fn every_export_format_writes_the_parts_that_were_asked_for() {
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// An import was always one part, so nothing in it could be moved, recoloured or named.
+#[test]
+fn imported_models_keep_their_parts() {
+    let mut h = Editor::new();
+    h.scene = Scene::empty();
+    for (name, x) in [("Chair/Seat", 0.0), ("Chair/Leg", 4.0), ("Table/Leg", 8.0)] {
+        assert!(h.call("add_primitive", json!({"shape": "cube", "size": 1.0, "name": name, "position": [x, 0, 0], "color": [0.5, 0.25, 0.0]})).ok);
+    }
+    let folder = std::env::temp_dir().join(format!("rust_modeler_import_{}", std::process::id()));
+    for ext in ["glb", "obj"] {
+        let path = folder.join(format!("my chair.{ext}"));
+        assert!(h.call("export_model", json!({"path": path, "names": ["Chair/Seat", "Chair/Leg", "Table/Leg"]})).ok);
+        let done = h.call("import_model", json!({"path": path, "scale": 0.5}));
+        assert!(done.ok, "{}", done.message);
+        let group = if ext == "glb" { "my chair" } else { "my chair 2" };
+        let names: Vec<String> = done.data["parts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().into()).collect();
+        assert_eq!(names, ["Seat", "Leg", "Leg 2"].map(|n| format!("{group}/{n}")));
+        let last = h.scene.objects.last().unwrap();
+        assert_eq!(last.color, [0.5, 0.25, 0.0]);
+        let (min, max) = crate::mesh::Mesh::bounds(&crate::modeling::transformed(&last.mesh, last.transform.matrix()));
+        assert!((min.x - 3.75).abs() < 1e-5 && (max.x - 4.25).abs() < 1e-5, "{ext}: {min} {max}");
+        h.scene.validate().unwrap();
+    }
+    // One undo takes the whole import back.
+    h.call("undo", json!({}));
+    assert_eq!(h.scene.objects.len(), 6);
+    let joined = h.call("import_model", json!({"path": folder.join("my chair.glb"), "merge": true, "name": "Block"}));
+    assert_eq!((&joined.data["name"], &joined.data["faces"]), (&json!("Block"), &json!(36)));
+    let count = h.scene.objects.len();
+    std::fs::write(folder.join("scan.ply"), "ply").unwrap();
+    for (file, reason) in [("scan.ply", "only .glb, .obj and .stl"), ("gone.obj", "Could not read")] {
+        let refused = h.call("import_model", json!({"path": folder.join(file)}));
+        assert!(!refused.ok && refused.message.contains(reason), "{}", refused.message);
+    }
+    assert_eq!(h.scene.objects.len(), count);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
