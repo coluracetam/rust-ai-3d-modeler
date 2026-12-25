@@ -15,14 +15,27 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
 
     let active = |scene: &Scene| scene.active_object().map(|o| o.id);
     let selected = if active(live) == active(base) { active(&result) } else { active(live) };
+    let selection_changed = result.selection_volume != base.selection_volume
+        || result.objects.iter().any(|obj| {
+            match base.objects.iter().find(|b| b.id == obj.id) {
+                Some(before) => obj.mesh.selected_faces != before.mesh.selected_faces,
+                None => !obj.mesh.selected_faces.is_empty(),
+            }
+        })
+        || base.objects.iter().any(|before| {
+            !before.mesh.selected_faces.is_empty()
+                && !result.objects.iter().any(|obj| obj.id == before.id)
+        });
     for object in &mut result.objects {
-        let find = |scene: &Scene| {
-            let part = scene.objects.iter().find(|o| o.id == object.id);
-            part.map(|o| (o.visible, o.locked))
-        };
-        if let (Some(before), Some(now)) = (find(base), find(live)) {
-            object.visible = if object.visible == before.0 { now.0 } else { object.visible };
-            object.locked = if object.locked == before.1 { now.1 } else { object.locked };
+        if let (Some(before), Some(now)) = (
+            base.objects.iter().find(|o| o.id == object.id),
+            live.objects.iter().find(|o| o.id == object.id),
+        ) {
+            object.visible = if object.visible == before.visible { now.visible } else { object.visible };
+            object.locked = if object.locked == before.locked { now.locked } else { object.locked };
+            if !selection_changed && object.mesh.topology_hash() == before.mesh.topology_hash() {
+                object.mesh.selected_faces = now.mesh.selected_faces.clone();
+            }
         }
     }
     live.objects = result.objects;
@@ -34,7 +47,22 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
     live.next_revision_id = live.next_revision_id.max(result.next_revision_id);
     live.next_comment_id = live.next_comment_id.max(result.next_comment_id);
     live.feedback_batch += result.feedback_batch.saturating_sub(base.feedback_batch);
-    merge_comments(&mut live.comments, &base.comments, result.comments, &mut live.next_comment_id);
+    let remapped = merge_comments(&mut live.comments, &base.comments, result.comments, &mut live.next_comment_id);
+    for (old_id, new_id) in remapped {
+        if result.active_comment_id == Some(old_id) {
+            result.active_comment_id = Some(new_id);
+        }
+        for revision in &mut live.revisions {
+            if revision.comment_id == Some(old_id) {
+                revision.comment_id = Some(new_id);
+            }
+            for cid in &mut revision.also_answers {
+                if *cid == old_id {
+                    *cid = new_id;
+                }
+            }
+        }
+    }
 
     macro_rules! take_changed {
         ($($field:ident),*) => {
@@ -52,7 +80,25 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
         active_comment_id,
         preview_revision
     );
+    if live.active_comment_id.is_some_and(|id| !live.comments.iter().any(|c| c.id == id)) {
+        live.active_comment_id = None;
+    }
     false
+}
+
+fn target_changed(a: &SpatialComment, b: &SpatialComment) -> bool {
+    a.is_general != b.is_general
+        || a.object_id != b.object_id
+        || a.object_name != b.object_name
+        || a.world_anchor != b.world_anchor
+        || a.local_anchor != b.local_anchor
+        || a.surface_normal != b.surface_normal
+        || a.selection_radius != b.selection_radius
+        || a.selected_faces != b.selected_faces
+        || a.local_bounds_min != b.local_bounds_min
+        || a.local_bounds_max != b.local_bounds_max
+        || a.targets != b.targets
+        || a.volume != b.volume
 }
 
 fn merge_comments(
@@ -60,15 +106,18 @@ fn merge_comments(
     base: &[SpatialComment],
     result: Vec<SpatialComment>,
     next_id: &mut u64,
-) {
+) -> Vec<(u64, u64)> {
+    let mut remapped = Vec::new();
     let find = |id: u64| base.iter().find(|c| c.id == id);
     live.retain(|c| find(c.id).is_none() || result.iter().any(|r| r.id == c.id));
     for mut comment in result {
         let Some(before) = find(comment.id) else {
             // A new one. The user may have written another with the same number meanwhile.
             if live.iter().any(|c| c.id == comment.id) {
+                let old_id = comment.id;
                 comment.id = *next_id;
                 *next_id += 1;
+                remapped.push((old_id, comment.id));
             }
             live.push(comment);
             continue;
@@ -84,16 +133,35 @@ fn merge_comments(
             *now = comment;
             continue;
         }
-        // Both changed it: keep the user's version, with the command's replies and status.
+        // Both changed it: keep the user's version, with the command's replies, status and reattachment.
+        let reattached = target_changed(&comment, before);
         now.replies.extend(comment.replies.into_iter().skip(before.replies.len()));
-        if comment.status != before.status {
+        if comment.status != before.status || comment.resolved != before.resolved {
             now.status = comment.status;
             now.resolved = comment.resolved;
         }
         if comment.agent_reply != before.agent_reply {
             now.agent_reply = comment.agent_reply;
         }
+        if comment.draft != before.draft {
+            now.draft = comment.draft;
+        }
+        if reattached {
+            now.is_general = comment.is_general;
+            now.object_id = comment.object_id;
+            now.object_name = comment.object_name;
+            now.world_anchor = comment.world_anchor;
+            now.local_anchor = comment.local_anchor;
+            now.surface_normal = comment.surface_normal;
+            now.selection_radius = comment.selection_radius;
+            now.selected_faces = comment.selected_faces;
+            now.local_bounds_min = comment.local_bounds_min;
+            now.local_bounds_max = comment.local_bounds_max;
+            now.targets = comment.targets;
+            now.volume = comment.volume;
+        }
     }
+    remapped
 }
 
 #[cfg(test)]
@@ -238,5 +306,65 @@ mod tests {
         assert_eq!(app.scene.project_path, Some(path("mine.spatial.json")));
         assert_eq!(app.scene.objects[0].name, "Review part");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn concurrent_face_selection_reattachment_and_remapped_revision_ids_survive_merge() {
+        // 1. User selects faces while a background command adds another part without touching selections.
+        let mut base = scene();
+        base.objects[0].mesh.selected_faces.clear();
+        let mut live = base.clone();
+        live.objects[0].mesh.selected_faces.insert(2);
+        live.objects[0].mesh.selected_faces.insert(4);
+        let mut result = base.clone();
+        result.add_mesh_object("Extra", Mesh::cube(1.0), [0.5; 3]);
+        assert!(!super::merge(&mut live, &base, result));
+        assert_eq!(live.objects[0].mesh.selected_faces, [2, 4].into_iter().collect());
+
+        // When the background command explicitly changes selection, the command's selection wins.
+        let mut live2 = base.clone();
+        live2.objects[0].mesh.selected_faces.insert(2);
+        let mut result2 = base.clone();
+        result2.objects[0].mesh.selected_faces.insert(0);
+        assert!(!super::merge(&mut live2, &base, result2));
+        assert_eq!(live2.objects[0].mesh.selected_faces, [0].into_iter().collect());
+
+        // 2. User edits comment text while background command reattaches the same comment to face 0.
+        let mut base = scene();
+        let cid = base.add_comment_for_selection("Original note", 0.3).unwrap().id;
+        let mut live = base.clone();
+        live.comments[0].comment = "Edited by user".into();
+        let mut result = base.clone();
+        result.objects[0].mesh.selected_faces = [0].into_iter().collect();
+        result.reattach_comment(cid, 0.3).unwrap();
+        assert!(!super::merge(&mut live, &base, result));
+        assert_eq!(live.comments[0].comment, "Edited by user");
+        assert_eq!(live.comments[0].selected_faces, vec![0]);
+
+        // 3. Background batch adds a comment + revision while user also creates a comment with the same ID.
+        let base = scene();
+        let mut live = base.clone();
+        let user_cid = live.add_general_comment("User comment").id;
+        let mut result = base.clone();
+        let agent_cid = result.add_general_comment("Agent comment").id;
+        assert_eq!(user_cid, agent_cid);
+        result.active_comment_id = Some(agent_cid);
+        let rev_id = result.begin_revision("Linked".into(), vec![agent_cid]).unwrap();
+        assert!(!super::merge(&mut live, &base, result));
+        let moved_id = live.comments.iter().find(|c| c.comment == "Agent comment").unwrap().id;
+        assert_ne!(moved_id, user_cid);
+        assert_eq!(live.active_comment_id, Some(moved_id));
+        let rev = live.revisions.iter().find(|r| r.id == rev_id).unwrap();
+        assert_eq!(rev.comment_ids().collect::<Vec<_>>(), vec![moved_id]);
+
+        // 4. Deleting a comment in live while background tries to focus it clears dangling active_comment_id.
+        let mut base = scene();
+        let cid = base.add_general_comment("Will be deleted").id;
+        let mut live = base.clone();
+        live.comments.clear();
+        let mut result = base.clone();
+        result.active_comment_id = Some(cid);
+        assert!(!super::merge(&mut live, &base, result));
+        assert_eq!(live.active_comment_id, None);
     }
 }
