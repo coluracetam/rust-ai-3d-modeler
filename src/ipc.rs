@@ -1211,6 +1211,7 @@ fn dispatch(
                 obj.emission_strength = (em_s as f32).clamp(0.0, 5.0);
             }
 
+            let model = obj.transform.matrix();
             if args["reset_vertex_colors"].as_bool().unwrap_or(false) {
                 obj.mesh.reset_vertex_colors([1.0; 3]);
             }
@@ -1228,33 +1229,24 @@ fn dispatch(
                     .get("wear_strength")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.45) as f32;
-                let crevice = parse_color(&args["crevice_color"], [0.16, 0.16, 0.20]);
-                let wear = parse_color(&args["wear_color"], [1.0, 0.96, 0.88]);
-                obj.mesh.bake_ao_and_curvature(ao_s, wear_s, crevice, wear);
+                // These multiply the part's colour, so they may be above 1.
+                let tint = |key: &str, default: [f32; 3]| {
+                    parse_vec3(&args[key], default.into()).clamp(Vec3::ZERO, Vec3::splat(4.0)).to_array()
+                };
+                let crevice = tint("crevice_color", [0.16, 0.16, 0.20]);
+                let wear = tint("wear_color", [1.32, 1.28, 1.22]);
+                obj.mesh.bake_ao_and_curvature(model, ao_s, wear_s, crevice, wear);
             }
 
-            if !args["top_coat_color"].is_null() || !args["bottom_color"].is_null() {
-                let bot = parse_color(&args["bottom_color"], [0.65, 0.65, 0.68]);
-                let top = parse_color(&args["top_color"], [1.0, 1.0, 1.0]);
-                let g_blend = args
-                    .get("gradient_blend")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.35) as f32;
-                let coat = if !args["top_coat_color"].is_null() {
-                    Some(parse_color(&args["top_coat_color"], [0.30, 0.68, 0.36]))
-                } else {
-                    None
-                };
-                let thresh = args
-                    .get("top_coat_threshold")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.45) as f32;
-                let strength = args
-                    .get("top_coat_strength")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.65) as f32;
-                obj.mesh
-                    .paint_gradient_and_normal_coat(bot, top, g_blend, coat, thresh, strength);
+            let end = |key: &str| (!args[key].is_null()).then(|| obj.vertex_color(parse_color(&args[key], [1.0; 3])));
+            let (bottom, top, coat) = (end("bottom_color"), end("top_color"), end("top_coat_color"));
+            let number = |key: &str, default: f32| args[key].as_f64().map_or(default, |v| v as f32);
+            if bottom.is_some() || top.is_some() {
+                obj.mesh.paint_gradient(model, bottom, top, number("gradient_blend", 0.35));
+            }
+            if let Some(coat) = coat {
+                let (threshold, strength) = (number("top_coat_threshold", 0.45), number("top_coat_strength", 0.65));
+                obj.mesh.paint_top_coat(model, obj.sharp_angle, coat, threshold, strength);
             }
 
             obj.mesh.bump_version();

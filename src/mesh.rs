@@ -1914,148 +1914,141 @@ impl Mesh {
         self.bump_version();
     }
 
-    /// Bakes Ambient Occlusion (crevice darkening + ground shadowing) and Curvature Edge Wear
-    /// into the mesh's vertex colors so surface details pop immediately.
+    /// Darkens hollows and undersides and highlights the edges that stick out, in the vertex
+    /// colours. `model` places the part in the scene, where up is up.
     pub fn bake_ao_and_curvature(
         &mut self,
+        model: Mat4,
         ao_strength: f32,
         wear_strength: f32,
         crevice_color: [f32; 3],
         wear_color: [f32; 3],
     ) {
-        let n_verts = self.positions.len();
-        if n_verts == 0 {
+        if self.positions.is_empty() {
             return;
         }
-        if self.colors.len() < n_verts {
-            self.colors.resize(n_verts, [1.0, 1.0, 1.0]);
+        self.colors.resize(self.positions.len(), [1.0; 3]);
+        // Hard edges have separate vertices for each side, so the bends are measured per place.
+        let (places, count) = self.welded_points();
+        let mut normals = vec![Vec3::ZERO; count];
+        // The way to the neighbours, the lengths of those edges, and how many there are.
+        let mut around = vec![(Vec3::ZERO, 0.0_f32, 0.0_f32); count];
+        let mut pieces: Vec<usize> = (0..count).collect();
+        fn piece_of(pieces: &mut [usize], mut place: usize) -> usize {
+            while pieces[place] != place {
+                pieces[place] = pieces[pieces[place]];
+                place = pieces[place];
+            }
+            place
         }
-
-        // Build 1-ring neighbor adjacency
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_verts];
-        for face in &self.faces {
-            let fn_len = face.len();
-            for i in 0..fn_len {
-                let a = face[i];
-                let b = face[(i + 1) % fn_len];
-                if a < n_verts && b < n_verts {
-                    adj[a].push(b);
-                    adj[b].push(a);
+        for (fi, face) in self.faces.iter().enumerate() {
+            let normal = self.face_normal(fi);
+            for (i, &from) in face.iter().enumerate() {
+                let to = face[(i + 1) % face.len()];
+                let edge = self.positions[to] - self.positions[from];
+                let (a, b) = (places[from] as usize, places[to] as usize);
+                normals[a] += normal;
+                for (place, edge) in [(a, edge), (b, -edge)] {
+                    around[place].0 += edge;
+                    around[place].1 += edge.length();
+                    around[place].2 += 1.0;
                 }
+                let (a, b) = (piece_of(&mut pieces, a), piece_of(&mut pieces, b));
+                pieces[a] = b;
             }
         }
-
-        // Bounding box for vertical ground-proximity AO
-        let mut min_y = f32::MAX;
-        let mut max_y = f32::MIN;
-        for &p in &self.positions {
-            min_y = min_y.min(p.y);
-            max_y = max_y.max(p.y);
-        }
-        let span_y = (max_y - min_y).max(0.001);
-
-        for vi in 0..n_verts {
-            let p = self.positions[vi];
-            let n = self.normals.get(vi).copied().unwrap_or(Vec3::Y);
-            let neighbors = &adj[vi];
-
-            let mut curvature = 0.0f32;
-            if !neighbors.is_empty() {
-                let mut avg = Vec3::ZERO;
-                let mut avg_edge_len = 0.0f32;
-                for &nb in neighbors {
-                    avg += self.positions[nb];
-                    avg_edge_len += p.distance(self.positions[nb]);
-                }
-                avg /= neighbors.len() as f32;
-                avg_edge_len = (avg_edge_len / (neighbors.len() as f32)).max(1e-4);
-                // Positive when vertex sticks out (convex ridge), negative in concave valley
-                curvature = ((p - avg).dot(n) / avg_edge_len).clamp(-1.0, 1.0);
-            }
-
-            // Ground/downward normal occlusion factor
-            let height_t = ((p.y - min_y) / span_y).clamp(0.0, 1.0);
-            let down_occ = ((-n.y).max(0.0) * 0.45 + (1.0 - height_t) * 0.25).clamp(0.0, 1.0);
-            let cavity_occ = ((-curvature).max(0.0) * 1.6 + down_occ).clamp(0.0, 1.0);
-            let ao_w = (cavity_occ * ao_strength).clamp(0.0, 0.92);
-
-            let ridge_w = (curvature.max(0.0) * 1.8 * wear_strength).clamp(0.0, 0.90);
-
-            let mut c = self.colors[vi];
-            // Blend toward dark crevice AO color
-            c[0] = c[0] * (1.0 - ao_w) + crevice_color[0] * ao_w;
-            c[1] = c[1] * (1.0 - ao_w) + crevice_color[1] * ao_w;
-            c[2] = c[2] * (1.0 - ao_w) + crevice_color[2] * ao_w;
-
-            // Blend convex ridges toward edge-wear highlight color
-            c[0] = c[0] * (1.0 - ridge_w) + wear_color[0] * ridge_w;
-            c[1] = c[1] * (1.0 - ridge_w) + wear_color[1] * ridge_w;
-            c[2] = c[2] * (1.0 - ridge_w) + wear_color[2] * ridge_w;
-
-            self.colors[vi] = c;
+        // Above 0 where the surface sticks out, below 0 in a hollow.
+        let bends: Vec<f32> = around
+            .iter()
+            .zip(&normals)
+            .map(|((way, length, edges), n)| {
+                let mean = (length / edges.max(1.0)).max(1e-9);
+                (-way.dot(n.normalize_or_zero()) / edges.max(1.0) / mean).clamp(-1.0, 1.0)
+            })
+            .collect();
+        // Wear shows as a contrast with the rest of the piece. A plain box has only corners, and
+        // highlighting them all would just make the whole box lighter.
+        let mut least = vec![f32::MAX; count];
+        for place in 0..count {
+            let piece = piece_of(&mut pieces, place);
+            least[piece] = least[piece].min(bends[place].max(0.0));
         }
 
+        let (heights, facing) = self.heights_and_facing(model);
+        for vi in 0..self.positions.len() {
+            let place = places[vi] as usize;
+            let under = (-facing[vi]).max(0.0) * 0.45 + (1.0 - heights[vi]) * 0.25;
+            let hollow = ((-bends[place]).max(0.0) * 1.6 + under.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let ao = (hollow * ao_strength).clamp(0.0, 0.92);
+            let ridge = (bends[place] - least[piece_of(&mut pieces, place)]).max(0.0);
+            let wear = (ridge * 1.8 * wear_strength).clamp(0.0, 0.90);
+            let color = Vec3::from(self.colors[vi]);
+            let color = color.lerp(crevice_color.into(), ao).lerp(wear_color.into(), wear);
+            self.colors[vi] = color.to_array();
+        }
         self.bump_version();
     }
 
-    /// Paints a vertical height gradient (`bottom_color` -> `top_color`) and optional directional normal coat
-    /// (such as moss, snow, or dust on upward-facing surfaces).
-    pub fn paint_gradient_and_normal_coat(
-        &mut self,
-        bottom_color: [f32; 3],
-        top_color: [f32; 3],
-        gradient_blend: f32,
-        top_coat_color: Option<[f32; 3]>,
-        top_coat_threshold: f32,
-        top_coat_strength: f32,
-    ) {
-        let n_verts = self.positions.len();
-        if n_verts == 0 {
-            return;
+    /// For each vertex, how high it is in the part from 0 to 1, and how far it faces up from -1
+    /// to 1, both in the scene.
+    fn heights_and_facing(&self, model: Mat4) -> (Vec<f32>, Vec<f32>) {
+        let heights: Vec<f32> = self.positions.iter().map(|&p| model.transform_point3(p).y).collect();
+        let low = heights.iter().copied().fold(f32::MAX, f32::min);
+        let high = heights.iter().copied().fold(f32::MIN, f32::max);
+        let normal_matrix = model.inverse().transpose();
+        let up = |n: &Vec3| normal_matrix.transform_vector3(*n).normalize_or(Vec3::Y).y;
+        (
+            heights.iter().map(|y| (y - low) / (high - low).max(1e-6)).collect(),
+            (0..heights.len()).map(|vi| up(self.normals.get(vi).unwrap_or(&Vec3::Y))).collect(),
+        )
+    }
+
+    /// Blends the vertex colours towards `bottom` at the foot of the part and `top` at its head;
+    /// an end without a colour stays as it is.
+    pub fn paint_gradient(&mut self, model: Mat4, bottom: Option<[f32; 3]>, top: Option<[f32; 3]>, blend: f32) {
+        self.colors.resize(self.positions.len(), [1.0; 3]);
+        let (heights, _) = self.heights_and_facing(model);
+        for (color, height) in self.colors.iter_mut().zip(heights) {
+            let own = Vec3::from(*color);
+            let [bottom, top] = [bottom, top].map(|c| c.map_or(own, Vec3::from));
+            *color = own.lerp(bottom.lerp(top, height), blend.clamp(0.0, 1.0)).to_array();
         }
-        if self.colors.len() < n_verts {
-            self.colors.resize(n_verts, [1.0, 1.0, 1.0]);
-        }
+        self.bump_version();
+    }
 
-        let mut min_y = f32::MAX;
-        let mut max_y = f32::MIN;
-        for &p in &self.positions {
-            min_y = min_y.min(p.y);
-            max_y = max_y.max(p.y);
-        }
-        let span_y = (max_y - min_y).max(0.001);
-        let g_blend = gradient_blend.clamp(0.0, 1.0);
-
-        for vi in 0..n_verts {
-            let p = self.positions[vi];
-            let n = self.normals.get(vi).copied().unwrap_or(Vec3::Y);
-            let t = ((p.y - min_y) / span_y).clamp(0.0, 1.0);
-
-            let grad = [
-                bottom_color[0] + (top_color[0] - bottom_color[0]) * t,
-                bottom_color[1] + (top_color[1] - bottom_color[1]) * t,
-                bottom_color[2] + (top_color[2] - bottom_color[2]) * t,
-            ];
-
-            let mut c = self.colors[vi];
-            c[0] = c[0] * (1.0 - g_blend) + grad[0] * g_blend;
-            c[1] = c[1] * (1.0 - g_blend) + grad[1] * g_blend;
-            c[2] = c[2] * (1.0 - g_blend) + grad[2] * g_blend;
-
-            if let Some(coat) = top_coat_color {
-                if n.y > top_coat_threshold {
-                    let ny_w = ((n.y - top_coat_threshold) / (1.0 - top_coat_threshold).max(0.05))
-                        .clamp(0.0, 1.0)
-                        * top_coat_strength.clamp(0.0, 1.0);
-                    c[0] = c[0] * (1.0 - ny_w) + coat[0] * ny_w;
-                    c[1] = c[1] * (1.0 - ny_w) + coat[1] * ny_w;
-                    c[2] = c[2] * (1.0 - ny_w) + coat[2] * ny_w;
+    /// Covers what faces up in the scene, such as with snow, moss or dust. `threshold` is how far
+    /// up a surface has to face, from -1 to 1. The coat ends at edges sharper than `sharp_angle`,
+    /// where the vertices are split.
+    pub fn paint_top_coat(&mut self, model: Mat4, sharp_angle: f32, coat: [f32; 3], threshold: f32, strength: f32) {
+        self.colors.resize(self.positions.len(), [1.0; 3]);
+        let mut corners = self.corner_normals(sharp_angle).into_iter();
+        let normal_matrix = model.inverse().transpose();
+        // The vertex to use for each cover at an original vertex, in thousandths.
+        let mut covered: HashMap<(usize, i32), usize> = HashMap::new();
+        let mut taken = vec![false; self.positions.len()];
+        for vertex in self.faces.iter_mut().flatten() {
+            let up = normal_matrix.transform_vector3(corners.next().unwrap_or(Vec3::Y)).normalize_or(Vec3::Y).y;
+            let cover = ((up - threshold) / (1.0 - threshold).max(0.05)).clamp(0.0, 1.0) * strength.clamp(0.0, 1.0);
+            let own = *vertex;
+            *vertex = *covered.entry((own, (cover * 1000.0).round() as i32)).or_insert_with(|| {
+                let color = Vec3::from(self.colors[own]).lerp(coat.into(), cover).to_array();
+                if !std::mem::replace(&mut taken[own], true) {
+                    // Painted below: the other corners here still start from its own colour.
+                    return own;
                 }
-            }
-
-            self.colors[vi] = c;
+                let normal = self.normals.get(own).copied().unwrap_or(Vec3::Y);
+                let position = self.positions[own];
+                self.positions.push(position);
+                self.normals.push(normal);
+                self.colors.push(color);
+                self.positions.len() - 1
+            });
         }
-
+        for ((own, cover), vertex) in covered {
+            if own == vertex {
+                self.colors[own] = Vec3::from(self.colors[own]).lerp(coat.into(), cover as f32 / 1000.0).to_array();
+            }
+        }
         self.bump_version();
     }
 
