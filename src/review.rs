@@ -55,7 +55,7 @@ pub struct Revision {
 
 fn hash_floats<H: Hasher>(h: &mut H, it: impl IntoIterator<Item = f32>) {
     for f in it {
-        f.to_bits().hash(h);
+        (f + 0.0).to_bits().hash(h);
     }
 }
 
@@ -277,10 +277,15 @@ impl Scene {
     }
 
     fn check_comments(&self, ids: &[u64]) -> Result<(), String> {
-        match ids.iter().find(|id| !self.comments.iter().any(|c| c.id == **id)) {
-            Some(id) => Err(format!("Comment #{id} not found")),
-            None => Ok(()),
+        for &id in ids {
+            let Some(c) = self.comments.iter().find(|c| c.id == id) else {
+                return Err(format!("Comment #{id} not found"));
+            };
+            if c.draft {
+                return Err(format!("Comment #{id} is still a draft and has not been sent"));
+            }
         }
+        Ok(())
     }
 
     pub fn begin_revision(
@@ -387,13 +392,13 @@ impl Scene {
         if accept && revision.status != RevisionStatus::ReadyForReview {
             return Err("Finish the revision before accepting it".into());
         }
-        if revision.after.is_some() {
-            if !revision.matches_live(&self.objects) {
-                return Err(
-                    "The scene changed after this revision; reverting would overwrite newer work"
-                        .into(),
-                );
+        if revision.after.is_some() && !revision.matches_live(&self.objects) {
+            return Err(if accept {
+                "The scene changed after this revision; accepting it would close comments against different geometry"
+            } else {
+                "The scene changed after this revision; reverting would overwrite newer work"
             }
+            .into());
         }
         let comments: Vec<u64> = revision.comment_ids().collect();
         if !accept && revision.after.is_none() {
@@ -438,6 +443,15 @@ impl Scene {
 
     /// Ask for changes: revert the revision and reopen its comments with the user's notes.
     pub fn request_revision_changes(&mut self, id: u64, notes: String) -> Result<(), String> {
+        let status = self
+            .revisions
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("Revision not found")?
+            .status;
+        if status == RevisionStatus::InProgress {
+            return Err("Finish the revision before requesting changes".into());
+        }
         self.review_revision(id, false)?;
         let r = self.revisions.iter_mut().find(|r| r.id == id).unwrap();
         let notes = notes.trim().to_string();
