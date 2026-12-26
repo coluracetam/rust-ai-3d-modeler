@@ -699,27 +699,31 @@ pub fn parts_from_args(scene: &Scene, args: &Value) -> Result<Vec<usize>, String
             return Err("The scene has no visible parts to save".into());
         }
     }
-    for id in args["object_ids"].as_array().into_iter().flatten() {
+    if let Some(ids) = args["object_ids"].as_array() {
         explicit = true;
-        let id = id.as_u64().ok_or("object_ids must be a list of part ids")?;
-        indices.push(
-            scene
-                .objects
-                .iter()
-                .position(|o| o.id == id)
-                .ok_or(format!("No part with id {id}"))?,
-        );
+        for id in ids {
+            let id = id.as_u64().ok_or("object_ids must be a list of part ids")?;
+            indices.push(
+                scene
+                    .objects
+                    .iter()
+                    .position(|o| o.id == id)
+                    .ok_or(format!("No part with id {id}"))?,
+            );
+        }
     }
-    for name in args["names"].as_array().into_iter().flatten() {
+    if let Some(names) = args["names"].as_array() {
         explicit = true;
-        let name = name.as_str().ok_or("names must be a list of part names")?;
-        indices.push(
-            scene
-                .objects
-                .iter()
-                .position(|o| o.name.eq_ignore_ascii_case(name))
-                .ok_or(format!("No part named '{name}'"))?,
-        );
+        for name in names {
+            let name = name.as_str().ok_or("names must be a list of part names")?;
+            indices.push(
+                scene
+                    .objects
+                    .iter()
+                    .position(|o| o.name.eq_ignore_ascii_case(name))
+                    .ok_or(format!("No part named '{name}'"))?,
+            );
+        }
     }
     if let Some(group) = args["group"].as_str() {
         explicit = true;
@@ -1212,6 +1216,9 @@ mod tests {
         // Active part (the lamp, added last) plus the seat with a selected face.
         assert_eq!(parts_from_args(&scene, &json!({})).unwrap(), [0, 2]);
         assert!(parts_from_args(&scene, &json!({ "object_ids": [99] })).is_err());
+        // Empty explicit lists must error instead of silently falling back to the selection.
+        assert!(parts_from_args(&scene, &json!({ "object_ids": [] })).is_err());
+        assert!(parts_from_args(&scene, &json!({ "names": [] })).is_err());
         scene.clear_all_selections();
         scene.selected_object = None;
         assert!(parts_from_args(&scene, &json!({})).is_err());

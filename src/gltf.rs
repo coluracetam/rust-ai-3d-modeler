@@ -753,11 +753,18 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
                 let (min, max) = bounds(geometry.positions.iter().map(|&p| p.into())).unwrap();
                 let name = obj.name.rsplit('/').next().unwrap_or("Part").trim();
                 let matrix = placement * obj.transform.matrix();
-                boxes.push(w.collision_node(
-                    &format!("{name}-convcolonly"),
-                    &box_geometry(min, max),
-                    Some(matrix),
-                ));
+                let box_geo = box_geometry(min, max);
+                if matrix.determinant() < 0.0 {
+                    let mut baked = Geometry::default();
+                    baked.append(&box_geo, matrix);
+                    boxes.push(w.collision_node(&format!("{name}-convcolonly"), &baked, None));
+                } else {
+                    boxes.push(w.collision_node(
+                        &format!("{name}-convcolonly"),
+                        &box_geo,
+                        Some(matrix),
+                    ));
+                }
             }
             children.push(w.node(json!({ "name": "Collision", "children": boxes })));
         }
@@ -1305,5 +1312,26 @@ mod tests {
         assert_eq!(root, project);
         assert_eq!(res, "res://assets/furniture/chair.glb");
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn part_boxes_collision_bakes_mirrored_parts_without_negative_node_scale() {
+        let mut mirrored = SceneObject::new_mesh(1, "Wing", Mesh::cube(1.0), [0.8; 3]);
+        mirrored.transform.scale = Vec3::new(-1.0, 2.0, 1.0);
+        mirrored.transform.translation = Vec3::new(3.0, 0.0, 0.0);
+        let options = GltfOptions {
+            collision: Collision::PartBoxes,
+            ..Default::default()
+        };
+        let (glb, report) = build_glb(&[&mirrored], &options).unwrap();
+        assert_eq!(report.collision_shapes, 1);
+        let doc = document(&glb);
+        let col_node = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"].as_str() == Some("Wing-convcolonly"))
+            .expect("Wing-convcolonly node");
+        assert!(col_node.get("scale").is_none(), "mirrored collision box should be baked without negative scale: {col_node}");
     }
 }

@@ -198,6 +198,92 @@ fn merged_array_mirror_and_join_match_separate_copies() {
 }
 
 #[test]
+fn agent_tool_colors_drafts_voxels_scatter_and_selectors() {
+    let mut e = Editor::new();
+
+    // 1. add_lathe and add_sweep must keep white vertex colors so obj.color is not squared.
+    let lathe_id = ok(
+        &mut e,
+        "add_lathe",
+        json!({"name": "Vase", "profile": [[0.4, 0.0], [0.5, 1.0]], "color": [0.8, 0.2, 0.0]}),
+    )["object_id"]
+        .as_u64()
+        .unwrap();
+    let sweep_id = ok(
+        &mut e,
+        "add_sweep",
+        json!({"name": "Pipe", "path": [[0, 0, 0], [0, 1, 0]], "radius": 0.2, "color": [0.2, 0.6, 0.8]}),
+    )["object_id"]
+        .as_u64()
+        .unwrap();
+    for (id, expected) in [(lathe_id, [0.8, 0.2, 0.0]), (sweep_id, [0.2, 0.6, 0.8])] {
+        let obj = e.scene.objects.iter().find(|o| o.id == id).unwrap();
+        assert_eq!(obj.color, expected);
+        assert!(obj.mesh.colors.iter().all(|c| *c == [1.0, 1.0, 1.0]));
+    }
+
+    // 2. get_scene_info excludes unsent drafts.
+    let draft_id = e.scene.add_general_comment("Private draft").id;
+    e.scene.comments.iter_mut().find(|c| c.id == draft_id).unwrap().draft = true;
+    let info = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(info["unresolved_comments_count"], 0);
+
+    // 3. get_feedback_state wakes on a user reply to an InProgress comment.
+    let sent_id = e.scene.add_general_comment("Adjust vase").id;
+    e.scene.set_comment_status(sent_id, crate::scene::CommentStatus::InProgress).unwrap();
+    e.scene.comments.iter_mut().find(|c| c.id == sent_id).unwrap().answer("How tall?");
+    let fb_waiting = ok(&mut e, "get_feedback_state", json!({}));
+    assert_eq!(fb_waiting["open_comments"], 0);
+    e.scene.add_reply(sent_id, "You", "Make it 2m tall").unwrap();
+    let fb_replied = ok(&mut e, "get_feedback_state", json!({}));
+    assert_eq!(fb_replied["open_comments"], 1);
+
+    // 4. edit_mesh pure selection ops preserve voxel_grid on voxel parts.
+    let voxel_id = ok(&mut e, "add_primitive", json!({"shape": "voxel_sphere", "name": "Clay"}))["object_id"]
+        .as_u64()
+        .unwrap();
+    assert!(e.scene.objects.iter().find(|o| o.id == voxel_id).unwrap().voxel_grid.is_some());
+    ok(&mut e, "edit_mesh", json!({"object_id": voxel_id, "operation": "invert_selection"}));
+    ok(&mut e, "edit_mesh", json!({"object_id": voxel_id, "operation": "grow_selection"}));
+    ok(&mut e, "edit_mesh", json!({"object_id": voxel_id, "operation": "shrink_selection"}));
+    assert!(
+        e.scene.objects.iter().find(|o| o.id == voxel_id).unwrap().voxel_grid.is_some(),
+        "pure selection ops must not destroy voxel_grid"
+    );
+
+    // 5. scatter_object called by source `name` creates "<name> Scatter" without duplicate names.
+    let pebble_id = ok(&mut e, "add_primitive", json!({"shape": "cube", "name": "Pebble", "size": 0.1}))["object_id"]
+        .as_u64()
+        .unwrap();
+    let ground_id = ok(&mut e, "add_primitive", json!({"shape": "plane", "name": "Ground", "size": 4.0}))["object_id"]
+        .as_u64()
+        .unwrap();
+    let scattered = ok(
+        &mut e,
+        "scatter_object",
+        json!({"name": "Pebble", "target_object_id": ground_id, "count": 4}),
+    );
+    let scatter_id = scattered["object_ids"][0].as_u64().unwrap();
+    let scatter_name = &e.scene.objects.iter().find(|o| o.id == scatter_id).unwrap().name;
+    assert_eq!(scatter_name, "Pebble Scatter");
+    // Follow-up lookup by original name must stay unambiguous.
+    assert!(e.call("set_material", json!({"name": "Pebble", "color": [0.4, 0.4, 0.4]})).ok);
+    assert_ne!(pebble_id, scatter_id);
+
+    // 6. check_mesh checks a specifically named hidden part instead of returning 0 parts.
+    e.scene.objects.iter_mut().find(|o| o.id == pebble_id).unwrap().visible = false;
+    let check = ok(&mut e, "check_mesh", json!({"object_id": pebble_id}));
+    assert_eq!(check["parts"].as_array().unwrap().len(), 1);
+
+    // 7. export_model rejects empty object_ids and lone all: false.
+    assert!(!e.call("export_model", json!({"path": "/tmp/should_not_exist.glb", "object_ids": []})).ok);
+    assert!(!e.call("export_model", json!({"path": "/tmp/should_not_exist.glb", "all": false})).ok);
+
+    // 8. texture_and_bake is treated as a geometry tool (refused while a revision awaits review).
+    assert!(crate::ipc::is_geometry_tool("texture_and_bake"));
+}
+
+#[test]
 #[ignore = "measurement"]
 fn merged_copy_cost() {
     use crate::mesh::Mesh;
