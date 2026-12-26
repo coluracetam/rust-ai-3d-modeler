@@ -30,6 +30,17 @@ pub const READ_ONLY: &[&str] = &[
     "library_move_asset",
     "library_export",
 ];
+/// Library tools that write, rename, or delete files on disk: they do not change the live scene,
+/// so they skip scene persistence, but they cannot run concurrently with other background
+/// operations or be cancelled mid-write.
+pub const DISK_WRITES: &[&str] = &[
+    "library_save_asset",
+    "library_create_section",
+    "library_delete_asset",
+    "library_delete_section",
+    "library_move_asset",
+    "library_export",
+];
 pub const GEOMETRY: &[&str] = &["library_insert_asset"];
 /// Tools worth running off the GUI thread (file parsing, thumbnail rendering).
 pub const HEAVY: &[&str] = &["library_save_asset", "library_insert_asset", "library_export"];
@@ -775,12 +786,26 @@ pub fn dispatch(
     let args = &req.args;
     let root = root();
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let optional_nonempty = |key: &str| -> Result<Option<&str>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Err(format!("'{key}' must not be empty"))
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Some(_) => Err(format!("'{key}' must be a string")),
+        }
+    };
     let result: Result<IpcResponse, String> = (|| match req.tool.as_str() {
         "library_list" => {
             let search = text("search").map(str::to_lowercase);
             let mut sections = list(&root);
-            if let Some(section) = text("section") {
-                sections.retain(|s| s.name.eq_ignore_ascii_case(section));
+            if let Some(section) = optional_nonempty("section")?.map(str::to_lowercase) {
+                sections.retain(|s| s.name.to_lowercase() == section);
             }
             if let Some(search) = &search {
                 for section in &mut sections {
@@ -890,20 +915,28 @@ pub fn dispatch(
                 max_triangles: args["max_triangles"].as_u64().filter(|&b| b > 0).map(|b| b as usize),
                 bake_texture: crate::gltf::parse_bake_texture(args, None)?,
             };
-            let assets: Vec<AssetInfo> = match (&args["assets"], text("asset")) {
-                (Value::Array(references), None) => references
-                    .iter()
-                    .map(|reference| {
-                        let reference = reference.as_str().ok_or("Asset references must be strings")?;
-                        find_asset(&root, reference)
-                    })
-                    .collect::<Result<_, _>>()?,
+            let single_asset = optional_nonempty("asset")?;
+            let section_filter = optional_nonempty("section")?.map(str::to_lowercase);
+            let subsection_filter = optional_nonempty("subsection")?.map(str::to_lowercase);
+            let assets: Vec<AssetInfo> = match (&args["assets"], single_asset) {
+                (Value::Array(references), None) => {
+                    if references.is_empty() {
+                        return Err("'assets' must not be empty".into());
+                    }
+                    references
+                        .iter()
+                        .map(|reference| {
+                            let reference = reference.as_str().ok_or("Asset references must be strings")?;
+                            find_asset(&root, reference)
+                        })
+                        .collect::<Result<_, _>>()?
+                }
                 (Value::Null, Some(reference)) => vec![find_asset(&root, reference)?],
                 (Value::Null, None) => list(&root)
                     .into_iter()
-                    .filter(|s| text("section").is_none_or(|only| s.name.eq_ignore_ascii_case(only)))
+                    .filter(|s| section_filter.as_deref().is_none_or(|only| s.name.to_lowercase() == only))
                     .flat_map(|s| s.subsections)
-                    .filter(|s| text("subsection").is_none_or(|only| s.name.eq_ignore_ascii_case(only)))
+                    .filter(|s| subsection_filter.as_deref().is_none_or(|only| s.name.to_lowercase() == only))
                     .flat_map(|s| s.assets)
                     .collect(),
                 _ => return Err("Specify either asset or an array of assets".into()),
@@ -1269,6 +1302,40 @@ mod tests {
         fs::create_dir_all(root.join("Props/.hidden")).unwrap();
         assert!(delete_section(&root, "Props", None).is_err());
         assert!(root.join("Props/EmptySub").is_dir(), "refused delete must leave sibling subsections intact");
+
+        // Empty or wrong-typed filters in library_export must error rather than exporting the whole library.
+        for bad_args in [
+            json!({ "directory": out.join("bad1"), "asset": "" }),
+            json!({ "directory": out.join("bad2"), "asset": "   " }),
+            json!({ "directory": out.join("bad3"), "asset": 123 }),
+            json!({ "directory": out.join("bad4"), "assets": [] }),
+            json!({ "directory": out.join("bad5"), "section": "  " }),
+            json!({ "directory": out.join("bad6"), "subsection": "" }),
+        ] {
+            assert!(!run(&mut scene, "library_export", bad_args.clone()).ok, "should reject {bad_args}");
+        }
+
+        // Non-ASCII section names match case-insensitively across save, list, and export.
+        let saved_u = run(&mut scene, "library_save_asset", json!({
+            "name": "Stuhl", "section": "Möbel", "subsection": "Sitzplätze", "group": "Chair", "thumbnail": false
+        }));
+        assert!(saved_u.ok, "{}", saved_u.message);
+        let listed_u = run(&mut scene, "library_list", json!({ "section": "möbel" }));
+        assert!(listed_u.ok && listed_u.data["sections"].as_array().unwrap().len() == 1);
+        let exported_u = run(&mut scene, "library_export", json!({
+            "directory": out.join("unicode"),
+            "section": "möbel",
+            "subsection": "sitzplätze",
+        }));
+        assert!(exported_u.ok, "{}", exported_u.message);
+
+        // Disk-mutating library tools are disallowed during background operations and non-cancellable.
+        for tool in DISK_WRITES {
+            assert!(crate::ipc::writes_external_files(tool), "{tool}");
+            assert!(!crate::ipc::allowed_during_operation(tool), "{tool}");
+        }
+        assert!(crate::ipc::allowed_during_operation("library_list"));
+        assert!(crate::ipc::allowed_during_operation("library_show"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -254,8 +254,14 @@ pub fn is_export(tool: &str) -> bool {
     matches!(tool, "export_model" | "library_export")
 }
 
+/// Tools that write, move, or delete external files on disk (exports and mutating library tools).
+/// They cannot safely run concurrently with another background operation or be cancelled mid-write.
+pub fn writes_external_files(tool: &str) -> bool {
+    is_export(tool) || crate::library::DISK_WRITES.contains(&tool)
+}
+
 pub fn allowed_during_operation(tool: &str) -> bool {
-    (is_read_only(tool) && !is_export(tool))
+    (is_read_only(tool) && !writes_external_files(tool))
         || matches!(
             tool,
             "update_comment" | "reattach_comment" | "delete_comment" | "save_project"
