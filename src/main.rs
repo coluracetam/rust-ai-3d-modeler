@@ -96,6 +96,10 @@ struct BackgroundResult {
     response: IpcResponse,
     after: Workspace,
     history: UndoHistory,
+    library_opened: bool,
+    read_comments: bool,
+    cleared_request_changes: bool,
+    speaks: bool,
 }
 struct BackgroundOperation {
     receiver: mpsc::Receiver<BackgroundResult>,
@@ -134,6 +138,22 @@ impl BackgroundOperation {
             started,
             can_cancel: !ipc::is_export(&tool),
         });
+        let before_library_open = state.library.open;
+        let before_request_changes = state.request_changes_for;
+        let subcommands: Vec<(String, serde_json::Value)> = if request.tool == "batch" {
+            request.args["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["tool"].as_str().unwrap_or("").to_string(), c["args"].clone()))
+                .collect()
+        } else {
+            vec![(request.tool.clone(), request.args.clone())]
+        };
+        let speaks = subcommands.iter().any(|(t, a)| {
+            t == "finish_revision" || (t == "update_comment" && a["reply"].is_string())
+        });
+        let read_comments = subcommands.iter().any(|(t, _)| t == "get_comments");
         std::thread::spawn(move || {
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_ipc_command(
@@ -150,10 +170,17 @@ impl BackgroundOperation {
             .unwrap_or_else(|_| {
                 IpcResponse::error("Background operation failed; live geometry preserved")
             });
+            let library_opened = !before_library_open && state.library.open;
+            let cleared_request_changes =
+                before_request_changes.is_some() && state.request_changes_for.is_none();
             let _ = tx.send(BackgroundResult {
                 response,
                 after,
                 history,
+                library_opened,
+                read_comments,
+                cleared_request_changes,
+                speaks,
             });
         });
         Self {
@@ -252,7 +279,7 @@ impl ModelerApp {
             fly_speed_set: false,
             pointer_dirty: false,
             fly_look_delta: Vec2::ZERO,
-            saver: autosave::SceneSaver::default(),
+            saver: autosave::SceneSaver::new(mcp::persist_scene_locked),
             repaint_at: None,
             follow_ups: 0,
             title: String::new(),
@@ -288,15 +315,7 @@ impl ModelerApp {
         }
     }
 
-    fn poll_operation(&mut self) {
-        let result = self
-            .background
-            .as_ref()
-            .and_then(|op| op.receiver.try_recv().ok());
-        let Some(result) = result else {
-            return;
-        };
-        let operation = self.background.take().unwrap();
+    fn finish_background_result(&mut self, operation: BackgroundOperation, result: BackgroundResult) {
         self.ui_state.busy_operation = None;
         let scene_changed = result.response.ok && !ipc::is_read_only(&operation.tool);
         if scene_changed {
@@ -329,6 +348,20 @@ impl ModelerApp {
             ui::update_pending_anchor_from_selection(&mut self.scene);
             self.saver.request();
         }
+        if result.response.ok {
+            self.ui_state.last_error = None;
+            if result.library_opened {
+                self.ui_state.library.open = true;
+                self.ui_state.library.scanned = None;
+            }
+            if result.read_comments {
+                self.ui_state.agent.read_comments(&self.scene);
+            }
+            if result.cleared_request_changes {
+                self.ui_state.request_changes_for = None;
+                self.ui_state.request_notes.clear();
+            }
+        }
         if let Some(call) = operation.call {
             self.ui_state.agent.end(call, result.response.ok, &result.response.message);
         }
@@ -343,9 +376,42 @@ impl ModelerApp {
             if scene_changed {
                 gpu.renderer_3d.invalidate_cache();
             }
+            if result.response.ok && result.speaks && !gpu.window.has_focus() {
+                gpu.window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
             gpu.window.request_redraw();
         }
         let _ = operation.reply.send(result.response);
+    }
+
+    fn poll_operation(&mut self) {
+        let result = self
+            .background
+            .as_ref()
+            .and_then(|op| op.receiver.try_recv().ok());
+        let Some(result) = result else {
+            return;
+        };
+        let operation = self.background.take().unwrap();
+        self.finish_background_result(operation, result);
+    }
+
+    /// Wait for any in-flight non-cancellable file operation and flush autosaves *before*
+    /// releasing the IPC socket, so headless MCP fallbacks never read stale or half-written state.
+    fn prepare_shutdown(&mut self) {
+        let wait_bg = self
+            .ui_state
+            .busy_operation
+            .as_ref()
+            .is_some_and(|b| !b.can_cancel);
+        if wait_bg && let Some(operation) = self.background.take() {
+            if let Ok(result) = operation.receiver.recv() {
+                self.finish_background_result(operation, result);
+            }
+        }
+        self.flush_saves();
+        self.ipc_cleanup = None;
     }
 
     fn viewport_size(&self) -> Vec2 {
@@ -1100,8 +1166,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: IpcEvent) {
         self.follow_ups = FOLLOW_UP_FRAMES;
         if event.request.tool == "quit_gui" {
-            self.ipc_cleanup = None;
-            self.flush_saves();
+            self.prepare_shutdown();
             let _ = event.reply_tx.send(IpcResponse::success(
                 "Closed GUI window",
                 serde_json::json!({}),
@@ -1324,6 +1389,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
     /// Lets go of the window while the display connection is still open. The clipboard thread uses
     /// that connection until it is stopped, and on Wayland the app crashed when it was gone first.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.prepare_shutdown();
         self.gpu = None;
     }
 
@@ -1448,8 +1514,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.ipc_cleanup = None;
-                self.flush_saves();
+                self.prepare_shutdown();
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
@@ -1919,6 +1984,82 @@ mod tests {
         app.flush_saves();
 
         assert_eq!(app.scene.project_name, "Saved");
+    }
+
+    #[test]
+    fn poll_operation_clears_stale_error_and_propagates_batch_ui_state() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube", Mesh::cube(1.0), [0.6; 3]);
+        scene.add_general_comment("Check top");
+        let mut app = ModelerApp::with_scene(scene);
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+        app.ui_state.last_error = Some("Old failure".into());
+        assert!(!app.ui_state.library.open);
+        assert!(!app.ui_state.agent.has_read(&app.scene.comments[0]));
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let request = IpcRequest {
+            tool: "batch".into(),
+            args: serde_json::json!({
+                "commands": [
+                    { "tool": "get_comments", "args": {} },
+                    { "tool": "library_show", "args": {} }
+                ]
+            }),
+        };
+        app.background = Some(BackgroundOperation::start(
+            IpcEvent { request, reply_tx },
+            &app.scene,
+            &app.camera,
+            &app.history,
+            &mut app.ui_state,
+            None,
+        ));
+        while app.background.is_some() {
+            app.poll_operation();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let resp = reply_rx.recv().unwrap();
+        assert!(resp.ok, "{}", resp.message);
+        assert_eq!(app.ui_state.last_error, None);
+        assert!(app.ui_state.library.open);
+        assert!(app.ui_state.agent.has_read(&app.scene.comments[0]));
+    }
+
+    #[test]
+    fn prepare_shutdown_waits_for_export_and_flushes_saves() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube", Mesh::cube(1.0), [0.6; 3]);
+        let mut app = ModelerApp::with_scene(scene);
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saved_flag = std::sync::Arc::clone(&saved);
+        app.saver = autosave::SceneSaver::new(|scene, _| {
+            scene.project_name = "Flushed".into();
+            Ok(())
+        });
+        let out = std::env::temp_dir().join(format!("rust_modeler_shutdown_{}.obj", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let request = IpcRequest {
+            tool: "export_model".into(),
+            args: serde_json::json!({ "path": out.to_string_lossy() }),
+        };
+        app.background = Some(BackgroundOperation::start(
+            IpcEvent { request, reply_tx },
+            &app.scene,
+            &app.camera,
+            &app.history,
+            &mut app.ui_state,
+            None,
+        ));
+        app.saver.request();
+        app.prepare_shutdown();
+        saved_flag.store(out.is_file(), std::sync::atomic::Ordering::SeqCst);
+        let resp = reply_rx.recv().unwrap();
+        assert!(resp.ok, "{}", resp.message);
+        assert!(saved.load(std::sync::atomic::Ordering::SeqCst), "export must finish before shutdown");
+        assert_eq!(app.scene.project_name, "Flushed");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

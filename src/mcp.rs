@@ -1158,6 +1158,23 @@ fn save_live_scene(path: &Path, scene: &Scene) -> Result<(), String> {
     crate::project::atomic_write(path, &bytes, true)
 }
 
+/// Persist the live scene while holding the same `scene.lock` file used by `execute_headless`,
+/// so GUI background autosaves and shutdown flushes cannot race with headless CLI/MCP fallbacks.
+pub fn persist_scene_locked(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
+    let folder = crate::project::data_dir();
+    fs::create_dir_all(&folder)
+        .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(folder.join("scene.lock"))
+        .map_err(|e| format!("Could not lock scene: {e}"))?;
+    lock.lock().map_err(|e| format!("Could not lock scene: {e}"))?;
+    persist_scene(scene, camera)
+}
+
 /// Preserve a recoverable project alongside its explicit saved version.
 pub fn persist_scene(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
     scene.last_camera = Some(camera.clone());
