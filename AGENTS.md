@@ -97,7 +97,7 @@ The single binary `rust_modeler` supports three execution modes:
    scripts\mcp.cmd          # Windows (cmd / PowerShell)
    ```
    - [`scripts/mcp.sh`](scripts/mcp.sh) and [`scripts/mcp.cmd`](scripts/mcp.cmd) start the newest existing build at once, because MCP clients give up after about 30 seconds and a compile can take longer. They only build when there is no binary, so run `cargo build` after changing the source and reconnect.
-   - Implements the JSON-RPC 2.0 Model Context Protocol (`initialize`, `tools/list`, `tools/call`) in [`src/mcp.rs`](src/mcp.rs). Supports both newline-delimited JSON-RPC and `Content-Length` framed stdio streams.
+   - Implements the JSON-RPC 2.0 Model Context Protocol (`initialize`, `tools/list`, `tools/call`) in [`src/mcp.rs`](src/mcp.rs). Supports both newline-delimited JSON-RPC and `Content-Length` framed stdio streams. Input it cannot use (stray text, broken JSON, messages over 64 MiB) is skipped without losing the message after it.
    - If the GUI is running (its IPC endpoint is active), every MCP tool call is forwarded live to the GUI event loop so the user sees changes in real time, and persisted to the live scene file.
    - If the GUI is not running, the MCP server executes the command headlessly against the live scene file (including GPU-accelerated headless screenshot rendering for `capture_viewport`!).
 

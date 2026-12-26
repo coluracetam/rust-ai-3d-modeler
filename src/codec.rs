@@ -11,6 +11,9 @@ use serde::{Deserialize, Deserializer, Serializer, de::Error};
 use std::io::{Read, Write};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+/// Maximum decompressed size of a single packed array (512 MiB), preventing deflate bombs
+/// from exhausting memory when opening an untrusted project file.
+const MAX_UNPACK_BYTES: usize = 512 * 1024 * 1024;
 
 fn pack(tag: &str, bytes: &[u8]) -> String {
     let mut enc = DeflateEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::fast());
@@ -24,15 +27,21 @@ fn pack(tag: &str, bytes: &[u8]) -> String {
 }
 
 fn unpack(tag: &str, s: &str) -> Result<Vec<u8>, String> {
+    unpack_limited(tag, s, MAX_UNPACK_BYTES)
+}
+
+fn unpack_limited(tag: &str, s: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let body = s
         .strip_prefix(tag)
         .and_then(|r| r.strip_prefix(':'))
         .ok_or_else(|| format!("expected '{tag}:' encoded data"))?;
     let z = B64.decode(body).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(z.len() * 2);
-    DeflateDecoder::new(&z[..])
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity((z.len() * 2).min(max_bytes));
+    let mut decoder = DeflateDecoder::new(&z[..]).take((max_bytes as u64).saturating_add(1));
+    decoder.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("encoded '{tag}:' data exceeds size limit"));
+    }
     Ok(bytes)
 }
 
@@ -45,12 +54,14 @@ fn floats_to_bytes(it: impl Iterator<Item = f32>, len: usize) -> Vec<u8> {
 }
 
 fn bytes_to_floats(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("truncated float data".into());
     }
     Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect())
 }
 
@@ -74,10 +85,10 @@ pub mod vec3s {
             Either::Packed(s) => {
                 let f = bytes_to_floats(&unpack("f32", &s).map_err(D::Error::custom)?)
                     .map_err(D::Error::custom)?;
-                if f.len() % 3 != 0 {
+                if !f.len().is_multiple_of(3) {
                     return Err(D::Error::custom("vector data is not a multiple of 3"));
                 }
-                Ok(f.chunks_exact(3).map(Vec3::from_slice).collect())
+                Ok(f.as_chunks::<3>().0.iter().map(|c| Vec3::from_slice(c)).collect())
             }
         }
     }
@@ -96,10 +107,10 @@ pub mod rgbs {
             Either::Packed(s) => {
                 let f = bytes_to_floats(&unpack("f32", &s).map_err(D::Error::custom)?)
                     .map_err(D::Error::custom)?;
-                if f.len() % 3 != 0 {
+                if !f.len().is_multiple_of(3) {
                     return Err(D::Error::custom("color data is not a multiple of 3"));
                 }
-                Ok(f.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+                Ok(f.as_chunks::<3>().0.to_vec())
             }
         }
     }
@@ -138,18 +149,23 @@ pub mod faces {
             Either::Plain(v) => Ok(v),
             Either::Packed(s) => {
                 let bytes = unpack("poly", &s).map_err(D::Error::custom)?;
-                if bytes.len() % 4 != 0 {
+                if !bytes.len().is_multiple_of(4) {
                     return Err(D::Error::custom("truncated face data"));
                 }
                 let words: Vec<u32> = bytes
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
                     .collect();
                 let mut out = Vec::new();
                 let mut i = 0;
                 while i < words.len() {
                     let n = words[i] as usize;
-                    let end = i + 1 + n;
+                    let end = i
+                        .checked_add(1)
+                        .and_then(|start| start.checked_add(n))
+                        .ok_or_else(|| D::Error::custom("truncated face data"))?;
                     if end > words.len() {
                         return Err(D::Error::custom("truncated face data"));
                     }
@@ -192,5 +208,21 @@ mod tests {
         assert_eq!(serde_json::from_str::<T>(&json).unwrap(), t);
         let legacy = r#"{"p":[[1.5,-2.0,3.25],[0,0,0]],"c":[[0.1,0.2,0.3]],"s":[-1.0,0.5,3.4028235e38],"f":[[0,1,2],[2,3,4,5],[]]}"#;
         assert_eq!(serde_json::from_str::<T>(legacy).unwrap(), t);
+    }
+
+    #[test]
+    fn unpack_enforces_size_limit_and_rejects_corrupt_face_lengths() {
+        let encoded = pack("f32", &[0u8; 64]);
+        assert!(unpack_limited("f32", &encoded, 64).is_ok());
+        assert!(unpack_limited("f32", &encoded, 32).unwrap_err().contains("exceeds size limit"));
+
+        #[derive(Deserialize, Debug)]
+        struct FacesOnly {
+            #[serde(with = "faces")]
+            _f: Vec<Vec<usize>>,
+        }
+        let corrupt = pack("poly", &u32::MAX.to_le_bytes());
+        let json = serde_json::json!({ "_f": corrupt }).to_string();
+        assert!(serde_json::from_str::<FacesOnly>(&json).is_err());
     }
 }

@@ -7,7 +7,7 @@ use crate::scene::Scene;
 use crate::ui::UiState;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -1157,41 +1157,81 @@ pub fn persist_scene(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), Stri
     Ok(())
 }
 
-/// Reads either a newline-delimited JSON-RPC message or a `Content-Length:` framed JSON-RPC message.
+/// Maximum accepted size of a single JSON-RPC message on stdio.
+const MAX_JSONRPC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reads the next newline-delimited or `Content-Length:` framed JSON-RPC message, and whether it
+/// was framed. `None` at the end of the input.
+///
+/// Anything else is skipped without losing the message after it: stray text, other header lines
+/// (such as a `Content-Type:` before the length), broken JSON and messages over the size limit.
 fn read_jsonrpc_message<R: BufRead>(reader: &mut R) -> Option<(Value, bool)> {
+    read_message_up_to(reader, MAX_JSONRPC_BYTES)
+}
+
+fn read_message_up_to<R: BufRead>(reader: &mut R, max: usize) -> Option<(Value, bool)> {
+    let content_length = |line: &[u8]| -> Option<Option<u64>> {
+        let (name, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())
+    };
     loop {
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line).ok()?;
-        if bytes_read == 0 {
-            return None; // EOF
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let line = read_line_up_to(reader, max)?;
+        let line = line.trim_ascii();
+        if line.starts_with(b"{") {
+            if let Ok(message) = serde_json::from_slice(line) {
+                return Some((message, false));
+            }
             continue;
         }
-
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            let len: usize = rest.trim().parse().ok()?;
-            // Consume remaining header lines until blank line
-            loop {
-                let mut hdr = String::new();
-                if reader.read_line(&mut hdr).ok()? == 0 {
-                    return None;
-                }
-                if hdr.trim().is_empty() {
-                    break;
-                }
+        // Only a length starts a frame. Taking any `name: value` line for a header would swallow
+        // the messages after a stray line of text.
+        let Some(mut length) = content_length(line) else { continue };
+        loop {
+            let header = read_line_up_to(reader, max)?;
+            if header.trim_ascii().is_empty() {
+                break;
             }
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf).ok()?;
-            let val: Value = serde_json::from_slice(&buf).ok()?;
-            return Some((val, true));
+            length = content_length(header.trim_ascii()).unwrap_or(length);
         }
+        let Some(length) = length else { continue };
+        if length > max as u64 {
+            eprintln!("Skipped a message of {length} bytes; the limit is {max}");
+            io::copy(&mut reader.take(length), &mut io::sink()).ok()?;
+            continue;
+        }
+        let mut body = vec![0u8; length as usize];
+        reader.read_exact(&mut body).ok()?;
+        if let Ok(message) = serde_json::from_slice(&body) {
+            return Some((message, true));
+        }
+    }
+}
 
-        if trimmed.starts_with('{') {
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                return Some((val, false));
-            }
+/// The next line with its line break, or an empty one when it is longer than `max` bytes: the rest
+/// of such a line is read but not kept. `None` at the end of the input.
+fn read_line_up_to<R: BufRead>(reader: &mut R, max: usize) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut fits = true;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if chunk.is_empty() {
+            return (!line.is_empty()).then_some(line);
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        fits &= line.len() + used <= max;
+        if fits {
+            line.extend_from_slice(&chunk[..used]);
+        } else {
+            line = Vec::new();
+        }
+        reader.consume(used);
+        if end.is_some() {
+            return Some(line);
         }
     }
 }
@@ -1378,6 +1418,59 @@ mod tests {
                 root.join(arg)
             };
             assert_eq!(resolved.canonicalize().unwrap(), launcher, "{rel} does not point to scripts/mcp.sh");
+        }
+    }
+
+    #[test]
+    fn jsonrpc_reader_handles_header_order_case_and_recovery() {
+        let msg1 = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let msg2 = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let bad = "{not json";
+        let stream = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\
+             content-length: {}\r\n\r\n{}\
+             Content-Length: {}\r\n\r\n{}\
+             {}\n",
+            msg1.len(),
+            msg1,
+            bad.len(),
+            bad,
+            msg2
+        );
+        let mut cursor = std::io::Cursor::new(stream.into_bytes());
+        let (first, framed1) = read_jsonrpc_message(&mut cursor).unwrap();
+        assert!(framed1 && first["id"] == 1);
+        // The malformed framed message is skipped and the next valid message still arrives.
+        let (second, framed2) = read_jsonrpc_message(&mut cursor).unwrap();
+        assert!(!framed2 && second["id"] == 2);
+        assert!(read_jsonrpc_message(&mut cursor).is_none());
+    }
+
+    /// One line the server cannot use must never cost it the messages after it.
+    #[test]
+    fn jsonrpc_reader_loses_nothing_after_input_it_cannot_use() {
+        let plain = |id: u32| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}");
+        let framed = |id: u32| format!("Content-Length: {}\r\n\r\n{}", plain(id).len(), plain(id));
+        let ids = |input: Vec<u8>| {
+            let mut cursor = std::io::Cursor::new(input);
+            std::iter::from_fn(|| read_message_up_to(&mut cursor, 200))
+                .map(|(message, _)| message["id"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let long = format!("{{\"id\":9,\"text\":\"{}\"}}", "x".repeat(500));
+        for unusable in [
+            b"Warning: something happened\n".to_vec(),
+            format!("[{}]\n", plain(9)).into_bytes(),
+            b"{\"id\": \xff\xfe}\n".to_vec(),
+            format!("{long}\n").into_bytes(),
+            format!("Content-Length: {}\r\n\r\n{long}", long.len()).into_bytes(),
+            b"Content-Length: 4\r\n\r\n{bad".to_vec(),
+        ] {
+            let text = String::from_utf8_lossy(&unusable).into_owned();
+            let lines = format!("{}\n{}\n", plain(1), plain(2)).into_bytes();
+            assert_eq!(ids([&unusable[..], &lines].concat()), [1, 2], "lines after {text}");
+            let frames = (framed(1) + &framed(2)).into_bytes();
+            assert_eq!(ids([&unusable[..], &frames].concat()), [1, 2], "frames after {text}");
         }
     }
 }
