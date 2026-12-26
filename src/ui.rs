@@ -4721,6 +4721,9 @@ fn draw_viewport(
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
         state.viewport_rect = ui.max_rect();
         let rect = ui.max_rect();
+        if rect.is_positive() {
+            camera.aspect = rect.width() / rect.height().max(1.0);
+        }
         if let Some(p) = state.frame_point.take() {
             camera.target = p;
             *view_changed = true;

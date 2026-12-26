@@ -1455,7 +1455,6 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
                     gpu.pending_resize = Some(new_size);
-                    self.camera.aspect = (new_size.width as f32) / (new_size.height as f32);
                     gpu.window.request_redraw();
                 }
             }
@@ -1672,6 +1671,8 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                         viewport.width() * scale,
                         viewport.height() * scale,
                     ]);
+                } else {
+                    gpu.renderer_3d.viewport = Some([0.0, 0.0, 0.0, 0.0]);
                 }
 
                 gpu.egui_state

@@ -75,9 +75,35 @@ struct MeshCacheKey {
     /// Bits of the sharp edge angle; None for flat shading.
     smoothing: Option<u32>,
     is_selected: bool,
+    has_selected_faces: bool,
     is_edit_mode: bool,
     /// The full wireframe is only built while it is shown; it is costly on dense meshes.
     wire: bool,
+}
+
+/// Clamp a viewport rectangle to exact integer pixel bounds inside `target`.
+/// Returns `None` when the visible area collapses below 1x1 pixel.
+fn clamped_viewport(viewport: Option<[f32; 4]>, target: (u32, u32)) -> Option<[f32; 4]> {
+    let tw = target.0 as f32;
+    let th = target.1 as f32;
+    if tw < 1.0 || th < 1.0 {
+        return None;
+    }
+    match viewport {
+        None => Some([0.0, 0.0, tw, th]),
+        Some([x, y, w, h]) => {
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return None;
+            }
+            let x0 = x.round().clamp(0.0, tw);
+            let y0 = y.round().clamp(0.0, th);
+            let x1 = (x + w.max(0.0)).round().clamp(x0, tw);
+            let y1 = (y + h.max(0.0)).round().clamp(y0, th);
+            let cw = x1 - x0;
+            let ch = y1 - y0;
+            (cw >= 1.0 && ch >= 1.0).then_some([x0, y0, cw, ch])
+        }
+    }
 }
 
 struct CachedGpuMesh {
@@ -958,6 +984,7 @@ impl Renderer3D {
                 continue;
             }
             let is_selected = scene.selected_object == Some(i);
+            let has_selected_faces = !obj.mesh.selected_faces.is_empty();
             let key = MeshCacheKey {
                 mesh_version: obj.mesh.version,
                 color_bits: [
@@ -967,7 +994,8 @@ impl Renderer3D {
                 ],
                 smoothing: obj.smoothing().map(f32::to_bits),
                 is_selected,
-                is_edit_mode: !obj.mesh.selected_faces.is_empty() || (is_selected && is_edit_mode),
+                has_selected_faces,
+                is_edit_mode: has_selected_faces || (is_selected && is_edit_mode),
                 wire: want_wire,
             };
             let cache_key = (obj.id, variant);
@@ -1292,17 +1320,41 @@ impl Renderer3D {
         queue.write_buffer(&self.global_buffer, 0, bytemuck::cast_slice(&[global_u]));
 
         // Split comparison: "before" on the left of the divider, "after" on the right.
+        let Some([vx, vy, vw, vh]) = clamped_viewport(self.viewport, self.depth_size) else {
+            let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("3D Viewport Clear Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.msaa_view,
+                    resolve_target: Some(color_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.020,
+                            g: 0.026,
+                            b: 0.038,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            return;
+        };
+
         let split = scene
             .preview_revision
             .and(self.compare_split)
             .map(|s| s.clamp(0.0, 1.0));
         let mut passes: Vec<(ObjectDraws, Option<[u32; 4]>)> = Vec::new();
-        let [vx, vy, vw, vh] = self.viewport.unwrap_or([
-            0.0,
-            0.0,
-            self.depth_size.0 as f32,
-            self.depth_size.1 as f32,
-        ]);
         let scissor = |from: f32, to: f32, size: (u32, u32)| -> [u32; 4] {
             let x0 = (vx + vw * from).round().clamp(0.0, size.0 as f32) as u32;
             let x1 = (vx + vw * to).round().clamp(0.0, size.0 as f32) as u32;
@@ -1310,7 +1362,6 @@ impl Renderer3D {
             let y1 = (vy + vh).round().clamp(0.0, size.1 as f32) as u32;
             [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
         };
-        let display = scene.display_scene();
         let mut active_mesh_keys = std::collections::HashSet::new();
         let mut active_atlas_keys = std::collections::HashSet::new();
         let mut track_scene = |s: &Scene, variant: u8| {
@@ -1322,6 +1373,7 @@ impl Renderer3D {
                 }
             }
         };
+        let mut split_display: Option<Scene> = None;
         if let (Some(s), Some((rid, _))) = (split, scene.preview_revision) {
             let before = scene.revision_view(rid, true);
             let after = scene.revision_view(rid, false);
@@ -1332,13 +1384,19 @@ impl Renderer3D {
                 passes.push((left, Some(scissor(0.0, s, self.depth_size))));
                 let right = self.prepare_objects(device, queue, &after, 0, eye);
                 passes.push((right, Some(scissor(s, 1.0, self.depth_size))));
+                split_display = Some(after);
             }
         }
-        if passes.is_empty() {
-            track_scene(display.as_ref(), 0);
-            let draws = self.prepare_objects(device, queue, display.as_ref(), 0, eye);
-            passes.push((draws, None));
-        }
+        let display = match split_display {
+            Some(after) => std::borrow::Cow::Owned(after),
+            None => {
+                let d = scene.display_scene();
+                track_scene(d.as_ref(), 0);
+                let draws = self.prepare_objects(device, queue, d.as_ref(), 0, eye);
+                passes.push((draws, None));
+                d
+            }
+        };
         prune_cache(&mut self.mesh_cache, &active_mesh_keys);
         prune_cache(&mut self.layer_atlases, &active_atlas_keys);
         let scene = display.as_ref();
@@ -1507,8 +1565,8 @@ impl Renderer3D {
             occlusion_query_set: None,
         });
 
-        if let Some([x, y, w, h]) = self.viewport {
-            rpass.set_viewport(x, y, w.max(1.0), h.max(1.0), 0.0, 1.0);
+        if self.viewport.is_some() {
+            rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
         }
         // 0. Studio backdrop gradient.
         rpass.set_pipeline(&self.background_pipeline);
@@ -1959,13 +2017,16 @@ pub fn read_texture_rgba(
         .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())
 }
 
-/// Save an RGBA image as a PNG file, creating missing parent folders if needed.
+/// Save an RGBA image as a PNG file atomically, creating missing parent folders if needed.
 pub fn save_rgba_image(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create folder {}: {e}", parent.display()))?;
     }
-    img.save(path)
+    let mut bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode PNG screenshot for {}: {e}", path.display()))?;
+    crate::project::atomic_write(path, &bytes, false)
         .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))
 }
 
@@ -2127,6 +2188,104 @@ mod tests {
         assert!(path.is_file());
         let loaded = image::open(&path).unwrap().to_rgba8();
         assert_eq!((loaded.width(), loaded.height()), (4, 4));
+        // Overwriting an existing screenshot replaces it atomically.
+        let img2 = image::RgbaImage::from_pixel(6, 6, image::Rgba([90, 120, 150, 255]));
+        save_rgba_image(&img2, &path).unwrap();
+        let loaded2 = image::open(&path).unwrap().to_rgba8();
+        assert_eq!((loaded2.width(), loaded2.height()), (6, 6));
+        assert_eq!(loaded2.get_pixel(0, 0).0, [90, 120, 150, 255]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamped_viewport_stays_inside_target_and_handles_collapsed_rects() {
+        // Full target when viewport is None.
+        assert_eq!(clamped_viewport(None, (1280, 800)), Some([0.0, 0.0, 1280.0, 800.0]));
+        assert_eq!(clamped_viewport(None, (0, 800)), None);
+
+        // Collapsed CentralPanel (zero width/height) returns None instead of forcing 1px past edge.
+        assert_eq!(clamped_viewport(Some([0.0, 0.0, 0.0, 0.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([550.0, 0.0, 0.0, 700.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([1100.0, 0.0, 0.4, 700.0]), (1100, 700)), None);
+
+        // Stale maximized viewport after shrinking the window clamps cleanly inside target.
+        let r = clamped_viewport(Some([300.0, 60.0, 1500.0, 900.0]), (1100, 700)).unwrap();
+        assert_eq!(r, [300.0, 60.0, 800.0, 640.0]);
+        assert!(r[0] + r[2] <= 1100.0 && r[1] + r[3] <= 700.0);
+
+        // Fractional HiDPI coordinates near target edge never overflow x + w > target.
+        let hi = clamped_viewport(Some([200.4, 50.6, 899.7, 649.6]), (1100, 700)).unwrap();
+        assert!(hi[0] >= 0.0 && hi[1] >= 0.0 && hi[2] >= 1.0 && hi[3] >= 1.0);
+        assert!(hi[0] + hi[2] <= 1100.0 && hi[1] + hi[3] <= 700.0);
+
+        // Completely outside or non-finite returns None.
+        assert_eq!(clamped_viewport(Some([1200.0, 0.0, 200.0, 200.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([f32::NAN, 0.0, 100.0, 100.0]), (1100, 700)), None);
+    }
+
+    #[test]
+    fn revision_view_keeps_stable_mesh_version_for_gpu_cache() {
+        let mut scene = Scene::empty();
+        let idx = scene.add_mesh_object("Wall", crate::mesh::Mesh::cube(1.0), [0.8, 0.8, 0.8]);
+        let id = scene.objects[idx].id;
+        scene.objects[idx].mesh.selected_faces.insert(0);
+        scene.objects[idx].mesh.bump_version();
+        let before_version = scene.objects[idx].mesh.version;
+
+        let rid = scene.begin_revision("Tweak".into(), std::iter::empty()).unwrap();
+        scene.objects[idx].color = [0.6, 0.7, 0.8];
+        scene.finish_revision(rid, "Changed colour".into(), Vec::new()).unwrap();
+        let after_version = scene.objects[idx].mesh.version;
+
+        let b1 = scene.revision_view(rid, true).unwrap();
+        let b2 = scene.revision_view(rid, true).unwrap();
+        assert!(b1.objects[0].mesh.selected_faces.is_empty());
+        assert_eq!(b1.objects[0].mesh.version, before_version);
+        assert_eq!(b2.objects[0].mesh.version, before_version);
+
+        let a1 = scene.revision_view(rid, false).unwrap();
+        let a2 = scene.revision_view(rid, false).unwrap();
+        assert!(a1.objects[0].mesh.selected_faces.is_empty());
+        assert_eq!(a1.objects[0].mesh.version, after_version);
+        assert_eq!(a2.objects[0].mesh.version, after_version);
+        assert_eq!(b1.objects[0].id, id);
+    }
+
+    #[test]
+    fn rotated_triplanar_procedural_pattern_does_not_smear() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("BrickWall", crate::mesh::Mesh::cube(2.0), [0.85, 0.35, 0.25]);
+        let obj = &mut scene.objects[0];
+        obj.transform.rotation_deg = Vec3::new(0.0, 90.0, 0.0);
+        obj.pattern = crate::scene::ProceduralPattern::Bricks;
+        obj.secondary_color = [0.1, 0.1, 0.1];
+        obj.texture_scale = 3.0;
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = std::f32::consts::FRAC_PI_2;
+        cam.pitch = 0.0;
+        cam.distance = 3.2;
+        cam.aspect = 1.0;
+
+        let imgs = render_views_headless(&[cam], &scene, ViewportShading::StudioLit, false, false, 128, 128).unwrap();
+        let img = &imgs[0];
+        // Sample a horizontal row across the middle of the rotated +X face (local +Z).
+        // With world_normal passed to triplanar_uv, uv.x was constant across the face so mortar
+        // joints vanished along X; with local_normal, bricks and mortar alternate horizontally.
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        for x in 32..96 {
+            let r = img.get_pixel(x, 64)[0];
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+        assert!(
+            max_r.saturating_sub(min_r) > 40,
+            "expected brick/mortar variation across rotated face, got red range {min_r}..{max_r}"
+        );
     }
 }
