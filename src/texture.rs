@@ -32,6 +32,21 @@ impl TextureImage {
 
     /// Reads a PNG file, shrinking it to `MAX_IMAGE_SIDE` if it is larger.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let reader = image::ImageReader::open(path)
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?
+            .with_guessed_format()
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+        const MAX_LOAD_SIDE: u32 = 16384;
+        const MAX_LOAD_PIXELS: u64 = 64_000_000;
+        if w == 0 || h == 0 || w > MAX_LOAD_SIDE || h > MAX_LOAD_SIDE || (w as u64) * (h as u64) > MAX_LOAD_PIXELS {
+            return Err(format!(
+                "Image {} ({w}x{h}) is too large to load (at most {MAX_LOAD_SIDE}px per side and 64 megapixels)",
+                path.display()
+            ));
+        }
         let image = image::open(path).map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
         let image = if image.width().max(image.height()) > MAX_IMAGE_SIDE {
             image.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
@@ -57,9 +72,17 @@ impl TextureImage {
     }
 
     pub fn from_png(bytes: &[u8]) -> Result<Self, String> {
-        let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?
-            .into_rgba8();
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+        if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+            return Err(format!("Images must be between 1 and {MAX_IMAGE_SIDE} pixels on each side"));
+        }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_SIDE);
+        limits.max_image_height = Some(MAX_IMAGE_SIDE);
+        reader.limits(limits);
+        let rgba = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
         Self::new(rgba.width(), rgba.height(), rgba.into_raw())
     }
 
@@ -253,7 +276,11 @@ pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Re
     if lines.is_empty() {
         return Err("The text is empty".into());
     }
-    let image = TextureImage::new(width, height, vec![0; (width * height * 4) as usize])?;
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(format!("Images must be between 1 and {MAX_IMAGE_SIDE} pixels on each side"));
+    }
+    let pixels = (width as usize) * (height as usize);
+    let image = TextureImage::new(width, height, vec![0; pixels * 4])?;
     let font_bytes: &[u8] = if style.bold {
         include_bytes!("../assets/fonts/FiraSans-SemiBold.ttf")
     } else {
@@ -398,6 +425,32 @@ mod tests {
         assert!(label.rgba.chunks_exact(4).any(|p| p[0] < 40) && label.rgba[0] == 255);
         assert!(render_text("  ", 64, 64, &style).is_err());
         assert!(TextureImage::new(4096, 16, Vec::new()).is_err());
+        let style = TextStyle { color: [1.0; 3], background: None, bold: true, padding: 0.1 };
+        assert!(render_text("Hi", 0, 64, &style).is_err());
+        assert!(render_text("Hi", 65_536, 65_536, &style).is_err());
+        assert!(render_text("Hi", MAX_IMAGE_SIDE + 1, 16, &style).is_err());
+    }
+
+    #[test]
+    fn from_png_rejects_oversized_dimensions_from_header() {
+        // Minimal valid-header PNG claiming 4096x4096 (exceeds MAX_IMAGE_SIDE = 2048) with no
+        // compressed pixel data: must be rejected from IHDR without trying to allocate 64 MB.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0xf2a3_2417u32.to_be_bytes());
+        // Empty IDAT header so the PNG reader stops scanning header chunks and returns IHDR dimensions.
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&0x35af_061eu32.to_be_bytes());
+        let err = TextureImage::from_png(&png).unwrap_err();
+        assert!(err.contains(&MAX_IMAGE_SIDE.to_string()), "{err}");
     }
 
     #[test]

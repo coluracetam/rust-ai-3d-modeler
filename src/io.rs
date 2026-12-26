@@ -86,7 +86,7 @@ fn obj_text(objects: &[&SceneObject], placement: Mat4) -> String {
 
         let color = |i: usize| {
             let c = obj.mesh.colors.get(i).copied().unwrap_or([1.0; 3]);
-            [0, 1, 2].map(|k| c[k] * obj.color[k])
+            [0, 1, 2].map(|k| (c[k] * obj.color[k]).clamp(0.0, 1.0))
         };
         let colored = (0..obj.mesh.positions.len())
             .any(|i| color(i).iter().any(|c| (c - 1.0).abs() > 1e-4));
@@ -442,6 +442,7 @@ fn finish_import(drafts: Vec<Draft>, materials: &[Material], mut warnings: Vec<S
 
 /// `folder` is where the file is, to find its `.mtl` material files.
 fn import_obj(content: &str, folder: Option<&Path>) -> Result<Import, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     // Objects separate parts; files without any use groups for that.
     let has_objects = content.lines().any(|l| l.trim_start().starts_with("o "));
     let mut positions: Vec<Vec3> = Vec::new();
@@ -516,13 +517,35 @@ fn import_obj(content: &str, folder: Option<&Path>) -> Result<Import, String> {
             }
             "mtllib" => {
                 let folder = folder.unwrap_or(Path::new("."));
+                let safe_join = |name: &str| -> Option<std::path::PathBuf> {
+                    let rel = Path::new(name);
+                    if rel.is_absolute()
+                        || rel.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    Some(folder.join(rel))
+                };
                 // One name with spaces, or several names.
-                let whole = Some(folder.join(rest)).filter(|p| p.is_file());
-                let files = whole.map_or_else(|| rest.split_whitespace().map(|n| folder.join(n)).collect(), |p| vec![p]);
-                for file in files {
-                    match fs::read(&file) {
-                        Ok(text) => materials.extend(read_mtl(&String::from_utf8_lossy(&text))),
-                        Err(_) => warnings.push(format!("The materials in {} were not found.", file.display())),
+                let whole = safe_join(rest).filter(|p| p.is_file());
+                let files: Vec<Option<std::path::PathBuf>> = match whole {
+                    Some(p) => vec![Some(p)],
+                    None => rest.split_whitespace().map(safe_join).collect(),
+                };
+                for candidate in files {
+                    match candidate.filter(|p| p.is_file()) {
+                        Some(file) => match fs::read(&file) {
+                            Ok(text) => materials.extend(read_mtl(&String::from_utf8_lossy(&text))),
+                            Err(_) => warnings.push(format!("The materials in {} were not found.", file.display())),
+                        },
+                        None => warnings.push("A referenced material file could not be read.".into()),
                     }
                 }
             }
@@ -549,6 +572,7 @@ fn import_obj(content: &str, folder: Option<&Path>) -> Result<Import, String> {
 
 /// Colour, glow, and the roughness and metalness that newer exporters write.
 fn read_mtl(text: &str) -> Vec<Material> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut materials: Vec<Material> = Vec::new();
     for line in text.lines() {
         let (command, rest) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
@@ -585,19 +609,25 @@ fn glow(light: [f32; 3]) -> Option<([f32; 3], f32)> {
 // =============================================================================
 
 fn import_stl(bytes: &[u8]) -> Result<Import, String> {
-    // Text files start with `solid`, but so do the headers of many binary ones.
+    // Text files start with `solid` (possibly after a UTF-8 BOM), but so do the headers of many binary ones.
     let count = bytes.get(80..84).map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
     let size = count.and_then(|count| count.checked_mul(50)?.checked_add(84));
-    let starts_with_solid = bytes
+    let text_bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let starts_with_solid = text_bytes
         .trim_ascii_start()
         .get(..5)
         .is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
+    let can_be_binary = size.is_some_and(|size| size <= bytes.len());
     let mut triangles = Vec::new();
     if starts_with_solid && size != Some(bytes.len()) {
-        triangles = stl_text(&String::from_utf8_lossy(bytes))?;
+        match stl_text(&String::from_utf8_lossy(text_bytes)) {
+            Ok(parsed) => triangles = parsed,
+            Err(err) if !can_be_binary => return Err(err),
+            Err(_) => {}
+        }
     }
     // No corner in the text: it can still be a binary file with more data after its triangles.
-    if triangles.is_empty() && (!starts_with_solid || size.is_some_and(|size| size <= bytes.len())) {
+    if triangles.is_empty() && (!starts_with_solid || can_be_binary) {
         // Some programs add data after the triangles.
         let data = size.and_then(|size| bytes.get(84..size)).ok_or("the file is cut off or not an STL file")?;
         triangles = data.chunks_exact(50).map(|t| {
@@ -610,12 +640,20 @@ fn import_stl(bytes: &[u8]) -> Result<Import, String> {
         return Err("it has corners that are not at a finite place".into());
     }
     // STL repeats every corner. They are joined within a millionth of the part's size.
-    let (min, max) = triangles.iter().flatten()
-        .fold((Vec3::MAX, Vec3::MIN), |(min, max), &p| (min.min(p), max.max(p)));
-    let step = ((max - min).max_element() * 1e-6).max(f32::MIN_POSITIVE) as f64;
+    let (min, max) = triangles.iter().flatten().fold(
+        (glam::DVec3::splat(f64::INFINITY), glam::DVec3::splat(f64::NEG_INFINITY)),
+        |(min, max), &p| {
+            let p = p.as_dvec3();
+            (min.min(p), max.max(p))
+        },
+    );
+    let span = (max - min).max_element();
+    let step = (span * 1e-6).max(f64::MIN_POSITIVE);
     let mut places: HashMap<[i64; 3], Vec3> = HashMap::new();
     let mut corner = |p: Vec3| {
-        let position = *places.entry(p.to_array().map(|v| (v as f64 / step).round() as i64)).or_insert(p);
+        let rel = p.as_dvec3() - min;
+        let key = [(rel.x / step).round() as i64, (rel.y / step).round() as i64, (rel.z / step).round() as i64];
+        let position = *places.entry(key).or_insert(p);
         Corner { position, color: PLAIN_COLOR, normal: None }
     };
     let faces = triangles.iter().map(|t| (None, t.map(&mut corner).to_vec())).collect();
@@ -733,7 +771,20 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             } else {
                 return None;
             };
-            let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+            const MAX_GLB_TEX_SIDE: u32 = 8192;
+            const MAX_GLB_TEX_PIXELS: u64 = 64_000_000;
+            let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
+                .into_dimensions()
+                .ok()?;
+            if w == 0 || h == 0 || w > MAX_GLB_TEX_SIDE || h > MAX_GLB_TEX_SIDE || (w as u64) * (h as u64) > MAX_GLB_TEX_PIXELS {
+                return None;
+            }
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_GLB_TEX_SIDE);
+            limits.max_image_height = Some(MAX_GLB_TEX_SIDE);
+            reader.limits(limits);
+            let decoded = reader.decode().ok()?;
             Some(std::sync::Arc::new(decoded.into_rgba8()))
         })
         .collect();
@@ -754,16 +805,18 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             let moved = &tex_info["extensions"]["KHR_texture_transform"];
             let number = |value: &Value, default: f32| value.as_f64().map_or(default, |v| v as f32);
             let pair = |key: &str, default| Vec2::new(number(&moved[key][0], default), number(&moved[key][1], default));
+            let scale = pair("scale", 1.0);
+            let rotation = -number(&moved["rotation"], 0.0);
+            let offset = pair("offset", 0.0);
+            if !(scale.is_finite() && rotation.is_finite() && offset.is_finite()) {
+                return None;
+            }
             let sampler = read_size(&tex["sampler"]).and_then(|s| samplers.get(s));
             Some(GlbTexture {
                 image,
                 tex_coord: read_size(&moved["texCoord"]).or(read_size(&tex_info["texCoord"])).unwrap_or(0),
                 // The file's angle turns the other way, because its V axis points down.
-                place: Affine2::from_scale_angle_translation(
-                    pair("scale", 1.0),
-                    -number(&moved["rotation"], 0.0),
-                    pair("offset", 0.0),
-                ),
+                place: Affine2::from_scale_angle_translation(scale, rotation, offset),
                 wrap_s: sampler.and_then(|s| s["wrapS"].as_u64()).unwrap_or(10497),
                 wrap_t: sampler.and_then(|s| s["wrapT"].as_u64()).unwrap_or(10497),
             })
@@ -956,18 +1009,41 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             drafts.push(Draft { name, ..read_mesh(mesh)? });
         }
     } else {
-        let numbers = |v: &Value, n: usize| -> Option<Vec<f32>> {
-            let a = v.as_array()?;
-            (a.len() == n).then(|| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect())
-        };
-        let local = |node: &Value| -> Mat4 {
-            if let Some(m) = numbers(&node["matrix"], 16) {
-                return Mat4::from_cols_slice(&m);
+        let numbers = |v: &Value, n: usize| -> Result<Option<Vec<f32>>, String> {
+            if v.is_null() {
+                return Ok(None);
             }
-            let t = numbers(&node["translation"], 3).map_or(Vec3::ZERO, |v| Vec3::from_slice(&v));
-            let r = numbers(&node["rotation"], 4).map_or(Quat::IDENTITY, |v| Quat::from_slice(&v).normalize());
-            let s = numbers(&node["scale"], 3).map_or(Vec3::ONE, |v| Vec3::from_slice(&v));
-            Mat4::from_scale_rotation_translation(s, r, t)
+            let Some(a) = v.as_array() else {
+                return Err("GLB node transform must be a list of numbers".into());
+            };
+            if a.len() != n {
+                return Err(format!("GLB node transform has {} numbers instead of {n}", a.len()));
+            }
+            let out: Vec<f32> = a
+                .iter()
+                .map(|x| x.as_f64().map(|f| f as f32).filter(|f| f.is_finite()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("GLB node contains a non-finite or non-numeric transform value")?;
+            Ok(Some(out))
+        };
+        let local = |node: &Value| -> Result<Mat4, String> {
+            if let Some(m) = numbers(&node["matrix"], 16)? {
+                return Ok(Mat4::from_cols_slice(&m));
+            }
+            let t = numbers(&node["translation"], 3)?.map_or(Vec3::ZERO, |v| Vec3::from_slice(&v));
+            let r = match numbers(&node["rotation"], 4)? {
+                Some(v) => {
+                    let q = Quat::from_slice(&v);
+                    let len = q.length();
+                    if !(len.is_finite() && len > 1e-8) {
+                        return Err("GLB node has a zero or invalid rotation".into());
+                    }
+                    q / len
+                }
+                None => Quat::IDENTITY,
+            };
+            let s = numbers(&node["scale"], 3)?.map_or(Vec3::ONE, |v| Vec3::from_slice(&v));
+            Ok(Mat4::from_scale_rotation_translation(s, r, t))
         };
         // Roots are the default scene's nodes, or every node that is nobody's child.
         let scene = doc["scene"].as_u64().unwrap_or(0) as usize;
@@ -988,7 +1064,10 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             if std::mem::replace(&mut visited[index], true) {
                 continue;
             }
-            let matrix = parent * local(node);
+            let matrix = parent * local(node)?;
+            if !matrix.is_finite() {
+                return Err("GLB node has a non-finite world transform".into());
+            }
             let name = node["name"].as_str().unwrap_or("");
             let hint = ["-colonly", "-convcolonly"].iter().any(|s| name.ends_with(s));
             if let (false, Some(mesh)) = (hint, node["mesh"].as_u64().and_then(|m| meshes.get(m as usize))) {
@@ -997,15 +1076,21 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 match placement(matrix) {
                     Some(transform) => draft.transform = transform,
                     // Turned and stretched at once: only the corners themselves can show that.
-                    None => for (_, face) in &mut draft.faces {
-                        for corner in face.iter_mut() {
-                            corner.position = matrix.transform_point3(corner.position);
-                            corner.normal = None;
+                    None => {
+                        let det = matrix.determinant();
+                        for (_, face) in &mut draft.faces {
+                            for corner in face.iter_mut() {
+                                corner.position = matrix.transform_point3(corner.position);
+                                if !corner.position.is_finite() {
+                                    return Err("GLB node transform produced a non-finite vertex".into());
+                                }
+                                corner.normal = None;
+                            }
+                            if det < 0.0 {
+                                face.reverse();
+                            }
                         }
-                        if matrix.determinant() < 0.0 {
-                            face.reverse();
-                        }
-                    },
+                    }
                 }
                 drafts.push(draft);
             }
@@ -1022,6 +1107,17 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
 
 /// `matrix` as the position, rotation and scale of a part, unless it also slants the part.
 fn placement(matrix: Mat4) -> Option<Transform> {
+    if !matrix.is_finite() {
+        return None;
+    }
+    let det = matrix.determinant();
+    if !det.is_finite() || det.abs() <= 1e-24 {
+        return None;
+    }
+    let axes = [matrix.x_axis.truncate(), matrix.y_axis.truncate(), matrix.z_axis.truncate()];
+    if axes.iter().any(|a| a.length_squared() <= 1e-16) {
+        return None;
+    }
     let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
     let (x, y, z) = rotation.to_euler(EulerRot::XYZ);
     let transform = Transform {
@@ -1453,5 +1549,105 @@ mod tests {
         bad_chunk[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         bad_chunk[16..20].copy_from_slice(&0x4E4F_534Au32.to_le_bytes());
         assert!(import_glb(&bad_chunk).is_err());
+
+        // 4. Zero-scale nodes must not panic; valid sibling nodes still import.
+        let zero_scale_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+            "meshes": [{ "name": "Strip", "primitives": [{ "mode": 5, "attributes": { "POSITION": 0 } }] }],
+            "nodes": [
+                { "name": "Hidden", "mesh": 0, "scale": [0.0, 0.0, 0.0] },
+                { "name": "Visible", "mesh": 0, "scale": [1.0, 1.0, 1.0] }
+            ],
+            "scenes": [{ "nodes": [0, 1] }],
+            "scene": 0
+        });
+        let imported_zero = import_glb(&build_raw_glb(zero_scale_doc, &bin)).unwrap();
+        assert_eq!(imported_zero.parts.len(), 1);
+        assert_eq!(imported_zero.parts[0].name, "Visible");
+
+        // 5. Zero quaternions and overflowing node transforms return Err instead of panicking or injecting NaN.
+        let zero_quat_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+            "meshes": [{ "name": "Strip", "primitives": [{ "mode": 5, "attributes": { "POSITION": 0 } }] }],
+            "nodes": [{ "name": "BadRot", "mesh": 0, "rotation": [0.0, 0.0, 0.0, 0.0] }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        assert!(import_glb(&build_raw_glb(zero_quat_doc, &bin)).is_err());
+
+        let huge_trans_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+            "meshes": [{ "name": "Strip", "primitives": [{ "mode": 5, "attributes": { "POSITION": 0 } }] }],
+            "nodes": [{ "name": "Huge", "mesh": 0, "translation": [1.0e308, 0.0, 0.0] }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        assert!(import_glb(&build_raw_glb(huge_trans_doc, &bin)).is_err());
+    }
+
+    #[test]
+    fn obj_clamps_vertex_colors_handles_bom_and_blocks_unsafe_mtllib() {
+        // High vertex-color multipliers (e.g., bright paint_faces on a part whose color was later raised)
+        // must be clamped to [0, 1] so re-import does not misdetect a 0..255 range.
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Painted", Mesh::cube(1.0), [0.8, 0.8, 0.8]);
+        scene.objects[0].mesh.colors[0] = [5.0, 5.0, 5.0];
+        let text = obj_text(&parts(&scene), Mat4::IDENTITY);
+        let reimported = import_obj(&text, None).unwrap();
+        let avg_r: f32 = reimported.parts[0].mesh.colors.iter().map(|c| c[0]).sum::<f32>()
+            / reimported.parts[0].mesh.colors.len() as f32;
+        assert!(avg_r > 0.5, "colors should not be divided by 255: avg_r={avg_r}");
+
+        // UTF-8 BOM on line 1 must not drop vertex 1.
+        let bom_obj = "\u{feff}v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let bom_mesh = obj(bom_obj);
+        assert_eq!(bom_mesh.faces.len(), 1);
+        assert_eq!(bom_mesh.positions.len(), 3);
+
+        // Unsafe mtllib paths (absolute or parent traversal) must be ignored with a warning.
+        let traversal = "mtllib ../escape.mtl\nmtllib /dev/zero\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let imported = import_obj(traversal, Some(Path::new("."))).unwrap();
+        assert_eq!(imported.parts.len(), 1);
+        assert!(imported.warnings.len() >= 2, "{:?}", imported.warnings);
+    }
+
+    #[test]
+    fn stl_handles_bom_and_binary_with_solid_header_and_trailing_bytes() {
+        // UTF-8 BOM before ASCII `solid`
+        let ascii_bom = b"\xEF\xBB\xBFsolid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n";
+        let ascii = import_stl(ascii_bom).unwrap();
+        assert_eq!(ascii.parts[0].mesh.faces.len(), 1);
+
+        // Binary STL whose 80-byte header starts with `solid` AND contains a malformed `vertex` line,
+        // plus trailing metadata bytes so `size != bytes.len()`.
+        let mut binary = Vec::new();
+        let header = b"solid exported\nvertex not_a_number\n";
+        binary.extend_from_slice(header);
+        binary.resize(80, 0);
+        binary.extend_from_slice(&1u32.to_le_bytes()); // 1 triangle
+        let verts: [[f32; 3]; 4] = [
+            [0.0, 0.0, 1.0], // normal
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        for v in verts {
+            for f in v {
+                binary.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        binary.extend_from_slice(&0u16.to_le_bytes()); // attribute byte count
+        binary.extend_from_slice(b"EXTRA_METADATA");
+        let parsed = import_stl(&binary).unwrap();
+        assert_eq!(parsed.parts[0].mesh.faces.len(), 1);
     }
 }
