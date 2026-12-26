@@ -1223,7 +1223,9 @@ pub fn dispatch(
 
         // ----------------------------------------------------------------- captures
         "capture_views" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/rust_modeler_views.png");
+            let path = crate::project::expand_home(
+                args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/rust_modeler_views.png"),
+            );
             let names: Vec<String> = match args.get("views").and_then(|v| v.as_array()) {
                 Some(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect(),
                 None => ["iso", "front", "right", "top"].iter().map(|s| s.to_string()).collect(),
@@ -1289,7 +1291,7 @@ pub fn dispatch(
                     sheet.put_pixel(x, r * cell_h, image::Rgba([60, 72, 90, 255]));
                 }
             }
-            tri!(sheet.save(path));
+            tri!(sheet.save(&path));
             IpcResponse::success(
                 format!("Rendered {} view(s) into {path}", names.len()),
                 json!({
@@ -1377,7 +1379,8 @@ pub fn dispatch(
 
             // What it shows: a PNG file, or text drawn to fit the rectangle.
             let image = if let Some(path) = args["image_path"].as_str() {
-                tri!(TextureImage::load(Path::new(path)))
+                let expanded = crate::project::expand_home(path);
+                tri!(TextureImage::load(Path::new(&expanded)))
             } else if let Some(text) = args["text"].as_str() {
                 let resolution = usize_arg(args, "resolution", 512).clamp(32, crate::texture::MAX_IMAGE_SIDE as usize) as f32;
                 let (px_w, px_h) = if width >= height {

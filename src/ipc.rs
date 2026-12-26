@@ -1962,10 +1962,11 @@ fn dispatch(
         }
 
         "export_model" => {
-            let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
                 return IpcResponse::error("Missing 'path' argument for export_model");
             };
-            let path = Path::new(path_str);
+            let path_str = crate::project::expand_home(raw_path);
+            let path = Path::new(&path_str);
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -2067,10 +2068,11 @@ fn dispatch(
         }
 
         "import_model" => {
-            let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
                 return IpcResponse::error("Missing 'path' argument for import_model");
             };
-            let path = Path::new(path_str);
+            let path_str = crate::project::expand_home(raw_path);
+            let path = Path::new(&path_str);
             let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
             if !(scale.is_finite() && scale > 0.0) {
                 return IpcResponse::error("Scale must be a positive number");
@@ -2124,10 +2126,11 @@ fn dispatch(
         }
 
         "capture_studio" => {
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/spatial_studio.png");
+            let path = crate::project::expand_home(
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/tmp/spatial_studio.png"),
+            );
             let width = args
                 .get("width")
                 .and_then(|v| v.as_u64())
@@ -2159,7 +2162,7 @@ fn dispatch(
                 *show_grid,
                 width,
                 height,
-                Path::new(path),
+                Path::new(&path),
                 Some(tab),
                 split,
             ) {
@@ -2171,10 +2174,11 @@ fn dispatch(
             }
         }
         "capture_viewport" => {
-            let path_str = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/rust_modeler_viewport.png");
+            let path_str = crate::project::expand_home(
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/tmp/rust_modeler_viewport.png"),
+            );
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
 
@@ -2209,7 +2213,7 @@ fn dispatch(
                 Ok(view) => view,
                 Err(e) => return IpcResponse::error(e),
             };
-            let path = Path::new(path_str);
+            let path = Path::new(&path_str);
             match render_scene_headless_to_png(
                 &snap_cam,
                 scene,

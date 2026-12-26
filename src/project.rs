@@ -15,8 +15,18 @@ pub struct Project {
     pub camera: OrbitCamera,
 }
 
+/// `~/game` -> `/home/me/game` (`~user/game` is left alone).
+pub fn expand_home(path: &str) -> String {
+    let path = path.trim();
+    match (path.strip_prefix('~'), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 pub fn absolute_path(path: &str) -> Result<String, String> {
-    let path = Path::new(path);
+    let expanded = expand_home(path);
+    let path = Path::new(&expanded);
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -93,7 +103,11 @@ pub fn load(path: &Path) -> Result<Project, String> {
             || project.camera.distance <= 0.0
             || !project.camera.yaw.is_finite()
             || !project.camera.pitch.is_finite()
+            || !project.camera.aspect.is_finite()
+            || project.camera.aspect <= 0.0
             || !(0.01..3.13).contains(&project.camera.fov_y_radians)
+            || !project.camera.z_near.is_finite()
+            || !project.camera.z_far.is_finite()
             || project.camera.z_near <= 0.0
             || project.camera.z_far <= project.camera.z_near
         {
@@ -109,11 +123,19 @@ pub fn load(path: &Path) -> Result<Project, String> {
                 }
             }
         }
+        for comment in &mut project.scene.comments {
+            for attachment in &mut comment.attachments {
+                if Path::new(attachment).is_relative() {
+                    *attachment = parent.join(&*attachment).to_string_lossy().into_owned();
+                }
+            }
+        }
         return Ok(project);
     }
     let mut scene: Scene =
         serde_json::from_slice(&data).map_err(|e| format!("Invalid project: {e}"))?;
     scene.validate()?;
+    scene.preview_revision = None;
     let mut camera = scene.last_camera.clone().unwrap_or_default();
     if scene.last_camera.is_none() {
         crate::ui::frame_all(&scene, &mut camera);
@@ -367,7 +389,8 @@ pub fn delete_project(dir: &Path, info: &ProjectInfo) -> Result<(), String> {
     let path = Path::new(&info.path);
     if !info.managed {
         let mut recent = recent_paths(dir);
-        recent.retain(|p| *p != info.path);
+        recent.retain(|p| !same_project(p, &info.path));
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec_pretty(&recent).map_err(|e| e.to_string())?;
         return atomic_write(&dir.join(RECENT_FILE), &bytes, false);
     }
@@ -577,6 +600,43 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(load(Path::new(&first)).unwrap().scene.project_name, "First");
         assert_eq!(load(Path::new(&second)).unwrap().scene.project_name, "Second");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_home_and_load_validate_attachments_and_camera() {
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(expand_home("~"), home);
+            assert_eq!(expand_home(" ~/models/chair.glb "), format!("{home}/models/chair.glb"));
+            assert_eq!(expand_home("~other/file"), "~other/file");
+        }
+        let dir = std::env::temp_dir().join(format!("rust_modeler_proj_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.spatial.json");
+
+        // Relative comment attachments resolve against the project directory.
+        let mut scene = Scene::empty();
+        scene.add_general_comment("Reference").attachments = vec!["refs/sketch.png".into()];
+        scene.comments[0].attachments = vec!["refs/sketch.png".into()];
+        save(&path, &scene, &OrbitCamera::default()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.scene.comments[0].attachments[0],
+            dir.join("refs/sketch.png").to_string_lossy()
+        );
+
+        // Invalid camera aspect is rejected.
+        let bad_cam = OrbitCamera { aspect: 0.0, ..OrbitCamera::default() };
+        save(&path, &scene, &bad_cam).unwrap();
+        assert!(load(&path).is_err());
+
+        // Legacy bare-Scene files clear preview_revision on load.
+        let mut legacy = Scene::empty();
+        legacy.preview_revision = Some((1, true));
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(load(&path).unwrap().scene.preview_revision.is_none());
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
