@@ -580,7 +580,7 @@ pub struct Scene {
     /// Identifies which project this in-memory scene belongs to. Bumped whenever a different
     /// project replaces the scene, so undo can tell "same project, earlier state" apart from
     /// "a different project" even when neither has a file path yet.
-    #[serde(skip)]
+    #[serde(default)]
     pub project_generation: u64,
     pub objects: Vec<SceneObject>,
     pub selected_object: Option<usize>,
@@ -740,6 +740,11 @@ impl Scene {
                 {
                     return Err(format!("Invalid mesh in '{}'", o.name));
                 }
+                if o.mesh.colors.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+                    || (!o.mesh.colors.is_empty() && o.mesh.colors.len() != o.mesh.positions.len())
+                {
+                    return Err(format!("Invalid vertex colors in '{}'", o.name));
+                }
                 if let Some(grid) = &o.voxel_grid {
                     let count = grid.dims.iter().try_fold(1usize, |n, &d| {
                         if (2..=512).contains(&d) {
@@ -806,15 +811,24 @@ impl Scene {
                 .saturating_add(1),
         );
         for o in &mut self.objects {
+            if o.mesh.colors.len() != o.mesh.positions.len() {
+                o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+            }
             o.mesh.selected_faces.retain(|&i| i < o.mesh.faces.len());
             o.mesh.recalculate_normals();
         }
         for r in &mut self.revisions {
             for o in &mut r.before {
+                if o.mesh.colors.len() != o.mesh.positions.len() {
+                    o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+                }
                 o.mesh.recalculate_normals();
             }
             if let Some(after) = &mut r.after {
                 for o in after {
+                    if o.mesh.colors.len() != o.mesh.positions.len() {
+                        o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+                    }
                     o.mesh.recalculate_normals();
                 }
             }
@@ -1837,5 +1851,48 @@ impl Scene {
             ));
         }
         Some(anchor)
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use crate::mesh::Mesh;
+
+    #[test]
+    fn validate_repairs_empty_colors_and_rejects_corrupt_colors() {
+        // Missing/empty vertex colors are repaired on both live objects and revision snapshots.
+        let mut s = Scene::empty();
+        s.add_mesh_object("Box", Mesh::cube(1.0), [0.8; 3]);
+        let rid = s.begin_revision("Edit".into(), std::iter::empty()).unwrap();
+        s.finish_revision(rid, "Done".into(), Vec::new()).unwrap();
+        s.objects[0].mesh.colors = Vec::new().into();
+        if let Some(b) = s.revisions[0].before.first_mut() {
+            b.mesh.colors = Vec::new().into();
+        }
+        s.validate().unwrap();
+        assert_eq!(s.objects[0].mesh.colors.len(), s.objects[0].mesh.positions.len());
+        if let Some(b) = s.revisions[0].before.first() {
+            assert_eq!(b.mesh.colors.len(), b.mesh.positions.len());
+        }
+        // Operations that index mesh.colors must succeed after validate().
+        crate::modeling_ops::paint_faces(
+            &mut s.objects[0].mesh,
+            &std::collections::HashSet::from([0]),
+            [1.0, 0.0, 0.0],
+            1.0,
+        );
+
+        // Truncated (non-empty, wrong length) colors are rejected.
+        let mut truncated = Scene::empty();
+        truncated.add_mesh_object("Broken", Mesh::cube(1.0), [0.8; 3]);
+        truncated.objects[0].mesh.colors = vec![[1.0; 3]; 2].into();
+        assert!(truncated.validate().is_err());
+
+        // Non-finite colors are rejected.
+        let mut nan_col = Scene::empty();
+        nan_col.add_mesh_object("NaN", Mesh::cube(1.0), [0.8; 3]);
+        nan_col.objects[0].mesh.colors[0] = [f32::NAN, 0.0, 0.0];
+        assert!(nan_col.validate().is_err());
     }
 }
