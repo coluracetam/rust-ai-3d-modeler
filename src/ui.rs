@@ -2304,22 +2304,29 @@ fn scene_parts_tab(
     }
     if let Some(i) = clicked {
         if !comparing {
-            scene.selected_object = Some(i);
-            let o = &scene.objects[i];
-            let (min, max) = o.mesh.bounds();
-            let local = (min + max) * 0.5;
-            scene.pending_anchor = Some((
-                o.id,
-                o.transform.matrix().transform_point3(local),
-                local,
-                Vec3::Y,
-            ));
+            select_part_from_list(scene, i);
             state.scene_dirty_for_disk = true;
         }
         if frame {
             frame_selection(scene, camera);
         }
     }
+}
+
+/// Select a single whole part from the Parts list, clearing any stale face selections or 3D box.
+fn select_part_from_list(scene: &mut Scene, i: usize) {
+    scene.clear_all_selections();
+    scene.selection_volume = None;
+    scene.selected_object = Some(i);
+    let o = &scene.objects[i];
+    let (min, max) = o.mesh.bounds();
+    let local = (min + max) * 0.5;
+    scene.pending_anchor = Some((
+        o.id,
+        o.transform.matrix().transform_point3(local),
+        local,
+        Vec3::Y,
+    ));
 }
 
 /// Text field with a menu of existing names to pick from.
@@ -4680,31 +4687,51 @@ fn attachments_dir(scene: &Scene) -> std::path::PathBuf {
     }
 }
 
+fn screenshot_cache_key(path: &str) -> Option<(String, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((format!("{path}#{modified}#{}", meta.len()), meta.len()))
+}
+
 fn load_screenshot(
     ctx: &egui::Context,
     state: &mut UiState,
     path: &str,
 ) -> Result<egui::TextureHandle, String> {
-    // A snapshot may still be rendering; wait until the file exists before caching.
-    if !std::path::Path::new(path).exists() {
-        state.screenshot_cache.remove(path);
+    let prefix = format!("{path}#");
+    // A snapshot may still be rendering; wait until a non-empty file exists before caching.
+    let Some((key, len)) = screenshot_cache_key(path) else {
+        state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
+        return Err("Not rendered yet".into());
+    };
+    if len == 0 {
+        state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
         return Err("Not rendered yet".into());
     }
-    state
-        .screenshot_cache
-        .entry(path.to_owned())
-        .or_insert_with(|| {
-            let image = image::open(path)
-                .map_err(|e| e.to_string())?
-                .thumbnail(1600, 1200)
-                .into_rgba8();
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            );
-            Ok(ctx.load_texture(path, pixels, egui::TextureOptions::LINEAR))
-        })
-        .clone()
+    if let Some(cached) = state.screenshot_cache.get(&key) {
+        return cached.clone();
+    }
+    // Evict older cached versions of the same path before loading the updated file.
+    state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
+    let loaded = (|| {
+        let img = image::open(path).map_err(|e| e.to_string())?;
+        let image = if img.width() > 1600 || img.height() > 1200 {
+            img.thumbnail(1600, 1200).into_rgba8()
+        } else {
+            img.into_rgba8()
+        };
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        Ok(ctx.load_texture(key.clone(), pixels, egui::TextureOptions::LINEAR))
+    })();
+    state.screenshot_cache.insert(key, loaded.clone());
+    loaded
 }
 
 fn draw_viewport(
@@ -6422,10 +6449,49 @@ mod tests {
         assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
         assert!(!state.screenshot_cache.contains_key(&path_str));
 
+        // Partial/empty or corrupt file must recover once replaced with a valid PNG.
+        std::fs::write(&path, b"").unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+        std::fs::write(&path, b"not a png").unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 160, 255, 255]));
         img.save(&path).unwrap();
-        assert!(load_screenshot(&ctx, &mut state, &path_str).is_ok());
+        let first = load_screenshot(&ctx, &mut state, &path_str).unwrap();
+        assert_eq!(first.size(), [2, 2]);
+
+        // Overwriting the same path with a new screenshot reloads instead of returning the stale cache.
+        let img2 = image::RgbaImage::from_pixel(4, 3, image::Rgba([40, 200, 120, 255]));
+        img2.save(&path).unwrap();
+        let second = load_screenshot(&ctx, &mut state, &path_str).unwrap();
+        assert_eq!(second.size(), [4, 3]);
+        assert_eq!(state.screenshot_cache.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn selecting_part_from_list_clears_stale_face_selections_and_volume() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube A", crate::mesh::Mesh::cube(1.0), [0.8; 3]);
+        scene.add_mesh_object("Cube B", crate::mesh::Mesh::cube(1.0), [0.5; 3]);
+        scene.objects[0].mesh.selected_faces.insert(0);
+        scene.selected_object = Some(0);
+        scene.selection_volume = Some(crate::scene::SelectionVolume {
+            center: Vec3::ZERO,
+            half_extents: Vec3::ONE,
+            label: String::new(),
+            left_out: None,
+        });
+
+        select_part_from_list(&mut scene, 1);
+
+        assert_eq!(scene.selected_object, Some(1));
+        assert!(scene.objects[0].mesh.selected_faces.is_empty());
+        assert!(scene.selection_volume.is_none());
+        assert_eq!(crate::library::selected_parts(&scene), vec![1]);
+        let targets = scene.collect_current_target_sections(0.45);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].object_id, scene.objects[1].id);
     }
 
     #[test]
