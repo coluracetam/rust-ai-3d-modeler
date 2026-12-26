@@ -232,7 +232,9 @@ pub fn summarize_scene(
         "unresolved_comments": unresolved_comments,
         "active_selection": active_selection,
         "project_name": scene.project_name,
-        "units": scene.units,
+        // Every size and place here is in metres, whatever the user reads in the window.
+        "units": "m",
+        "display_units": scene.units,
         "project_path": scene.project_path,
         "revision_count": scene.revisions.len(),
         "camera": {

@@ -597,7 +597,7 @@ pub fn dispatch(
                     "object_id": obj.id,
                     "name": obj.name,
                     "space": "world",
-                    "units": scene.units,
+                    "units": "m",
                     "scope": scope,
                     "object_world_bounds_min": round3(wb.0),
                     "object_world_bounds_max": round3(wb.1),
