@@ -22,28 +22,43 @@ fn default_endpoint_path() -> PathBuf {
     std::env::temp_dir().join("rust_modeler_ipc.addr")
 }
 
+/// How to tell whether the endpoint file is still the one this editor made.
+enum Mark {
+    /// Device and inode of the socket. The open listener keeps the number from being used again.
+    #[cfg(unix)]
+    Socket(u64, u64),
+    /// Port and token of the loopback listener.
+    #[cfg(any(windows, test))]
+    Content(String),
+}
+
 /// Removes the IPC endpoint file when the editor exits.
 ///
-/// When `expected_content` is set (Windows loopback TCP), the file is only removed if it still
-/// belongs to this editor instance, so closing an older window never unregisters a newer one.
+/// Only if it still belongs to this editor: a window that opens takes the endpoint over, and
+/// closing the older one must not cut agents off from the newer one.
 pub struct Cleanup {
     path: PathBuf,
-    expected_content: Option<String>,
+    mark: Mark,
 }
 
 impl Cleanup {
     pub fn run(&self) {
-        match &self.expected_content {
-            Some(expected) => {
-                if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
-                    let _ = fs::remove_file(&self.path);
-                }
-            }
-            None => {
-                let _ = fs::remove_file(&self.path);
-            }
+        let ours = match &self.mark {
+            #[cfg(unix)]
+            Mark::Socket(device, inode) => socket_id(&self.path) == Some((*device, *inode)),
+            #[cfg(any(windows, test))]
+            Mark::Content(expected) => fs::read_to_string(&self.path).is_ok_and(|now| now == *expected),
+        };
+        if ours {
+            let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+#[cfg(unix)]
+fn socket_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 impl Drop for Cleanup {
@@ -140,6 +155,10 @@ mod unix {
                 return None;
             }
         };
+        let Some((device, inode)) = socket_id(path) else {
+            log::warn!("The IPC socket at {} is gone", path.display());
+            return None;
+        };
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let dispatch = Arc::clone(&dispatch);
@@ -155,7 +174,7 @@ mod unix {
         });
         Some(Cleanup {
             path: path.to_path_buf(),
-            expected_content: None,
+            mark: Mark::Socket(device, inode),
         })
     }
 
@@ -267,7 +286,7 @@ mod tcp {
         });
         Some(Cleanup {
             path: endpoint_path.to_path_buf(),
-            expected_content: Some(record),
+            mark: Mark::Content(record),
         })
     }
 
@@ -402,6 +421,31 @@ mod tests {
         let resp = unix::send_request(&socket, &req).expect("should reach Unix listener");
         assert!(resp.ok && resp.message == "unix ping");
         drop(cleanup);
+        assert!(!socket.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_an_older_window_leaves_the_newer_one_connected() {
+        let socket = std::env::temp_dir().join(format!(
+            "rust_modeler_unix_ipc_two_windows_{}.sock",
+            std::process::id()
+        ));
+        let open = |name: &'static str| {
+            unix::bind_and_spawn(&socket, Arc::new(move |_| Some(IpcResponse::success(name, json!({})))))
+                .expect("Unix IPC listener should bind")
+        };
+        let ask = || {
+            let req = IpcRequest { tool: "ping".into(), args: json!({}) };
+            unix::send_request(&socket, &req).map(|r| r.message)
+        };
+        let older = open("older");
+        assert_eq!(ask().as_deref(), Some("older"));
+        let newer = open("newer");
+        drop(older);
+        assert_eq!(ask().as_deref(), Some("newer"));
+        drop(newer);
+        assert_eq!(ask(), None);
         assert!(!socket.exists());
     }
 }
