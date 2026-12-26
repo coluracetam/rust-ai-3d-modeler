@@ -14,8 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub const IPC_SOCKET_PATH: &str = "/tmp/rust_modeler_ipc.sock";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub tool: String,
@@ -2086,7 +2084,13 @@ fn dispatch(
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/spatial_studio.png");
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("spatial_studio.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let width = args
                 .get("width")
                 .and_then(|v| v.as_u64())
@@ -2118,7 +2122,7 @@ fn dispatch(
                 *show_grid,
                 width,
                 height,
-                Path::new(path),
+                Path::new(&path),
                 Some(tab),
                 split,
             ) {
@@ -2133,7 +2137,13 @@ fn dispatch(
             let path_str = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/rust_modeler_viewport.png");
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("rust_modeler_viewport.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
 
@@ -2167,7 +2177,7 @@ fn dispatch(
                 Ok(view) => view,
                 Err(e) => return IpcResponse::error(e),
             };
-            let path = Path::new(path_str);
+            let path = Path::new(&path_str);
             match render_scene_headless_to_png(
                 &snap_cam,
                 scene,

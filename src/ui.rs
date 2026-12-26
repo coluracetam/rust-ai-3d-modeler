@@ -2911,12 +2911,30 @@ fn library_export_form(
     });
 }
 
-/// `~/game` -> `/home/me/game`.
+/// `~/game` -> `/home/me/game` (or `C:\Users\me\game` on Windows).
 fn expand_home(path: &str) -> String {
     let path = path.trim();
-    match (path.strip_prefix('~'), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-        _ => path.to_string(),
+    let Some(rest) = path.strip_prefix('~') else {
+        return path.to_string();
+    };
+    let is_sep = rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+    if !rest.is_empty() && !is_sep {
+        return path.to_string();
+    }
+    match crate::project::home_dir() {
+        Some(home) => {
+            let trimmed = if cfg!(windows) {
+                rest.trim_start_matches(['/', '\\'])
+            } else {
+                rest.trim_start_matches('/')
+            };
+            if trimmed.is_empty() {
+                home.to_string_lossy().into_owned()
+            } else {
+                home.join(trimmed).to_string_lossy().into_owned()
+            }
+        }
+        None => path.to_string(),
     }
 }
 
@@ -6353,6 +6371,23 @@ mod tests {
             current_target_sections(&scene, &mut state)[0].world_anchor,
             Vec3::X
         );
+    }
+
+    #[test]
+    fn expand_home_resolves_tilde_paths() {
+        assert_eq!(expand_home("~alice/project"), "~alice/project");
+        if let Some(home) = crate::project::home_dir() {
+            assert_eq!(std::path::PathBuf::from(expand_home("~")), home);
+            assert_eq!(
+                std::path::PathBuf::from(expand_home("~/game/assets")),
+                home.join("game/assets")
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                std::path::PathBuf::from(expand_home(r"~\game\assets")),
+                home.join(r"game\assets")
+            );
+        }
     }
 }
 

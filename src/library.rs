@@ -123,6 +123,35 @@ pub fn clean_name(name: &str, what: &str) -> Result<String, String> {
             "The {what} name '{name}' cannot start or end with a dot or contain / \\ : * ? \" < > |"
         ));
     }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let is_windows_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return Err(format!("The {what} name '{name}' is a reserved system file name"));
+    }
     Ok(name.to_string())
 }
 
@@ -1046,6 +1075,8 @@ mod tests {
         create_section(&root, "Props", Some("Empty")).unwrap();
         assert!(create_section(&root, "../escape", None).is_err());
         assert!(clean_name(".hidden", "section").is_err());
+        assert!(clean_name("CON", "asset").is_err());
+        assert!(clean_name("nul.txt", "asset").is_err());
         let info = save_asset(&root, &scene, &[2], options("Props", "Lights", "Lamp")).unwrap();
         assert!(delete_section(&root, "Props", None).is_err());
         assert!(root.join("Props/Empty").is_dir(), "a refused delete removes nothing");
@@ -1114,7 +1145,7 @@ mod tests {
         let godot = run(&mut scene, "library_export", json!({ "directory": out, "collision": "box" }));
         assert!(godot.ok, "{}", godot.message);
         let entry = &godot.data["exported"][0];
-        assert!(entry["path"].as_str().unwrap().ends_with("furniture/general/oak_chair.glb"));
+        assert!(Path::new(entry["path"].as_str().unwrap()).ends_with("furniture/general/oak_chair.glb"));
         assert_eq!((entry["meshes"].as_u64(), entry["collision_shapes"].as_u64()), (Some(1), Some(1)));
         assert!(godot.message.contains("not inside a Godot project"));
         let blender = run(
@@ -1123,7 +1154,7 @@ mod tests {
             json!({ "directory": out, "asset": "Oak chair", "target": "blender", "collision": "box" }),
         );
         let entry = &blender.data["exported"][0];
-        assert!(entry["path"].as_str().unwrap().ends_with("Furniture/General/Oak chair.glb"));
+        assert!(Path::new(entry["path"].as_str().unwrap()).ends_with("Furniture/General/Oak chair.glb"));
         assert_eq!((entry["meshes"].as_u64(), entry["collision_shapes"].as_u64()), (Some(2), Some(0)));
         let back = crate::io::import_file(Path::new(entry["path"].as_str().unwrap())).unwrap();
         assert_eq!(back.parts.len(), 2);
