@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Every button and field · Spatial Studio</title>
+<meta name="description" content="Every button, field and command in Spatial Studio, and what it does.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="guide/icon.svg" type="image/svg+xml">
+<link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="guide/site.css">
+<script src="guide/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to the text</a>
+<header class="top">
+  <a class="brand" href="./"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
+  <nav aria-label="Pages">
+    <a href="./">Guide</a>
+    <a href="controls.html" aria-current="page">Every control</a>
+    <a href="tools.html">Agent tools</a>
+    <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+  </nav>
+</header>
+
+<div class="page">
+<details class="toc" open>
+  <summary>Contents</summary>
+  <nav aria-label="Contents">
+    <p>Around the model</p>
+    <ul>
+      <li><a href="#top">Top bar</a></li>
+      <li><a href="#tools">Tools</a></li>
+      <li><a href="#options">Tool options</a></li>
+      <li><a href="#selection">Selection bar</a></li>
+      <li><a href="#view">View controls</a></li>
+      <li><a href="#in-view">In the 3D view</a></li>
+      <li><a href="#status">Status bar</a></li>
+    </ul>
+    <p>Scene, on the left</p>
+    <ul>
+      <li><a href="#parts">Parts</a></li>
+      <li><a href="#inspect">Inspect</a></li>
+      <li><a href="#saved">Saved</a></li>
+      <li><a href="#library">Library</a></li>
+    </ul>
+    <p>Feedback, on the right</p>
+    <ul>
+      <li><a href="#agent">The agent's card</a></li>
+      <li><a href="#comments">Comments</a></li>
+      <li><a href="#card">One comment</a></li>
+      <li><a href="#form">New comment</a></li>
+      <li><a href="#revisions">Revisions</a></li>
+    </ul>
+    <p>Views and dialogs</p>
+    <ul>
+      <li><a href="#projects">Projects</a></li>
+      <li><a href="#library-view">Asset library</a></li>
+      <li><a href="#save-asset">Save to the library</a></li>
+      <li><a href="#export-assets">Export assets</a></li>
+      <li><a href="#export">Export model</a></li>
+      <li><a href="#files">Save and recover</a></li>
+      <li><a href="#commands">All commands</a></li>
+    </ul>
+  </nav>
+</details>
+
+<main id="content">
+<h1>Every button and field</h1>
+<p>This page goes through the window from top to bottom and says what each control does. To learn how to work with the app, start with the <a href="./">guide</a>. Buttons that can't do anything right now are greyed out.</p>
+
+<section id="top">
+<h2>Top bar</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe136;</i></td><td>The project's title</td><td>Opens the project menu. Point at it to see where the file is</td></tr>
+<tr><td></td><td>Green or amber dot</td><td><q>Autosave on</q> means the project has a file. <q>Unsaved</q> means it has no name yet, but the app still keeps it</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search commands…</b></td><td>Opens the <a href="#commands">command list</a>. <kbd>Ctrl</kbd>+<kbd>K</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe762;</i></td><td>The agent</td><td>What the agent is doing, or <q>Review ready</q>, <q>Agent replied</q>, <q>Agent is silent</q> or <q>No agent</q>. Click it to go to what it is about, point at it for the last steps. It is not there when there is nothing to say</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe038;</i></td><td><b>Undo</b></td><td>Takes back the last change. <kbd>Ctrl</kbd>+<kbd>Z</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe036;</i></td><td><b>Redo</b></td><td>Brings it back. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe248;</i></td><td><b>Save</b></td><td>Writes the project file, or asks for one the first time. <kbd>Ctrl</kbd>+<kbd>S</kbd></td></tr>
+</tbody></table></div>
+<h3>Project menu</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe260;</i></td><td><b>Projects…</b></td><td>Shows <a href="#projects">all projects</a>. <kbd>Ctrl</kbd>+<kbd>O</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe236;</i></td><td><b>New project…</b></td><td>The same view, ready to type a name. <kbd>Ctrl</kbd>+<kbd>N</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe248;</i></td><td><b>Save project as…</b></td><td>Asks for a <a href="#files">file</a> and goes on in that one</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1a0;</i></td><td><b>Recover autosave…</b></td><td>Loads the <a href="#files">automatic copy</a> of the project</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xeaf0;</i></td><td><b>Export model…</b></td><td>Writes a <a href="#export">GLB, OBJ or STL file</a></td></tr>
+<tr><td></td><td><b>Project title</b></td><td>Renames the project. The file keeps its name</td></tr>
+<tr><td></td><td><b>Display units</b></td><td>Metres, centimetres, millimetres or inches, for everything you read and type</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="tools">
+<h2>Tools</h2>
+<p>The strip on the left of the 3D view. The first six choose what a click selects.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe1da;</i></td><td>Part <kbd>1</kbd></td><td>One connected piece</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6d0;</i></td><td>Surface <kbd>2</kbd></td><td>A surface up to its sharp edges</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe466;</i></td><td>Layer <kbd>3</kbd></td><td>The whole object</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe69a;</i></td><td>Box <kbd>4</kbd></td><td>Everything you see in a rectangle you drag. <kbd>Ctrl</kbd>+<kbd>C</kbd> switches to it and back</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4b0;</i></td><td>Face <kbd>5</kbd></td><td>Single polygons</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6ce;</i></td><td>3D box <kbd>6</kbd></td><td>Everything inside a box you place, or an empty spot</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6b8;</i></td><td><b>Measure distances and angles</b></td><td>Clicks set points instead of selecting. Click again to leave</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe5d6;</i></td><td>Fly <kbd>`</kbd></td><td>Move through the scene as in a game</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe626;</i></td><td><b>Frame selection</b></td><td>Moves the view to the selection, or to everything when nothing is selected. <kbd>F</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe2d8;</i></td><td><b>Keyboard shortcuts</b></td><td>Shows all keys. <kbd>F1</kbd></td></tr>
+</tbody></table></div>
+</section>
+
+<section id="options">
+<h2>Tool options</h2>
+<p>The bar beside the tools changes with the tool.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Crease</b></td><td>Surface: edges sharper than this angle stop the selection. From 5° to 85°</td></tr>
+<tr><td></td><td><b>Through</b></td><td>Box: also takes faces hidden behind others</td></tr>
+<tr><td></td><td><b>Path</b></td><td>Face: each click also takes the shortest way of faces from the last click</td></tr>
+<tr><td></td><td><b>Size</b></td><td>3D box: width X, height Y and depth Z. Click to type, or drag sideways</td></tr>
+<tr><td></td><td><b>Name this region</b></td><td>3D box: a name that the agent sees</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Remove the 3D box</b></td><td>Also clears what it selected</td></tr>
+<tr><td></td><td><b>Add</b></td><td>Each click adds to the selection, and a click on something selected takes it out. Off: <kbd>Shift</kbd> adds and <kbd>Ctrl</kbd> removes. Not there for the 3D box</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="selection">
+<h2>Selection bar</h2>
+<p>It appears at the bottom when something is selected, and starts with what that is.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d6;</i></td><td><b>Grow selection by one ring</b></td><td><kbd>]</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe32c;</i></td><td><b>Shrink selection by one ring</b></td><td><kbd>[</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe744;</i></td><td><b>Invert selection on the selected parts</b></td><td><kbd>I</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6b6;</i></td><td><b>Select similar faces on the selected parts</b></td><td>A menu with <b>Direction</b> for faces that point the same way, <b>Size</b> for faces of about the same area, and <b>Colour</b></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe16e;</i></td><td><b>Comment</b></td><td>Opens the <a href="#form">comment form</a>. <kbd>M</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4f8;</i></td><td><b>Clear selection</b></td><td><kbd>Esc</kbd></td></tr>
+</tbody></table></div>
+</section>
+
+<section id="view">
+<h2>View controls</h2>
+<p>At the top right of the 3D view. They change how the model is drawn, not the model.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe472;</i></td><td>Lit</td><td>Materials and studio light</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xee66;</i></td><td>Clay</td><td>Colours fade towards one clay tone, to judge the shape</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xec7c;</i></td><td><b>Wireframe only</b></td><td>Just the edges</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6d0;</i></td><td><b>Show edges</b></td><td>Edges on top of the model</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe296;</i></td><td><b>Ground grid and contact shadow</b></td><td>The floor grid and the soft shadow under the model</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe62a;</i></td><td><b>Ghost everything except the selection</b></td><td>Fades the rest</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe636;</i></td><td>Section plane</td><td>Cuts the model open and shows the <a href="#inspect">settings</a></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe136;</i></td><td><b>Persp</b></td><td>The camera menu. It is called <b>Ortho</b> when perspective is off</td></tr>
+</tbody></table></div>
+<h3>Camera menu</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Front</b>, <b>Right</b>, <b>Top</b></td><td>Looks straight from that side</td></tr>
+<tr><td></td><td><b>Orthographic</b></td><td>Turns perspective off, so that far things are as big as near ones</td></tr>
+<tr><td></td><td><b>Frame selection</b></td><td><kbd>F</kbd></td></tr>
+<tr><td></td><td><b>Frame all</b></td><td>Shows every visible part</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="in-view">
+<h2>In the 3D view</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td>Axes</td><td>Click <b>X</b>, <b>Y</b> or <b>Z</b> to look along it. The small dots without a letter look from the opposite side</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe316;</i></td><td>Pin</td><td>A comment. Point at it to read it, click it to open it. <q>#01 +2</q> stands for three comments close together, and each click opens the next</td></tr>
+<tr><td></td><td>Dots on the 3D box</td><td>Coloured ones resize it, the one in the middle moves it</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe2ce;</i></td><td>Line at the bottom</td><td>What the current tool does. Point at it for the camera controls</td></tr>
+</tbody></table></div>
+<h3>While you compare a revision</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Before</b>, <b>Split</b>, <b>After</b></td><td>One side only, or both with a divider. <kbd>Space</kbd> flips</td></tr>
+<tr><td></td><td>Divider</td><td>Drag it to wipe between before and after</td></tr>
+<tr><td></td><td><b>Accept</b></td><td>Keeps the result and closes its comments</td></tr>
+<tr><td></td><td><b>Request changes</b></td><td>Asks what should be different</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4f6;</i></td><td><b>Back to the live scene</b></td><td>Decide later. <kbd>Esc</kbd></td></tr>
+</tbody></table></div>
+<h3>Messages</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Undo</b></td><td>In the message after you delete, add or decide something. It goes away after eight seconds</td></tr>
+<tr><td></td><td><b>Dismiss</b></td><td>The <b>×</b> closes a message. Red ones stay until you do</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="status">
+<h2>Status bar</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td>The agent</td><td>What it does and for how long. Point at it for its last ten steps</td></tr>
+<tr><td></td><td>Comments not sent</td><td>How many drafts wait for you to send them</td></tr>
+<tr><td></td><td>In the middle</td><td>The last thing that happened, or the step that is running, with seconds</td></tr>
+<tr><td></td><td>On the right</td><td>Parts and faces in the scene, and the unit</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="parts">
+<h2>Parts</h2>
+<p>The first tab of the scene panel.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search parts…</b></td><td>Shows only parts with these letters in their name</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe626;</i></td><td><b>Frame selection</b></td><td>Moves the view there. <kbd>F</kbd></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xed0a;</i></td><td><b>Isolate · hide everything except the selection</b></td><td>The eye beside it brings the rest back</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe220;</i></td><td><b>Show every part</b></td><td>Shows all that is hidden</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td>Delete</td><td>Deletes the selected parts. <kbd>Del</kbd></td></tr>
+</tbody></table></div>
+<h3>In the list</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe220;</i></td><td><b>Hide part</b></td><td>Hides it here and in exports. Click again to show it</td></tr>
+<tr><td></td><td>Part</td><td>Click to select, double-click to move the view there. The small cube has the part's colour, and the number is its faces</td></tr>
+<tr><td></td><td>Number with a violet background</td><td>Open comments on this part. Click it to read them</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe136;</i></td><td>Group</td><td>Parts named <code>Group/Part</code>. Click to fold it</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe220;</i></td><td><b>Hide this group</b></td><td>All its parts at once</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td>Delete group</td><td>Appears when you point at the group. Deletes all its parts</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="inspect">
+<h2>Inspect</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Show selection through geometry</b></td><td>Keeps the outline of the selection visible behind other parts</td></tr>
+<tr><td></td><td><b>Ghost unselected parts</b></td><td>Same as the ghost button</td></tr>
+<tr><td></td><td><b>Cut the model with a plane</b></td><td>Same as the knife button</td></tr>
+<tr><td></td><td>X, Y, Z</td><td>The direction of the cut</td></tr>
+<tr><td></td><td><b>Flip</b></td><td>Keeps the other half</td></tr>
+<tr><td></td><td><b>Position</b></td><td>Drag it to move the plane, or click and type. In metres</td></tr>
+<tr><td></td><td><b>Pick measurement points</b></td><td>Same as the ruler. Two points give a distance, a third the angle at the middle one</td></tr>
+<tr><td></td><td><b>Add to comment</b></td><td>Puts the measurement and its points into the comment you are writing</td></tr>
+<tr><td></td><td><b>Clear points</b></td><td>Starts the measurement again</td></tr>
+<tr><td></td><td><b>Agent activity</b></td><td>The last twelve things the agent did</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="saved">
+<h2>Saved</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Selection name</b></td><td>Type a name and click <b>Save</b> to keep the current selection. Without a name it becomes Selection 1, 2 and so on</td></tr>
+<tr><td></td><td><b>View name</b></td><td>The same for the current camera</td></tr>
+<tr><td></td><td>A saved name</td><td>Click it to restore the selection or the view</td></tr>
+<tr><td></td><td><b>Delete saved selection</b></td><td>The <b>×</b> beside it</td></tr>
+<tr><td></td><td><b>Delete saved view</b></td><td>The <b>×</b> beside it</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="library">
+<h2>Library</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe464;</i></td><td><b>Open library</b></td><td>The <a href="#library-view">large view</a> with pictures</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Save model to library</b></td><td>Opens the <a href="#save-asset">form</a></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search assets…</b></td><td>Looks at names, descriptions and tags</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe258;</i></td><td><b>New section</b></td><td>Makes a folder. Inside a section, <b>New subsection</b> does the same</td></tr>
+<tr><td></td><td>Section</td><td>Click to fold it. An empty one has a bin</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Add to the scene</b></td><td>Puts a copy in the scene. A double-click on the asset does the same</td></tr>
+</tbody></table></div>
+<p>Point at an asset to see its picture, size, parts and tags.</p>
+</section>
+
+<section id="agent">
+<h2>The agent's card</h2>
+<p>It is at the top of the feedback panel while the agent works.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe762;</i></td><td>Title</td><td>What it is doing, and how long since it started</td></tr>
+<tr><td></td><td>Step 2 of 5</td><td>How far it is, when the agent says so</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe17a;</i></td><td>Comment</td><td>The one it is on. Click it to open it</td></tr>
+<tr><td></td><td>Last steps</td><td>The three latest things it did</td></tr>
+<tr><td></td><td><b>Cancel operation</b></td><td>Drops the result of a long step. The model stays as it was</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="comments">
+<h2>Comments</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>New comment</b></td><td>Opens the form. It says <b>Continue writing</b> when you left text in it. <kbd>M</kbd></td></tr>
+<tr><td></td><td><b>Send all</b></td><td>Sends every draft, also those a filter hides. With one draft it says <b>Send to agent</b></td></tr>
+<tr><td></td><td><b>Review changes</b></td><td>Opens the revision that waits for you</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search feedback…</b></td><td>Looks at numbers, parts, names, your words and the replies</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1d6;</i></td><td><b>Selected</b></td><td>Only comments on the selected parts</td></tr>
+<tr><td></td><td><b>Active</b></td><td>Everything that isn't finished, in the groups <b>Your turn</b>, <b>Drafts</b> and <b>With the agent</b></td></tr>
+<tr><td></td><td><b>Drafts</b></td><td>Not sent yet</td></tr>
+<tr><td></td><td><b>Review</b></td><td>Has a result to look at</td></tr>
+<tr><td></td><td><b>Done</b></td><td>Finished</td></tr>
+<tr><td></td><td><b>All</b></td><td>Everything</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4f8;</i></td><td><b>Clear part filter</b></td><td>Appears after you click the number beside a part</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1ca;</i></td><td><b>Copy what to tell your agent</b></td><td>Appears when no agent is there. Paste it into your agent, and it starts to listen</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="card">
+<h2>One comment</h2>
+<p>Click it to open or fold the conversation. The label beside its number says where it stands.</p>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Draft</b></td><td>Not sent</td></tr>
+<tr><td></td><td><b>Sent</b></td><td>Waiting for an agent</td></tr>
+<tr><td></td><td><b>Read by the agent</b></td><td>The agent has it</td></tr>
+<tr><td></td><td><b>In progress</b></td><td>It is part of the revision the agent is building</td></tr>
+<tr><td></td><td><b>Agent replied</b></td><td>The agent wrote last. It is your turn</td></tr>
+<tr><td></td><td><b>Ready for review</b></td><td>There is a result to compare</td></tr>
+<tr><td></td><td><b>Done</b></td><td>Accepted, or closed by you</td></tr>
+</tbody></table></div>
+<h3>Buttons</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe1d6;</i></td><td><b>Locate</b></td><td>Selects the place and moves the view there. It brings a 3D box back too</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe3ae;</i></td><td><b>Edit draft</b></td><td>Changes the words. The pin stays</td></tr>
+<tr><td></td><td><b>Send</b></td><td>Sends only this draft. It is there when you have several</td></tr>
+<tr><td></td><td><b>Review</b></td><td>Opens the comparison</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe182;</i></td><td><b>Mark done</b></td><td>Closes it without a revision</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe038;</i></td><td><b>Reopen</b></td><td>Sends a finished comment to the agent again</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe168;</i></td><td><b>Reply</b></td><td>Writes to the agent. It says <b>Resume reply</b> when you left text in it</td></tr>
+<tr><td></td><td><b>Attach current selection</b></td><td>When the place is gone: moves the pin to what you have selected now</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1fe;</i></td><td>Menu</td><td><b>Copy text</b> and <b>Delete comment</b>. Deleting waits until its revision is decided</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="form">
+<h2>New comment</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe058;</i></td><td><b>Comments</b></td><td>Back to the list. Your text stays</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1d6;</i></td><td><b>Selection</b></td><td>About what is selected. The form lists the parts, and the <b>×</b> beside one takes it out</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe288;</i></td><td><b>Whole scene</b></td><td>About everything, without a pin</td></tr>
+<tr><td></td><td>Name or remove regions</td><td>Every separate place you selected. Type a name, click the crosshair to look at it, or <b>×</b> to take it out</td></tr>
+<tr><td></td><td>Large field</td><td>What you want</td></tr>
+<tr><td></td><td><b>Dimensions &amp; constraints</b></td><td>Sizes, and what must not change. It is added to the comment</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe10e;</i></td><td><b>Snapshot</b></td><td>Attaches the 3D view as a picture</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe39a;</i></td><td><b>Image path</b></td><td>Attaches a picture file. You can also drop pictures on the window</td></tr>
+<tr><td></td><td>Attached picture</td><td>Click it to take it off</td></tr>
+<tr><td></td><td><b>Send immediately</b></td><td>Sends the comment instead of keeping a draft. It stays on until you turn it off</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe248;</i></td><td><b>Save draft</b></td><td>Or <b>Send comment</b>. <kbd>Ctrl</kbd>+<kbd>Enter</kbd></td></tr>
+</tbody></table></div>
+</section>
+
+<section id="revisions">
+<h2>Revisions</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Highlight changed parts</b></td><td>Colours what is different while you compare</td></tr>
+<tr><td></td><td><b>Back to live</b></td><td>Ends the comparison</td></tr>
+</tbody></table></div>
+<h3>On each revision</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe168;</i></td><td>Comment</td><td>The comments it answers. Click the number to open the conversation</td></tr>
+<tr><td></td><td>Changed parts</td><td>Click one to look at it. <q>new</q> and <q>removed</q> are marked</td></tr>
+<tr><td></td><td><b>Live</b>, <b>Before</b>, <b>Split</b>, <b>After</b></td><td>The scene as it is now, or the comparison</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe182;</i></td><td><b>Accept</b></td><td>Keeps the result and closes its comments</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe17a;</i></td><td><b>Request changes</b></td><td>Opens a field for what should be different. <b>Revert &amp; send notes</b> takes the work back and sends your words</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe08a;</i></td><td><b>Revert without notes</b></td><td>Takes the work back and says nothing</td></tr>
+<tr><td></td><td><b>Cancel revision</b></td><td>While the agent is still at it: back to how it was before</td></tr>
+<tr><td></td><td>Pictures</td><td>What the agent took to show its work. Click one to enlarge it, click again or press <kbd>Esc</kbd> to close it</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="projects">
+<h2>Projects</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search projects…</b></td><td>By name</td></tr>
+<tr><td></td><td><b>New project</b></td><td>Type a name and click <b>Create</b></td></tr>
+<tr><td></td><td>Card</td><td>Click it to switch. The current project is saved first. <b>Open now</b> marks the one you are in</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Delete this project</b></td><td>Click twice. It goes to the <code>.trash</code> folder. For a file from elsewhere it is <b>Remove from this list (the file stays where it is)</b></td></tr>
+<tr><td></td><td><b>Open a project file from somewhere else</b></td><td>Type its path and click <b>Open</b></td></tr>
+</tbody></table></div>
+</section>
+
+<section id="library-view">
+<h2>Asset library</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>All assets</b></td><td>On the left, with every section and subsection below it. Click one to see only that</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe258;</i></td><td><b>New section</b></td><td>Type a name and press <kbd>Enter</kbd>. <b>New subsection</b> is on each section</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Delete this empty section</b></td><td>Only there when it is empty</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Save current model</b></td><td>Opens the <a href="#save-asset">form</a></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xeaf0;</i></td><td><b>Export</b></td><td>Exports what the view is showing</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search assets…</b></td><td>Looks at names, descriptions and tags</td></tr>
+</tbody></table></div>
+<h3>On each asset</h3>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Add</b></td><td>Puts a copy in the scene</td></tr>
+<tr><td></td><td><b>Open</b></td><td>Starts a project of its own with it</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xeaf0;</i></td><td><b>Export for Godot or Blender</b></td><td>Exports just this one</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Delete from the library</b></td><td>Click twice. It goes to the library's <code>.trash</code> folder</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="save-asset">
+<h2>Save to the library</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td>Whole model</td><td>Everything visible becomes one asset</td></tr>
+<tr><td></td><td>Selection</td><td>Only the selected parts</td></tr>
+<tr><td></td><td>Name, section, subsection</td><td>Where it goes. The arrow lists names you already have. New names make new folders</td></tr>
+<tr><td></td><td><b>Save to library</b></td><td>It says <b>Replace it</b> when that name is taken</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="export-assets">
+<h2>Export assets</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Godot</b></td><td>File names like <code>oak_bookshelf.glb</code>, for a folder in your Godot project</td></tr>
+<tr><td></td><td><b>Blender</b></td><td>The original names</td></tr>
+<tr><td></td><td>Folder</td><td>Where the files go. For Godot, a line below says whether it is inside a project</td></tr>
+<tr><td></td><td>Other options</td><td>The same as for a <a href="#export">GLB file</a>. The app remembers your choices</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="export">
+<h2>Export model</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>OBJ</b></td><td>For other 3D programs</td></tr>
+<tr><td></td><td><b>STL</b></td><td>For 3D printing, without colours</td></tr>
+<tr><td></td><td><b>GLB</b></td><td>For games, Blender and the web, with the options below</td></tr>
+<tr><td></td><td><b>Destination</b></td><td>The file to write. <code>~</code> is your home folder</td></tr>
+<tr><td></td><td><b>Merge parts that share a material</b></td><td>One object per material, which games draw faster. Off keeps every part apart</td></tr>
+<tr><td></td><td><b>Collision</b></td><td>Shapes for physics in Godot: <b>No collision</b>, <b>One box</b>, <b>Convex hull</b>, <b>Box per part</b> or <b>Exact mesh</b></td></tr>
+<tr><td></td><td><b>Triangle budget</b></td><td>About how many triangles the result may have. Empty keeps them all, or finds a number by itself when you bake</td></tr>
+<tr><td></td><td><b>Bake colours into a texture</b></td><td>Puts painted detail in a picture inside the file: 1024, 2048 or 4096 pixels wide</td></tr>
+<tr><td></td><td><b>Export scene</b></td><td>Writes the file. Hidden parts are left out</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="files">
+<h2>Save and recover</h2>
+<div class="wide"><table class="controls">
+<tbody>
+<tr><td></td><td><b>Project file (.spatial.json)</b></td><td>Where to save. It starts with the file you have open, or with a name in your projects folder</td></tr>
+<tr><td></td><td><b>Save project</b></td><td>Writes it, and keeps the version before as <code>.bak</code></td></tr>
+<tr><td></td><td><b>Recover autosave</b></td><td>Loads the <code>.autosave</code> copy beside that file</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="commands">
+<h2>All commands</h2>
+<p><kbd>Ctrl</kbd>+<kbd>K</kbd> opens the list in the app. Type any words from a name, in any order.</p>
+<div class="wide"><table class="controls commands">
+<thead><tr><th>Command</th><th>Key</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><b>Select: Part</b></td><td><kbd>1</kbd></td><td>A click takes one connected piece</td></tr>
+<tr><td><b>Select: Surface</b></td><td><kbd>2</kbd></td><td>A click takes a surface up to its sharp edges</td></tr>
+<tr><td><b>Select: Layer (whole object)</b></td><td><kbd>3</kbd></td><td>A click takes the whole object</td></tr>
+<tr><td><b>Select: Box</b></td><td><kbd>4</kbd></td><td>Drag a rectangle over what you want</td></tr>
+<tr><td><b>Select: Face (single polygons)</b></td><td><kbd>5</kbd></td><td>A click takes one polygon</td></tr>
+<tr><td><b>Select: 3D box (volume)</b></td><td><kbd>6</kbd></td><td>Place a box around something, or in an empty spot</td></tr>
+<tr><td><b>Clear selection</b></td><td><kbd>Esc</kbd></td><td>Selects nothing</td></tr>
+<tr><td><b>Comment on selection</b></td><td><kbd>M</kbd></td><td>Opens the comment form</td></tr>
+<tr><td><b>Send … to the agent</b></td><td></td><td>Sends all drafts. The command says how many there are</td></tr>
+<tr><td><b>Send comments immediately: …</b></td><td></td><td>Switches between sending at once and keeping drafts</td></tr>
+<tr><td><b>Show comments</b></td><td></td><td>Goes to the <b>Comments</b> tab</td></tr>
+<tr><td><b>Show revisions</b></td><td></td><td>Goes to the <b>Revisions</b> tab</td></tr>
+<tr><td><b>Open asset library</b></td><td></td><td>Opens the large library view</td></tr>
+<tr><td><b>Back to live scene</b></td><td></td><td>Ends the comparison of a revision</td></tr>
+<tr><td><b>Measure</b></td><td></td><td>Clicks set points for a distance or an angle</td></tr>
+<tr><td><b>Fly mode</b></td><td><kbd>`</kbd></td><td>Move through the scene as in a game</td></tr>
+<tr><td><b>Frame selection</b></td><td><kbd>F</kbd></td><td>Moves the view to the selection</td></tr>
+<tr><td><b>Frame all</b></td><td></td><td>Shows every visible part</td></tr>
+<tr><td><b>View: Front</b></td><td></td><td>Looks from the front</td></tr>
+<tr><td><b>View: Right</b></td><td></td><td>Looks from the right</td></tr>
+<tr><td><b>View: Top</b></td><td></td><td>Looks from above</td></tr>
+<tr><td><b>Toggle orthographic camera</b></td><td></td><td>Perspective off or on</td></tr>
+<tr><td><b>Shading: Lit</b></td><td></td><td>Materials and studio light</td></tr>
+<tr><td><b>Shading: Clay</b></td><td></td><td>One neutral colour</td></tr>
+<tr><td><b>Shading: Wireframe</b></td><td></td><td>Just the edges</td></tr>
+<tr><td><b>Toggle edges</b></td><td></td><td>Edges on top of the model</td></tr>
+<tr><td><b>Toggle grid and shadow</b></td><td></td><td>The floor grid and the shadow under the model</td></tr>
+<tr><td><b>Toggle ghosting</b></td><td></td><td>Fades everything except the selection</td></tr>
+<tr><td><b>Toggle section plane</b></td><td></td><td>Cuts the model open</td></tr>
+<tr><td><b>Undo</b></td><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Takes back the last change</td></tr>
+<tr><td><b>Redo</b></td><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Brings it back</td></tr>
+<tr><td><b>Save project</b></td><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Writes the project file</td></tr>
+<tr><td><b>Save project as…</b></td><td></td><td>Writes another file and goes on in that one</td></tr>
+<tr><td><b>Open project…</b></td><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Shows all projects</td></tr>
+<tr><td><b>New project…</b></td><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>Shows all projects, ready to type a name</td></tr>
+<tr><td><b>Recover autosave…</b></td><td></td><td>Loads the automatic copy of a project</td></tr>
+<tr><td><b>Export model…</b></td><td></td><td>Writes a GLB, OBJ or STL file</td></tr>
+<tr><td><b>Keyboard shortcuts</b></td><td><kbd>F1</kbd></td><td>Shows all keys</td></tr>
+</tbody></table></div>
+</section>
+</main>
+</div>
+<footer>
+  <p>Something missing or wrong? <a href="https://github.com/coluracetam/rust-ai-3d-modeler/issues">Tell us on GitHub</a>.</p>
+</footer>
+</body>
+</html>
