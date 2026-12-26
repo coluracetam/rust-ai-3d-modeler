@@ -312,6 +312,10 @@ pub struct SelectionVolume {
     pub half_extents: Vec3,
     #[serde(default)]
     pub label: String,
+    /// On a comment's box: parts that were inside it but not picked when the comment was written,
+    /// so they are not taken for something new later. `None` in projects from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<u64>>,
 }
 
 impl SelectionVolume {
@@ -322,6 +326,7 @@ impl SelectionVolume {
             center,
             half_extents: half_extents.abs().max(Vec3::splat(Self::MIN_HALF)),
             label: String::new(),
+            left_out: None,
         }
     }
 
@@ -1070,7 +1075,7 @@ impl Scene {
             return Err("Comment not found".into());
         }
         let has_faces = self.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
-        if let (false, Some(volume)) = (has_faces, self.selection_volume.clone()) {
+        if let (false, Some(volume)) = (has_faces, self.comment_volume()) {
             let c = self.comments.iter_mut().find(|c| c.id == id).unwrap();
             c.is_general = false;
             c.object_id = 0;
@@ -1095,7 +1100,7 @@ impl Scene {
             .ok_or("Select a replacement region first")?
             .clone();
         let (obj_name, world_anchor, surface_normal) = Self::summarize_targets(&targets);
-        let volume = self.selection_volume.clone();
+        let volume = self.comment_volume();
         let c = self.comments.iter_mut().find(|c| c.id == id).unwrap();
         c.is_general = false;
         c.object_id = first.object_id;
@@ -1353,6 +1358,11 @@ impl Scene {
         if !obj.visible {
             return Vec::new();
         }
+        Self::any_faces_in_box(obj, min, max)
+    }
+
+    /// Like `object_faces_in_box`, for hidden parts too.
+    fn any_faces_in_box(obj: &SceneObject, min: Vec3, max: Vec3) -> Vec<usize> {
         let model = obj.transform.matrix();
         let (lo, hi) = obj.mesh.bounds();
         let mut wmin = Vec3::splat(f32::MAX);
@@ -1444,29 +1454,78 @@ impl Scene {
         (faces, parts)
     }
 
-    /// Targets of a comment as they stand now: for a 3D box whatever lies inside the box now,
-    /// otherwise refreshed face indices where the stored faces can still be found.
+    /// Targets of a comment as they stand now. The places the user picked keep their names and are
+    /// followed through edits. A 3D box also takes in what was built inside it since.
     pub fn resolved_targets(&self, comment: &SpatialComment) -> Vec<CommentTargetSection> {
-        if let Some(volume) = &comment.volume {
-            let mut out = Vec::new();
-            let mut hits: Vec<_> = self.faces_in_volume(volume).into_iter().collect();
-            hits.sort_by_key(|(oi, _)| *oi);
-            for (oi, faces) in hits {
-                let obj = &self.objects[oi];
-                let mut probe = obj.mesh.clone();
-                probe.selected_faces = faces;
-                for group in probe.selected_components() {
-                    out.push(self.section_for_faces(obj, group, String::new()));
+        let picked = || comment.targets.iter().map(|t| self.refreshed_target(t)).collect::<Option<Vec<_>>>();
+        let Some(volume) = &comment.volume else {
+            return picked().unwrap_or_else(|| comment.targets.to_vec());
+        };
+        if volume.left_out.is_none()
+            && !comment.targets.is_empty()
+            && let Some(places) = picked()
+        {
+            // An older comment does not say which parts were taken out of its box.
+            return places;
+        }
+        let left_out = volume.left_out.as_deref().unwrap_or_default();
+        let (min, max) = (volume.min(), volume.max());
+        let mut out = Vec::new();
+        for obj in self.objects.iter().filter(|o| !left_out.contains(&o.id)) {
+            let places: Vec<_> = comment.targets.iter().filter(|t| t.object_id == obj.id).collect();
+            if places.is_empty() {
+                let inside = Self::object_faces_in_box(obj, min, max);
+                out.extend(self.sections_of(obj, inside));
+                continue;
+            }
+            let inside = Self::any_faces_in_box(obj, min, max);
+            let was_inside = |t: &CommentTargetSection| {
+                t.world_anchor.cmpge(min).all() && t.world_anchor.cmple(max).all()
+            };
+            if inside.is_empty() && places.iter().all(|t| was_inside(t)) {
+                continue; // Moved out of the box.
+            }
+            if let Some(found) = places.iter().map(|t| self.refreshed_target(t)).collect::<Option<Vec<_>>>() {
+                out.extend(found);
+                continue;
+            }
+            // Rebuilt: what is in the box now, each name on the piece nearest to where it was.
+            let mut sections = self.sections_of(obj, inside);
+            for place in places.iter().filter(|t| !t.label.is_empty()) {
+                let far = |s: &CommentTargetSection| s.local_anchor.distance_squared(place.local_anchor);
+                if let Some(nearest) = sections
+                    .iter_mut()
+                    .filter(|s| s.label.is_empty())
+                    .min_by(|a, b| far(a).total_cmp(&far(b)))
+                {
+                    nearest.label = place.label.clone();
                 }
             }
-            return out;
+            out.extend(sections);
         }
-        comment
-            .targets
-            .iter()
-            .map(|t| self.refreshed_target(t))
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_else(|| comment.targets.to_vec())
+        out
+    }
+
+    /// `faces` of `obj` as one section per connected piece.
+    fn sections_of(&self, obj: &SceneObject, faces: Vec<usize>) -> Vec<CommentTargetSection> {
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut probe = obj.mesh.clone();
+        probe.selected_faces = faces.into_iter().collect();
+        let pieces = probe.selected_components();
+        pieces.into_iter().map(|piece| self.section_for_faces(obj, piece, String::new())).collect()
+    }
+
+    /// The box as a comment keeps it: with the parts inside it that the user did not pick.
+    fn comment_volume(&self) -> Option<SelectionVolume> {
+        let mut volume = self.selection_volume.clone()?;
+        let (min, max) = (volume.min(), volume.max());
+        let unpicked = |o: &&SceneObject| {
+            o.mesh.selected_faces.is_empty() && !Self::any_faces_in_box(o, min, max).is_empty()
+        };
+        volume.left_out = Some(self.objects.iter().filter(unpicked).map(|o| o.id).collect());
+        Some(volume)
     }
 
     fn section_for_faces(
@@ -1637,7 +1696,7 @@ impl Scene {
         selection_radius: f32,
     ) -> Option<SpatialComment> {
         let has_faces = self.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
-        if let (false, Some(volume)) = (has_faces, self.selection_volume.clone()) {
+        if let (false, Some(volume)) = (has_faces, self.comment_volume()) {
             // The box covers no geometry: a comment about that space itself.
             let cid = self.next_comment_id.max(1);
             self.next_comment_id = cid + 1;
@@ -1695,7 +1754,7 @@ impl Scene {
             local_bounds_min: first.local_bounds_min,
             local_bounds_max: first.local_bounds_max,
             targets: targets.into(),
-            volume: self.selection_volume.clone(),
+            volume: self.comment_volume(),
             comment: comment_text.into(),
             resolved: false,
             agent_reply: None,
@@ -1754,10 +1813,14 @@ impl Scene {
             return Some(Vec3::ZERO);
         }
         if let Some(volume) = &comment.volume {
-            // The box is the source of truth: reselect whatever is inside it now.
-            self.clear_all_selections();
+            let places = self.resolved_targets(&comment);
+            if places.is_empty() {
+                self.clear_all_selections();
+                self.selected_object = None;
+            } else {
+                self.restore_targets(&places).ok()?;
+            }
             self.selection_volume = Some(volume.clone());
-            self.apply_volume_selection();
             self.active_comment_id = Some(comment_id);
             return Some(volume.center);
         }

@@ -1456,3 +1456,100 @@ fn volume_comments_reattachment_focus_and_get_comments_stay_consistent() {
     assert!(e.call("update_comment", json!({"comment_id": draft_id, "status": "open", "author": "You"})).ok);
     assert_eq!(e.scene.feedback_batch, batch_before);
 }
+
+/// A box comment once handed the agent everything inside the box: parts the user had taken out came
+/// back, and the names of the places were gone.
+#[test]
+fn a_box_comment_keeps_what_was_picked_and_takes_in_what_is_new() {
+    use crate::scene::SelectionVolume;
+    fn places(e: &mut Editor) -> Vec<(String, String, usize)> {
+        let list = e.call("get_comments", json!({})).data;
+        list["comments"][0]["targets"].as_array().unwrap().iter().map(|t| {
+            let text = |key: &str| t[key].as_str().unwrap().to_string();
+            (text("object_name"), text("label"), t["selected_faces"].as_array().unwrap().len())
+        }).collect()
+    }
+    let place = |name: &str, label: &str, faces: usize| (name.to_string(), label.to_string(), faces);
+    let selected = |e: &Editor| -> Vec<(String, usize)> {
+        let picked = e.scene.objects.iter().filter(|o| !o.mesh.selected_faces.is_empty());
+        picked.map(|o| (o.name.clone(), o.mesh.selected_faces.len())).collect()
+    };
+    // Roof and Door are in the box, Shed is hidden in it, and Wall is outside.
+    let start = || {
+        let mut e = Editor::new();
+        e.scene = Scene::empty();
+        for (name, x) in [("Roof", 0.0), ("Door", 3.0), ("Shed", 1.5), ("Wall", 20.0)] {
+            let i = e.scene.add_mesh_object(name, Mesh::cube(1.0), [0.7; 3]);
+            e.scene.objects[i].transform.translation.x = x;
+        }
+        e.scene.objects[2].visible = false;
+        e.scene.selection_volume = Some(SelectionVolume::new(Vec3::new(1.5, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)));
+        assert_eq!(e.scene.apply_volume_selection(), (12, 2));
+        // The user names the roof and takes the door out.
+        let roof = e.scene.objects[0].id;
+        e.scene.region_labels.insert((roof, 0), "left tower roof".into());
+        e.scene.objects[1].mesh.selected_faces.clear();
+        e
+    };
+    let mut e = start();
+    let id = e.scene.add_comment_for_selection("Make it red", 0.3).unwrap().id;
+    let ids: Vec<u64> = e.scene.objects.iter().map(|o| o.id).collect();
+    let roof = place("Roof", "left tower roof", 6);
+    assert_eq!(places(&mut e), [roof.clone()]);
+
+    // Locating it selects the same places, not the whole box, and saving keeps all of it.
+    e.scene.clear_all_selections();
+    assert!(e.call("select_comment_region", json!({"comment_id": id})).ok);
+    assert_eq!(selected(&e), [("Roof".to_string(), 6)]);
+    assert!(e.scene.selection_volume.is_some());
+    e.scene = serde_json::from_str(&serde_json::to_string(&e.scene).unwrap()).unwrap();
+    e.scene.objects[2].visible = true;
+    assert_eq!(places(&mut e), [roof.clone()], "a part that was hidden then is not new");
+
+    // Something built in the box since belongs to it. A picked part that is hidden still counts.
+    assert!(e.call("add_primitive", json!({"shape": "cube", "name": "Vase", "size": 0.5, "position": [1.5, 0.5, 0]})).ok);
+    assert_eq!(places(&mut e), [roof.clone(), place("Vase", "", 6)]);
+    e.scene.objects[0].visible = false;
+    assert_eq!(places(&mut e), [roof, place("Vase", "", 6)]);
+    e.scene.objects[0].visible = true;
+
+    // A rebuilt part keeps its name, and the door stays out.
+    e.scene.objects[0].mesh = Mesh::sphere(0.5, 8, 8).into();
+    let rebuilt = places(&mut e);
+    assert_eq!(rebuilt.iter().map(|p| (p.0.as_str(), p.1.as_str())).collect::<Vec<_>>(), [("Roof", "left tower roof"), ("Vase", "")]);
+
+    // A part that leaves the box leaves the comment.
+    assert!(e.call("transform_object", json!({"object_id": ids[0], "position": [40, 0, 0]})).ok);
+    assert_eq!(places(&mut e), [place("Vase", "", 6)]);
+
+    // Faces picked beyond the edge of the box stay picked.
+    let mut e = start();
+    e.scene.selection_volume = Some(SelectionVolume::new(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.8, 0.1, 0.8)));
+    assert_eq!(e.scene.apply_volume_selection(), (1, 1));
+    e.scene.objects[0].mesh.grow_selection();
+    let grown = e.scene.objects[0].mesh.selected_faces.len();
+    assert!(grown > 1);
+    e.scene.add_comment_for_selection("Round this off", 0.3).unwrap();
+    assert_eq!(places(&mut e), [place("Roof", "", grown)]);
+
+    // With every part taken out, the box is about the space alone.
+    let mut e = start();
+    e.scene.clear_all_selections();
+    let id = e.scene.add_comment_for_selection("Put a vase here", 0.3).unwrap().id;
+    assert!(places(&mut e).is_empty());
+    assert!(e.call("select_comment_region", json!({"comment_id": id})).ok);
+    assert!(selected(&e).is_empty());
+
+    // Attaching a comment to a box remembers the same.
+    let mut e = start();
+    let volume = e.scene.selection_volume.take();
+    let id = e.scene.add_general_comment("Make it red").id;
+    e.scene.selection_volume = volume;
+    assert!(e.call("reattach_comment", json!({"comment_id": id})).ok);
+    assert_eq!(places(&mut e), [place("Roof", "left tower roof", 6)]);
+
+    // A comment from before this was stored keeps its places as they are.
+    e.scene.comments[0].volume.as_mut().unwrap().left_out = None;
+    assert!(!serde_json::to_string(&e.scene.comments[0]).unwrap().contains("left_out"));
+    assert_eq!(places(&mut e), [place("Roof", "left tower roof", 6)]);
+}
