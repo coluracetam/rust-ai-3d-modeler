@@ -1649,3 +1649,46 @@ fn a_box_comment_keeps_what_was_picked_and_takes_in_what_is_new() {
     assert!(!serde_json::to_string(&e.scene.comments[0]).unwrap().contains("left_out"));
     assert_eq!(places(&mut e), [place("Roof", "left tower roof", 6)]);
 }
+
+#[test]
+fn an_argument_set_to_null_counts_as_left_out() {
+    let mut e = Editor::new();
+    e.scene.add_mesh_object("Second part", Mesh::cube(1.0), [0.5; 3]);
+    let id = e.scene.add_general_comment("Make it taller").id;
+    e.call("send_comments", json!({}));
+
+    // Every part is checked, not only the one that happens to be selected.
+    let r = e.call("check_mesh", json!({ "object_id": null, "name": null }));
+    assert_eq!(r.data["parts"].as_array().unwrap().len(), 2, "{}", r.message);
+    let everywhere = json!({ "mode": "box", "min": [-9, -9, -9], "max": [9, 9, 9], "object_id": null });
+    assert_eq!(e.call("select_faces", everywhere).data["objects"].as_array().unwrap().len(), 2);
+    let r = e.call("update_comment", json!({ "comment_id": id, "reply": "Working on it", "status": null }));
+    assert!(r.ok, "{}", r.message);
+    // The same inside a batch.
+    let r = e.call("batch", json!({ "commands": [{ "tool": "check_mesh", "args": { "object_id": null } }] }));
+    assert_eq!(r.data["results"][0]["data"]["parts"].as_array().unwrap().len(), 2, "{}", r.message);
+}
+
+#[test]
+fn a_page_past_the_end_is_empty() {
+    let mut e = Editor::new();
+    let r = e.call("query_geometry", json!({ "offset": u64::MAX, "max_faces": u64::MAX }));
+    assert!(r.ok && r.data["faces"].as_array().unwrap().is_empty(), "{}", r.message);
+    assert_eq!(r.data["faces_truncated"], false);
+}
+
+#[test]
+fn a_tool_that_crashes_answers_and_changes_nothing() {
+    let mut e = Editor::new();
+    e.scene.add_general_comment("Keep this");
+    for (tool, args) in [
+        ("crash_halfway", json!({})),
+        ("batch", json!({ "commands": [{ "tool": "add_primitive" }, { "tool": "crash_halfway" }] })),
+    ] {
+        let r = e.call(tool, args);
+        assert!(!r.ok && r.message.contains("error in the app"), "{}", r.message);
+        assert_eq!((e.scene.objects.len(), e.scene.comments.len()), (1, 1));
+        assert!(e.history.undo_id().is_none());
+    }
+    assert!(e.call("add_primitive", json!({})).ok);
+}

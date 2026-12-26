@@ -612,7 +612,7 @@ pub fn dispatch(
                     "bounds_max": bounds.map(|b| round3(b.1)),
                     "regions": regions,
                     "faces": listed,
-                    "faces_truncated": total > offset + limit,
+                    "faces_truncated": total > offset.saturating_add(limit),
                 }),
             )
         }
