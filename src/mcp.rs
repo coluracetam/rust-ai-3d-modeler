@@ -1164,7 +1164,14 @@ pub fn persist_scene(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), Stri
     Ok(())
 }
 
+/// Maximum accepted size of a single framed JSON-RPC message on stdio.
+const MAX_JSONRPC_BYTES: usize = 64 * 1024 * 1024;
+
 /// Reads either a newline-delimited JSON-RPC message or a `Content-Length:` framed JSON-RPC message.
+///
+/// Header names are matched case-insensitively and may arrive in any order (for example
+/// `Content-Type:` before `Content-Length:`). Malformed JSON payloads are skipped rather than
+/// terminating the server as EOF.
 fn read_jsonrpc_message<R: BufRead>(reader: &mut R) -> Option<(Value, bool)> {
     loop {
         let mut line = String::new();
@@ -1177,27 +1184,42 @@ fn read_jsonrpc_message<R: BufRead>(reader: &mut R) -> Option<(Value, bool)> {
             continue;
         }
 
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            let len: usize = rest.trim().parse().ok()?;
-            // Consume remaining header lines until blank line
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                return Some((val, false));
+            }
+            continue;
+        }
+
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let mut content_length: Option<usize> = if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse().ok()
+            } else {
+                None
+            };
+            // Consume remaining header lines until the blank separator line.
             loop {
                 let mut hdr = String::new();
                 if reader.read_line(&mut hdr).ok()? == 0 {
                     return None;
                 }
-                if hdr.trim().is_empty() {
+                let hdr_trimmed = hdr.trim();
+                if hdr_trimmed.is_empty() {
                     break;
                 }
+                if let Some((h_name, h_val)) = hdr_trimmed.split_once(':')
+                    && h_name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = h_val.trim().parse().ok();
+                }
             }
+            let Some(len) = content_length.filter(|&n| n <= MAX_JSONRPC_BYTES) else {
+                continue;
+            };
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf).ok()?;
-            let val: Value = serde_json::from_slice(&buf).ok()?;
-            return Some((val, true));
-        }
-
-        if trimmed.starts_with('{') {
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                return Some((val, false));
+            if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
+                return Some((val, true));
             }
         }
     }
@@ -1359,5 +1381,30 @@ mod tests {
         let data = crate::project::data_dir();
         assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
         assert!(crate::project::live_scene_path().starts_with(&data));
+    }
+
+    #[test]
+    fn jsonrpc_reader_handles_header_order_case_and_recovery() {
+        let msg1 = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let msg2 = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let bad = "{not json";
+        let stream = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\
+             content-length: {}\r\n\r\n{}\
+             Content-Length: {}\r\n\r\n{}\
+             {}\n",
+            msg1.len(),
+            msg1,
+            bad.len(),
+            bad,
+            msg2
+        );
+        let mut cursor = std::io::Cursor::new(stream.into_bytes());
+        let (first, framed1) = read_jsonrpc_message(&mut cursor).unwrap();
+        assert!(framed1 && first["id"] == 1);
+        // The malformed framed message is skipped and the next valid message still arrives.
+        let (second, framed2) = read_jsonrpc_message(&mut cursor).unwrap();
+        assert!(!framed2 && second["id"] == 2);
+        assert!(read_jsonrpc_message(&mut cursor).is_none());
     }
 }
