@@ -341,31 +341,56 @@ pub fn execute_ipc_command(
     show_wireframe: &mut bool,
     show_grid: &mut bool,
 ) -> IpcResponse {
+    // `null` counts as left out (see `tool_check`). Without this a tool that only looks whether an
+    // argument is there would take one.
+    let without_nulls;
+    let req = match req.args.as_object() {
+        Some(args) if args.values().any(Value::is_null) => {
+            let given = args.iter().filter(|(_, v)| !v.is_null());
+            without_nulls = IpcRequest {
+                tool: req.tool.clone(),
+                args: given.map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>().into(),
+            };
+            &without_nulls
+        }
+        _ => req,
+    };
     // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
-    let before = (is_geometry_tool(&req.tool) || req.tool == "batch")
-        .then(|| (scene.clone(), history.clone()));
+    let undone_on_error = is_geometry_tool(&req.tool) || req.tool == "batch";
+    let before = (!is_read_only(&req.tool)).then(|| (scene.clone(), history.clone()));
     let view_before = (req.tool == "batch")
         .then(|| (camera.clone(), *shading, *show_wireframe, *show_grid));
-    let mut response = match crate::tool_check::check(&req.tool, &req.args, scene) {
-        Ok(()) => dispatch(
-            req,
-            scene,
-            camera,
-            history,
-            ui_state,
-            shading,
-            show_wireframe,
-            show_grid,
-        ),
-        Err(e) => IpcResponse::error(e),
-    };
+    // A mistake in one tool must not close the window or end the connection to the agent.
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match crate::tool_check::check(&req.tool, &req.args, scene) {
+            Ok(()) => dispatch(
+                req,
+                scene,
+                camera,
+                history,
+                ui_state,
+                shading,
+                show_wireframe,
+                show_grid,
+            ),
+            Err(e) => IpcResponse::error(e),
+        }
+    }));
+    let crashed = answer.is_err();
+    let mut response = answer.unwrap_or_else(|_| {
+        IpcResponse::error(format!(
+            "{} stopped because of an error in the app, and nothing was changed. Try it with other values",
+            req.tool
+        ))
+    });
     if let Some((scene_before, history_before)) = before {
         if response.ok
+            && undone_on_error
             && let Err(e) = check_changed_parts(scene, &scene_before)
         {
             response = IpcResponse::error(e);
         }
-        if !response.ok {
+        if !response.ok && (undone_on_error || crashed) {
             *scene = scene_before;
             *history = history_before;
             if let Some((cam, sh, wf, gr)) = view_before {
@@ -476,6 +501,13 @@ fn dispatch(
     }
 
     match req.tool.as_str() {
+        #[cfg(test)]
+        "crash_halfway" => {
+            history.record("Crash", scene);
+            scene.objects.clear();
+            scene.comments.clear();
+            panic!("a tool with a mistake in it");
+        }
         "save_project" => {
             let path = args
                 .get("path")
