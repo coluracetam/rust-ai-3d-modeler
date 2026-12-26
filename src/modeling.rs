@@ -663,7 +663,7 @@ impl Poly {
 /// Classify and split `poly` by `plane` into the four output lists.
 fn split(
     plane: &Plane,
-    poly: &Poly,
+    poly: Poly,
     cofront: &mut Vec<Poly>,
     coback: &mut Vec<Poly>,
     front: &mut Vec<Poly>,
@@ -692,13 +692,13 @@ fn split(
     match kind {
         COPLANAR => {
             if plane.n.dot(poly.plane.n) > 0.0 {
-                cofront.push(poly.clone())
+                cofront.push(poly)
             } else {
-                coback.push(poly.clone())
+                coback.push(poly)
             }
         }
-        FRONT => front.push(poly.clone()),
-        BACK => back.push(poly.clone()),
+        FRONT => front.push(poly),
+        BACK => back.push(poly),
         _ => {
             let (mut f, mut b) = (Vec::new(), Vec::new());
             let len = poly.verts.len();
@@ -742,14 +742,13 @@ struct Node {
     plane: Option<Plane>,
     front: Option<Box<Node>>,
     back: Option<Box<Node>>,
-    polys: Vec<Poly>,
 }
 
 impl Node {
-    fn new(polys: Vec<Poly>) -> Node {
+    fn new(polys: Vec<Poly>, work: &mut usize) -> Option<Node> {
         let mut n = Node::default();
-        n.build(polys);
-        n
+        n.build(polys, work)?;
+        Some(n)
     }
 
     fn clip_polys(&self, polys: Vec<Poly>) -> Vec<Poly> {
@@ -757,7 +756,7 @@ impl Node {
             return polys;
         };
         let (mut front, mut back) = (Vec::new(), Vec::new());
-        for p in &polys {
+        for p in polys {
             let (mut cf, mut cb) = (Vec::new(), Vec::new());
             split(plane, p, &mut cf, &mut cb, &mut front, &mut back);
             front.extend(cf);
@@ -775,25 +774,122 @@ impl Node {
         front
     }
 
-    fn build(&mut self, polys: Vec<Poly>) {
-        if polys.is_empty() {
-            return;
-        }
-        let plane = *self.plane.get_or_insert(polys[0].plane);
+    /// `None` when `work` runs out, which counts the polygons sorted so far.
+    fn build(&mut self, polys: Vec<Poly>, work: &mut usize) -> Option<()> {
+        *work = work.checked_sub(polys.len())?;
+        // The lists of this level are gone before the next one starts. A curved part makes a tree
+        // as deep as it has faces, so keeping them would take memory with the square of that.
+        let mut polys = polys.into_iter();
+        // The polygon that gives the plane lies on it by definition. Sorting it as well would
+        // never end where the numbers are too large to tell.
+        let plane = match self.plane {
+            Some(plane) => plane,
+            None => *self.plane.insert(polys.next()?.plane),
+        };
         let (mut front, mut back) = (Vec::new(), Vec::new());
         let (mut cf, mut cb) = (Vec::new(), Vec::new());
-        for p in &polys {
+        for p in polys {
             split(&plane, p, &mut cf, &mut cb, &mut front, &mut back);
         }
-        self.polys.extend(cf);
-        self.polys.extend(cb);
+        drop((cf, cb));
         if !front.is_empty() {
-            self.front.get_or_insert_with(Default::default).build(front);
+            self.front.get_or_insert_with(Default::default).build(front, work)?;
         }
         if !back.is_empty() {
-            self.back.get_or_insert_with(Default::default).build(back);
+            self.back.get_or_insert_with(Default::default).build(back, work)?;
+        }
+        Some(())
+    }
+}
+
+/// Parts with more polygons than this are taken apart into cells before they are cut.
+const DENSE: usize = 256;
+/// Cells are halved until they hold about this many polygons.
+const CELL: usize = 24;
+/// Polygons one boolean may sort before it gives up: some seconds of work.
+const MAX_WORK: usize = 100_000_000;
+
+/// A closed part to cut polygons with.
+struct Solid {
+    polys: Vec<Poly>,
+    /// The whole part as one tree, unless it is dense.
+    tree: Option<Node>,
+}
+
+impl Solid {
+    fn new(polys: Vec<Poly>, work: &mut usize) -> Option<Solid> {
+        if polys.len() > DENSE {
+            return Some(Solid { polys, tree: None });
+        }
+        let tree = Node::new(polys, work)?;
+        Some(Solid { polys: Vec::new(), tree: Some(tree) })
+    }
+
+    /// `polys` without what lies inside the part.
+    fn clip(&self, polys: Vec<Poly>, work: &mut usize) -> Option<Vec<Poly>> {
+        match &self.tree {
+            Some(tree) => Some(tree.clip_polys(polys)),
+            None => {
+                let mut kept = Vec::new();
+                clip_in_cells(self.polys.clone(), polys, &mut kept, work)?;
+                Some(kept)
+            }
         }
     }
+}
+
+/// Adds to `kept` what of `polys` is outside the part with the surface `solid`.
+///
+/// One tree for a dense part is as deep as it has faces, and every plane cuts faces far away. So
+/// the space is halved until a cell holds few faces, and each cell gets a tree of its own. The
+/// surface is cut along the cells too: a tree tells inside from outside by the surface next to a
+/// place, and that has to be the surface in the same cell.
+fn clip_in_cells(solid: Vec<Poly>, polys: Vec<Poly>, kept: &mut Vec<Poly>, work: &mut usize) -> Option<()> {
+    if polys.is_empty() {
+        return Some(());
+    }
+    *work = work.checked_sub(solid.len() + polys.len())?;
+    let Some(plane) = (solid.len() > CELL).then(|| halving_plane(&solid, &polys)).flatten() else {
+        kept.extend(Node::new(solid, work)?.clip_polys(polys));
+        return Some(());
+    };
+    let halve = |list: Vec<Poly>| {
+        let (mut on, mut front, mut back) = (Vec::new(), Vec::new(), Vec::new());
+        let mut also_on = Vec::new();
+        for p in list {
+            split(&plane, p, &mut on, &mut also_on, &mut front, &mut back);
+        }
+        [front, back]
+    };
+    let ([solid_front, solid_back], [front, back]) = (halve(solid), halve(polys));
+    clip_in_cells(solid_front, front, kept, work)?;
+    clip_in_cells(solid_back, back, kept, work)
+}
+
+/// A plane across the longest side of `solid` with about half of it on either side. No polygon
+/// lies in the plane, because it would belong to both halves. `None` when that does not help.
+fn halving_plane(solid: &[Poly], polys: &[Poly]) -> Option<Plane> {
+    let (lo, hi) = polys_bounds(solid);
+    let size = hi - lo;
+    let axis = (0..3).max_by(|&i, &j| size[i].total_cmp(&size[j]))?;
+    let span = |p: &Poly| {
+        p.verts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v.pos[axis]), hi.max(v.pos[axis])))
+    };
+    let spans: Vec<(f64, f64)> = solid.iter().map(span).collect();
+    let mut middles: Vec<f64> = spans.iter().map(|(lo, hi)| (lo + hi) * 0.5).collect();
+    let half = middles.len() / 2;
+    let middle = *middles.select_nth_unstable_by(half, f64::total_cmp).1;
+    [0.0, 0.004, -0.004, 0.011, -0.011, 0.023, -0.023].into_iter().find_map(|aside| {
+        let at = middle + aside * size[axis];
+        let beside = |&(lo, hi): &(f64, f64)| hi - at > 4.0 * EPS || at - lo > 4.0 * EPS;
+        if !spans.iter().all(beside) || !polys.iter().all(|p| beside(&span(p))) {
+            return None;
+        }
+        let front = spans.iter().filter(|(_, hi)| *hi > at + EPS).count();
+        let back = spans.iter().filter(|(lo, _)| *lo < at - EPS).count();
+        let most = solid.len() * 9 / 10;
+        (front.min(back) > 0 && front.max(back) <= most).then(|| Plane { n: DVec3::AXES[axis], w: at })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -895,43 +991,45 @@ fn split_by_box(polys: Vec<Poly>, (lo, hi): (DVec3, DVec3)) -> (Vec<Poly>, Vec<P
 /// other solid and is kept or dropped whole. The result is gathered directly instead of being
 /// merged into one tree, which would split it further. Both keep the face count close to the
 /// inputs instead of dicing whole meshes along every plane of the other part.
-fn csg(a: Vec<Poly>, b: Vec<Poly>, op: BooleanOp) -> Vec<Poly> {
+///
+/// `None` when the parts are too intricate to finish in `MAX_WORK`.
+fn csg(a: Vec<Poly>, b: Vec<Poly>, op: BooleanOp) -> Option<Vec<Poly>> {
+    let mut work = MAX_WORK;
+    let work = &mut work;
     let a_box = polys_bounds(&a);
     let b_box = polys_bounds(&b);
     let (a_all, b_all) = (a.clone(), b.clone());
-    let a_tree = Node::new(a.clone());
-    let b_tree = Node::new(b.clone());
     let (a_near, a_far) = split_by_box(a, b_box);
     let (b_near, b_far) = split_by_box(b, a_box);
     let mut out = Vec::new();
     match op {
         BooleanOp::Union => {
-            out.extend(b_tree.clip_polys(a_near));
+            let (a_solid, b_solid) = (Solid::new(a_all, work)?, Solid::new(b_all, work)?);
+            out.extend(b_solid.clip(a_near, work)?);
             out.extend(a_far);
             // Parts of B outside A, minus faces coplanar with A's surface (no duplicates).
-            let b1 = a_tree.clip_polys(b_near);
-            out.extend(flipped(a_tree.clip_polys(flipped(b1))));
+            let b1 = a_solid.clip(b_near, work)?;
+            out.extend(flipped(a_solid.clip(flipped(b1), work)?));
             out.extend(b_far);
         }
         BooleanOp::Subtract => {
-            let a_inv = Node::new(flipped(a_all));
-            out.extend(flipped(b_tree.clip_polys(flipped(a_near))));
+            let (a_inv, b_solid) = (Solid::new(flipped(a_all), work)?, Solid::new(b_all, work)?);
+            out.extend(flipped(b_solid.clip(flipped(a_near), work)?));
             out.extend(a_far);
-            let b1 = a_inv.clip_polys(b_near);
-            let b2 = flipped(a_inv.clip_polys(flipped(b1)));
+            let b1 = a_inv.clip(b_near, work)?;
+            let b2 = flipped(a_inv.clip(flipped(b1), work)?);
             out.extend(flipped(b2));
         }
         BooleanOp::Intersect => {
-            let a_inv = Node::new(flipped(a_all));
-            let b_inv = Node::new(flipped(b_all));
-            let b1 = a_inv.clip_polys(b_near);
-            let a1 = b_inv.clip_polys(flipped(a_near));
-            let b2 = a_inv.clip_polys(flipped(b1));
+            let (a_inv, b_inv) = (Solid::new(flipped(a_all), work)?, Solid::new(flipped(b_all), work)?);
+            let b1 = a_inv.clip(b_near, work)?;
+            let a1 = b_inv.clip(flipped(a_near), work)?;
+            let b2 = a_inv.clip(flipped(b1), work)?;
             out.extend(flipped(a1));
             out.extend(flipped(b2));
         }
     }
-    out
+    Some(out)
 }
 
 fn world_bounds(mesh: &Mesh, m: Mat4) -> Option<(Vec3, Vec3)> {
@@ -1006,7 +1104,8 @@ pub fn boolean(
         .spawn(move || csg(a, b, op))
         .map_err(|e| e.to_string())?
         .join()
-        .map_err(|_| "Boolean failed".to_string())?;
+        .map_err(|_| "Boolean failed".to_string())?
+        .ok_or("These parts are too dense or too far apart in size to combine; thin them with edit_mesh decimate first")?;
     if polys.is_empty() {
         return Err("The boolean produced no geometry (the parts may not overlap as expected)".into());
     }
@@ -1808,5 +1907,51 @@ mod tests {
         let r = mirrored(&m, 0);
         assert!(signed_volume(&r) > 0.0);
         assert!(r.positions.iter().all(|p| p.x < 0.0));
+    }
+
+    /// A ball with waves on it: curved both ways, like a sculpted part. In triangles, because the
+    /// volume under a bent face depends on how it is split.
+    fn wavy_ball(rings: usize) -> Mesh {
+        let mut ball = Mesh::sphere(1.0, rings, rings * 2);
+        for p in ball.positions.iter_mut() {
+            *p *= 1.0 + 0.12 * (p.x * 9.0).sin() * (p.y * 8.0).cos() * (p.z * 7.0 + 1.0).sin();
+        }
+        let triangles = ball.faces.iter().flat_map(|f| ball.face_triangles(f).map(|t| t.map(|c| f[c]).to_vec()));
+        Mesh::new(ball.positions.to_vec(), triangles.collect())
+    }
+
+    #[test]
+    fn dense_curved_parts_are_cut_without_running_away() {
+        let volume = |m: &Mesh| crate::modeling_ops::check_mesh(m).signed_volume;
+        let whole = wavy_ball(70);
+        assert!(whole.faces.len() > 18_000);
+        let ball = volume(&whole);
+        let slanted = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.4), Vec3::new(0.7, 0.35, 0.2));
+        for (tool, at) in [(Mesh::cube(1.0), slanted), (wavy_ball(40), Mat4::from_translation(Vec3::new(0.9, 0.2, 0.1)))] {
+            let started = std::time::Instant::now();
+            let faces = whole.faces.len() + tool.faces.len();
+            let run = |op| {
+                let cut = boolean(&whole, Mat4::IDENTITY, &tool, at, op, [1.0; 3]).unwrap();
+                let report = crate::modeling_ops::check_mesh(&cut);
+                assert!(report.watertight && !report.inside_out, "{op:?}: {report:?}");
+                // The cells must not show: only the faces along the cut are new.
+                assert!(cut.faces.len() < faces * 11 / 10, "{op:?}: {} from {faces}", cut.faces.len());
+                volume(&cut)
+            };
+            let [joined, left, common] = [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect].map(run);
+            assert!((joined + common - ball - volume(&tool)).abs() < 1e-3, "{joined} {common} {ball}");
+            assert!((left + common - ball).abs() < 1e-3, "{left} {common} {ball}");
+            assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        }
+    }
+
+    /// Coordinates this large are too coarse for the solver's tolerances: a polygon can seem to lie
+    /// beside its own plane. Any answer will do, as long as there is one.
+    #[test]
+    fn parts_too_large_to_calculate_with_do_not_hang() {
+        let sheet = Mesh::plane(255.0, 16);
+        let stretched = Mat4::from_scale(Vec3::new(1e12, 255.0, 255.0));
+        let turned = Mat4::from_rotation_z(0.3) * stretched;
+        let _ = boolean(&sheet, turned, &wavy_ball(12), Mat4::from_scale(Vec3::splat(80.0)), BooleanOp::Subtract, [1.0; 3]);
     }
 }
