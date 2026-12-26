@@ -5161,8 +5161,7 @@ fn viewport_volume(
             if let (true, Some(p)) = (resp.dragged(), resp.interact_pointer_pos()) {
                 let mut dir = Vec3::ZERO;
                 dir[axis] = 1.0;
-                let t = pointer_ray(p).closest_t_on_axis(volume.center, dir);
-                if t.is_finite() {
+                if let Some(t) = pointer_ray(p).try_closest_t_on_axis(volume.center, dir) {
                     volume.move_face(axis, positive, volume.center[axis] + t);
                 }
             }
