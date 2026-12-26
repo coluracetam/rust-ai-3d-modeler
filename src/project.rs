@@ -15,7 +15,7 @@ pub struct Project {
     pub camera: OrbitCamera,
 }
 
-/// `~/game` -> `/home/me/game` (`~user/game` is left alone).
+/// `~/game` -> `/home/me/game`, or `C:\Users\me\game` on Windows (`~user/game` is left alone).
 pub fn expand_home(path: &str) -> String {
     let path = path.trim();
     let Some(rest) = path.strip_prefix('~') else {
@@ -657,9 +657,9 @@ mod tests {
 
     #[test]
     fn expand_home_and_load_validate_attachments_and_camera() {
-        if let Ok(home) = std::env::var("HOME") {
-            assert_eq!(expand_home("~"), home);
-            assert_eq!(expand_home(" ~/models/chair.glb "), format!("{home}/models/chair.glb"));
+        if let Some(home) = home_dir() {
+            assert_eq!(Path::new(&expand_home("~")), home);
+            assert_eq!(Path::new(&expand_home(" ~/models/chair.glb ")), home.join("models/chair.glb"));
             assert_eq!(expand_home("~other/file"), "~other/file");
         }
         let dir = std::env::temp_dir().join(format!("rust_modeler_proj_edge_{}", std::process::id()));

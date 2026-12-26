@@ -113,6 +113,7 @@ cargo run</code></pre>
 <pre><code>claude mcp add --scope user rust-modeler -- sh "/path/to/rust-ai-3d-modeler/scripts/mcp.sh"</code></pre>
 <p>On Windows (PowerShell or Command Prompt):</p>
 <pre><code>claude mcp add --scope user rust-modeler -- "C:\path\to\rust-ai-3d-modeler\scripts\mcp.cmd"</code></pre>
+<p>Inside the project folder, leave out <code>--scope user</code> there. The project's own setting needs <code>sh</code>, and this one then comes before it.</p>
 <p>Type <code>/mcp</code> in Claude Code to check that <b>rust-modeler</b> is connected.</p>
 
 <h3>Codex</h3>
@@ -134,7 +135,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   }
 }</code></pre>
 <p>On Windows, use <code>"command": "C:\\path\\to\\rust-ai-3d-modeler\\scripts\\mcp.cmd"</code> with <code>"args": []</code> (or point <code>command</code> directly to <code>rust_modeler.exe</code> with <code>"args": ["--mcp"]</code>).</p>
-<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself.</p>
+<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself. On Windows, first set <code>command</code> in its <code>mcp_config.json</code> to the full path of <code>scripts\mcp.cmd</code>, and <code>args</code> to <code>[]</code>.</p>
 
 <h3>Check that it works</h3>
 <p>Ask your agent:</p>
@@ -802,7 +803,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="files">
 <h2>Files and options</h2>
-<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
+<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>, or <code>%LOCALAPPDATA%\rust_modeler</code> on Windows. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
 <div class="wide"><table>
 <thead><tr><th>File or folder</th><th>What it holds</th></tr></thead>
 <tbody>
@@ -831,7 +832,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><code>rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'</code></td><td>Runs one <a href="tools.html">tool</a> and prints the answer. It talks to the open window, or works on the stored scene when none is open</td></tr>
 <tr><td><code>rust_modeler --preview-studio picture.png</code></td><td>Draws the window into a picture without opening it. Add <code>--project file.spatial.json</code> for another project and <code>--review-tab</code> for the revisions</td></tr>
 </tbody></table></div>
-<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder.</p>
+<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder (<code>target\debug\rust_modeler.exe</code> on Windows).</p>
 </section>
 
 <section id="trouble">
