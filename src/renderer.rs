@@ -1311,10 +1311,23 @@ impl Renderer3D {
             [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
         };
         let display = scene.display_scene();
+        let mut active_mesh_keys = std::collections::HashSet::new();
+        let mut active_atlas_keys = std::collections::HashSet::new();
+        let mut track_scene = |s: &Scene, variant: u8| {
+            for obj in &s.objects {
+                let key = (obj.id, variant);
+                active_mesh_keys.insert(key);
+                if !obj.textures.is_empty() {
+                    active_atlas_keys.insert(key);
+                }
+            }
+        };
         if let (Some(s), Some((rid, _))) = (split, scene.preview_revision) {
             let before = scene.revision_view(rid, true);
             let after = scene.revision_view(rid, false);
             if let (Some(before), Some(after)) = (before, after) {
+                track_scene(&before, 1);
+                track_scene(&after, 0);
                 let left = self.prepare_objects(device, queue, &before, 1, eye);
                 passes.push((left, Some(scissor(0.0, s, self.depth_size))));
                 let right = self.prepare_objects(device, queue, &after, 0, eye);
@@ -1322,9 +1335,12 @@ impl Renderer3D {
             }
         }
         if passes.is_empty() {
+            track_scene(display.as_ref(), 0);
             let draws = self.prepare_objects(device, queue, display.as_ref(), 0, eye);
             passes.push((draws, None));
         }
+        prune_cache(&mut self.mesh_cache, &active_mesh_keys);
+        prune_cache(&mut self.layer_atlases, &active_atlas_keys);
         let scene = display.as_ref();
         let mut bounds_min = Vec3::splat(f32::MAX);
         let mut bounds_max = Vec3::splat(f32::MIN);
@@ -1687,8 +1703,10 @@ impl Renderer3D {
         lines
     }
 
-    /// Renders the current 3D scene to an offscreen texture and saves it as a PNG file.
-    pub fn render_to_png_file(
+    /// Renders the current 3D scene to an offscreen RGBA image, reusing this renderer's GPU
+    /// pipelines and mesh caches when its format and size already match.
+    #[allow(clippy::too_many_arguments)]
+    fn render_offscreen_rgba(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1697,35 +1715,43 @@ impl Renderer3D {
         gizmo: &GizmoState,
         width: u32,
         height: u32,
-        path: &std::path::Path,
         studio: Option<usize>,
-    ) -> Result<(), String> {
+    ) -> Result<image::RgbaImage, String> {
         let w = width.clamp(64, 4096);
         let h = height.clamp(64, 4096);
-
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut offscreen_renderer = Self::new(device, format, w, h);
-        offscreen_renderer.shading = self.shading;
-        offscreen_renderer.ghost_unselected = self.ghost_unselected;
-        offscreen_renderer.xray_selection = self.xray_selection;
-        offscreen_renderer.show_wireframe_overlay = self.show_wireframe_overlay;
-        offscreen_renderer.show_grid = self.show_grid;
-        offscreen_renderer.compare_split = self.compare_split;
 
-        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Offscreen Screenshot Texture"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let mut temp_renderer;
+        let target: &mut Self = if self.surface_format == format && self.depth_size == (w, h) {
+            self
+        } else {
+            temp_renderer = Self::new(device, format, w, h);
+            temp_renderer.shading = self.shading;
+            temp_renderer.ghost_unselected = self.ghost_unselected;
+            temp_renderer.xray_selection = self.xray_selection;
+            temp_renderer.show_wireframe_overlay = self.show_wireframe_overlay;
+            temp_renderer.show_grid = self.show_grid;
+            temp_renderer.compare_split = self.compare_split;
+            &mut temp_renderer
+        };
+
+        let color_tex = create_offscreen_color_texture(device, format, w, h);
+        target.render_into_texture_rgba(device, queue, &color_tex, camera, scene, gizmo, studio)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_into_texture_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_tex: &wgpu::Texture,
+        camera: &OrbitCamera,
+        scene: &Scene,
+        gizmo: &GizmoState,
+        studio: Option<usize>,
+    ) -> Result<image::RgbaImage, String> {
+        let (w, h) = (color_tex.width(), color_tex.height());
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut cam = camera.clone();
@@ -1735,6 +1761,7 @@ impl Renderer3D {
         let mut ui_renderer = egui_wgpu::Renderer::new(device, format, None, 1, false);
         let mut ui_output = None;
         let ctx = egui::Context::default();
+        let saved_viewport = self.viewport;
         if let Some(tab) = studio {
             crate::ui::apply_theme(&ctx);
             let mut state = crate::ui::UiState::default();
@@ -1759,7 +1786,7 @@ impl Renderer3D {
                         &mut ui_scene,
                         &mut cam,
                         &mut ui_gizmo,
-                        &mut offscreen_renderer,
+                        self,
                         &mut history,
                         &mut state,
                         None,
@@ -1770,7 +1797,7 @@ impl Renderer3D {
                 }
                 let r = state.viewport_rect;
                 cam.aspect = r.width() / r.height().max(1.0);
-                offscreen_renderer.viewport = Some([r.left(), r.top(), r.width(), r.height()]);
+                self.viewport = Some([r.left(), r.top(), r.width(), r.height()]);
                 ui_output = Some(output);
             }
         }
@@ -1778,7 +1805,7 @@ impl Renderer3D {
             label: Some("Screenshot Command Encoder"),
         });
 
-        offscreen_renderer.render_scene(
+        self.render_scene(
             device,
             queue,
             &mut encoder,
@@ -1789,6 +1816,7 @@ impl Renderer3D {
             None,
             None,
         );
+        self.viewport = saved_viewport;
         if let Some(output) = ui_output {
             let triangles = ctx.tessellate(output.shapes, output.pixels_per_point);
             let descriptor = egui_wgpu::ScreenDescriptor {
@@ -1813,18 +1841,63 @@ impl Renderer3D {
             ui_renderer.render(&mut pass.forget_lifetime(), &triangles, &descriptor);
         }
 
-        save_texture(device, queue, encoder, &color_tex, path)
+        read_texture_rgba(device, queue, encoder, color_tex)
+    }
+
+    /// Renders the current 3D scene to an offscreen texture and saves it as a PNG file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_png_file(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &OrbitCamera,
+        scene: &Scene,
+        gizmo: &GizmoState,
+        width: u32,
+        height: u32,
+        path: &std::path::Path,
+        studio: Option<usize>,
+    ) -> Result<(), String> {
+        let img = self.render_offscreen_rgba(device, queue, camera, scene, gizmo, width, height, studio)?;
+        save_rgba_image(&img, path)
     }
 }
 
-/// Submit `encoder` and write what it drew into `texture` (RGBA8) to a PNG file.
-pub fn save_texture(
+fn prune_cache<V>(cache: &mut HashMap<DrawKey, V>, live: &std::collections::HashSet<DrawKey>) {
+    if cache.len() > live.len() || cache.keys().any(|k| !live.contains(k)) {
+        cache.retain(|k, _| live.contains(k));
+    }
+}
+
+fn create_offscreen_color_texture(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Offscreen Screenshot Texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Submit `encoder` and read back what it drew into `texture` (RGBA8) as an in-memory image.
+pub fn read_texture_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mut encoder: wgpu::CommandEncoder,
     texture: &wgpu::Texture,
-    path: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<image::RgbaImage, String> {
     let (w, h) = (texture.width(), texture.height());
     let unpadded_bytes_per_row = w * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -1840,7 +1913,7 @@ pub fn save_texture(
 
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -1882,11 +1955,30 @@ pub fn save_texture(
     drop(data);
     staging_buffer.unmap();
 
-    let img = image::RgbaImage::from_raw(w, h, rgba)
-        .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())?;
+    image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())
+}
+
+/// Save an RGBA image as a PNG file, creating missing parent folders if needed.
+pub fn save_rgba_image(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create folder {}: {e}", parent.display()))?;
+    }
     img.save(path)
-        .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))?;
-    Ok(())
+        .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))
+}
+
+/// Submit `encoder` and write what it drew into `texture` (RGBA8) to a PNG file.
+pub fn save_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let img = read_texture_rgba(device, queue, encoder, texture)?;
+    save_rgba_image(&img, path)
 }
 
 /// Standalone headless renderer that initializes a wgpu device and renders the scene to a PNG file.
@@ -1915,7 +2007,8 @@ pub fn render_scene_headless_to_png(
     )
 }
 
-/// A GPU device without a window.
+/// A GPU device without a window. Falls back to a software adapter (such as WARP or lavapipe)
+/// when no hardware GPU is available.
 pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
@@ -1926,6 +2019,13 @@ pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
         compatible_surface: None,
         force_fallback_adapter: false,
     }))
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+    })
     .ok_or_else(|| "Failed to find GPU adapter for headless screenshot".to_string())?;
 
     pollster::block_on(adapter.request_device(
@@ -1953,13 +2053,10 @@ pub fn render_headless(
     studio: Option<usize>,
     compare_split: Option<f32>,
 ) -> Result<(), String> {
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
     let (device, queue) = headless_device()?;
-    let mut renderer = Renderer3D::new(
-        &device,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        width.max(64),
-        height.max(64),
-    );
+    let mut renderer = Renderer3D::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, w, h);
     renderer.shading = shading;
     renderer.show_wireframe_overlay = show_wireframe;
     renderer.show_grid = show_grid;
@@ -1967,6 +2064,69 @@ pub fn render_headless(
 
     let gizmo = GizmoState::default();
     renderer.render_to_png_file(
-        &device, &queue, camera, scene, &gizmo, width, height, path, studio,
+        &device, &queue, camera, scene, &gizmo, w, h, path, studio,
     )
+}
+
+/// Render several camera angles of `scene` on a single headless GPU device and `Renderer3D`,
+/// reusing compiled pipelines, cached mesh buffers, and texture atlases across every view.
+#[allow(clippy::too_many_arguments)]
+pub fn render_views_headless(
+    cameras: &[OrbitCamera],
+    scene: &Scene,
+    shading: ViewportShading,
+    show_wireframe: bool,
+    show_grid: bool,
+    width: u32,
+    height: u32,
+) -> Result<Vec<image::RgbaImage>, String> {
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let (device, queue) = headless_device()?;
+    let mut renderer = Renderer3D::new(&device, format, w, h);
+    renderer.shading = shading;
+    renderer.show_wireframe_overlay = show_wireframe;
+    renderer.show_grid = show_grid;
+
+    let color_tex = create_offscreen_color_texture(&device, format, w, h);
+    let gizmo = GizmoState::default();
+    let mut images = Vec::with_capacity(cameras.len());
+    for camera in cameras {
+        images.push(renderer.render_into_texture_rgba(
+            &device, &queue, &color_tex, camera, scene, &gizmo, None,
+        )?);
+    }
+    Ok(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_cache_drops_deleted_parts_and_inactive_compare_side() {
+        let mut cache: HashMap<DrawKey, &'static str> = HashMap::from([
+            ((1, 0), "kept"),
+            ((2, 0), "deleted"),
+            ((1, 1), "old_compare_before"),
+        ]);
+        let live: std::collections::HashSet<DrawKey> = [(1, 0)].into_iter().collect();
+        prune_cache(&mut cache, &live);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&(1, 0)), Some(&"kept"));
+    }
+
+    #[test]
+    fn save_rgba_image_creates_missing_parent_folders() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_shot_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/view.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 80, 255]));
+        save_rgba_image(&img, &path).unwrap();
+        assert!(path.is_file());
+        let loaded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!((loaded.width(), loaded.height()), (4, 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
