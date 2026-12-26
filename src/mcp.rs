@@ -1024,7 +1024,22 @@ pub fn execute_headless(
     grid: &mut bool,
 ) -> IpcResponse {
     let folder = crate::project::data_dir();
-    if let Err(e) = fs::create_dir_all(&folder) {
+    execute_headless_in(&folder, req, scene, camera, history, ui, shading, wire, grid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_headless_in(
+    folder: &Path,
+    req: &IpcRequest,
+    scene: &mut Scene,
+    camera: &mut OrbitCamera,
+    history: &mut UndoHistory,
+    ui: &mut UiState,
+    shading: &mut ViewportShading,
+    wire: &mut bool,
+    grid: &mut bool,
+) -> IpcResponse {
+    if let Err(e) = fs::create_dir_all(folder) {
         return IpcResponse::error(format!("Could not create {}: {e}", folder.display()));
     }
     let lock = match fs::OpenOptions::new()
@@ -1040,14 +1055,37 @@ pub fn execute_headless(
     if let Err(e) = lock.lock() {
         return IpcResponse::error(format!("Could not lock scene: {e}"));
     }
-    let (disk, notice) = load_fallback_scene();
-    if let Some(disk) = disk {
+    let prev_generation = scene.project_generation;
+    let prev_preview = scene.preview_revision;
+    let prev_highlight = scene.highlight_changes;
+    let prev_clip = scene.clip_plane;
+    let live = folder.join("scene.json");
+    let (disk, notice) = load_live_scene(&live, || {
+        #[cfg(unix)]
+        if !cfg!(test) {
+            if let Some(scene) = read_scene_or_backup(Path::new(LEGACY_SCENE_PATH)) {
+                return Some(scene);
+            }
+        }
+        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
+    });
+    if let Some(mut disk) = disk {
         *camera = disk.last_camera.clone().unwrap_or_else(|| camera.clone());
+        // Preserve transient comparison/clip state when reloading the same project in headless MCP.
+        if disk.project_generation == prev_generation {
+            if let Some((rid, before)) = prev_preview {
+                if disk.revisions.iter().any(|r| r.id == rid && !r.geometry_pruned) {
+                    disk.preview_revision = Some((rid, before));
+                }
+            }
+            disk.highlight_changes = prev_highlight;
+            disk.clip_plane = prev_clip;
+        }
         *scene = disk;
     }
     let mut response = execute_ipc_command(req, scene, camera, history, ui, shading, wire, grid);
     if response.ok && !crate::ipc::is_read_only(&req.tool) {
-        if let Err(e) = persist_scene(scene, camera) {
+        if let Err(e) = persist_scene_to(&live, scene, camera) {
             response =
                 IpcResponse::error(format!("Command completed, but persistence failed: {e}"));
         }
@@ -1160,8 +1198,12 @@ fn save_live_scene(path: &Path, scene: &Scene) -> Result<(), String> {
 
 /// Preserve a recoverable project alongside its explicit saved version.
 pub fn persist_scene(scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
+    persist_scene_to(&crate::project::live_scene_path(), scene, camera)
+}
+
+fn persist_scene_to(live: &Path, scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
     scene.last_camera = Some(camera.clone());
-    save_live_scene(&crate::project::live_scene_path(), scene)?;
+    save_live_scene(live, scene)?;
     if let Some(path) = &scene.project_path {
         let autosave = crate::project::autosave_path(std::path::Path::new(path));
         crate::project::save(&autosave, scene, camera)?;
@@ -1495,5 +1537,69 @@ mod tests {
         stays.arg("1");
         let answered = start_window(stays, || Some(IpcResponse::success("", json!({ "scene": 1 }))));
         assert!(answered.ok && answered.data["scene"] == 1, "{}", answered.message);
+    }
+
+    #[test]
+    fn execute_headless_preserves_project_generation_and_preview_revision() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_headless_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut scene = Scene::empty();
+        let mut camera = OrbitCamera::default();
+        let mut history = UndoHistory::default();
+        let mut ui = UiState::default();
+        let mut shading = ViewportShading::StudioLit;
+        let mut wire = false;
+        let mut grid = true;
+
+        let mut run = |scene: &mut Scene, tool: &str, args: serde_json::Value| {
+            let req = IpcRequest { tool: tool.into(), args };
+            execute_headless_in(
+                &dir,
+                &req,
+                scene,
+                &mut camera,
+                &mut history,
+                &mut ui,
+                &mut shading,
+                &mut wire,
+                &mut grid,
+            )
+        };
+
+        let n = run(&mut scene, "new_project", json!({ "name": "Castle" }));
+        assert!(n.ok, "{}", n.message);
+        let p = run(&mut scene, "add_primitive", json!({ "shape": "cube", "name": "Keep" }));
+        assert!(p.ok, "{}", p.message);
+        let c = run(&mut scene, "add_comment", json!({ "comment": "Check roof", "is_general": true }));
+        assert!(c.ok, "{}", c.message);
+        let cid = c.data["comment_id"].as_u64().unwrap();
+
+        // Revision preview must survive across subsequent headless tool calls.
+        let r = run(&mut scene, "begin_revision", json!({ "label": "Raise", "comment_id": cid }));
+        assert!(r.ok, "{}", r.message);
+        let rid = r.data["revision_id"].as_u64().unwrap();
+        let t = run(&mut scene, "transform_object", json!({ "name": "Keep", "position": [0, 1, 0] }));
+        assert!(t.ok, "{}", t.message);
+        let f = run(&mut scene, "finish_revision", json!({ "revision_id": rid, "summary": "Raised" }));
+        assert!(f.ok, "{}", f.message);
+        let pv = run(&mut scene, "preview_revision", json!({ "revision_id": rid, "before": true }));
+        assert!(pv.ok, "{}", pv.message);
+        assert_eq!(scene.preview_revision, Some((rid, true)));
+        let info = run(&mut scene, "get_scene_info", json!({}));
+        assert!(info.ok, "{}", info.message);
+        assert_eq!(scene.preview_revision, Some((rid, true)));
+        let acc = run(&mut scene, "accept_revision", json!({ "revision_id": rid }));
+        assert!(acc.ok, "{}", acc.message);
+
+        // Switching to a new project and undoing must restore Castle's name and comments.
+        let n2 = run(&mut scene, "new_project", json!({ "name": "Scratch" }));
+        assert!(n2.ok, "{}", n2.message);
+        assert_eq!(scene.project_name, "Scratch");
+        assert!(scene.comments.is_empty());
+        let u = run(&mut scene, "undo", json!({}));
+        assert!(u.ok, "{}", u.message);
+        assert_eq!(scene.project_name, "Castle");
+        assert!(scene.comments.iter().any(|cm| cm.id == cid));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
