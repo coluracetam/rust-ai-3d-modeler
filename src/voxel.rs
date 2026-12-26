@@ -709,14 +709,23 @@ impl VoxelGrid {
         (z * self.dims[1] + y) * self.dims[0] + x
     }
 
+    /// The middle of a voxel.
     #[inline]
     pub fn cell_pos(&self, x: usize, y: usize, z: usize) -> Vec3 {
-        let half = Vec3::new(
-            self.dims[0] as f32,
-            self.dims[1] as f32,
-            self.dims[2] as f32,
-        ) * 0.5;
-        (Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) - half) * self.voxel_size + self.center
+        self.place(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5))
+    }
+
+    /// The lowest corner of a voxel. Voxels that share a corner get exactly the same point for it:
+    /// going half a voxel from each middle would leave gaps the size of a rounding error.
+    #[inline]
+    fn corner_pos(&self, x: usize, y: usize, z: usize) -> Vec3 {
+        self.place(Vec3::new(x as f32, y as f32, z as f32))
+    }
+
+    #[inline]
+    fn place(&self, steps: Vec3) -> Vec3 {
+        let half = Vec3::from_array(self.dims.map(|d| d as f32)) * 0.5;
+        (steps - half) * self.voxel_size + self.center
     }
 
     #[inline]
@@ -952,17 +961,18 @@ impl VoxelGrid {
             }
         }
 
-        // 2. Emit quads for every interior grid edge that changes sign
+        // 2. Emit a quad for every grid edge that changes sign. The edges that start in the first
+        // layer count too: a shape cut off at the end of the grid gets its wall there.
         let mut faces = Vec::new();
 
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
+        for z in 0..(nz - 1) {
+            for y in 0..(ny - 1) {
+                for x in 0..(nx - 1) {
                     let v0 = self.get_sdf(x, y, z);
 
                     // X-axis edge from (x, y, z) to (x + 1, y, z)
                     let vx = self.get_sdf(x + 1, y, z);
-                    if (v0 < 0.0) != (vx < 0.0) {
+                    if y > 0 && z > 0 && (v0 < 0.0) != (vx < 0.0) {
                         if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
                             cell_to_vert.get(&(x, y - 1, z - 1)),
                             cell_to_vert.get(&(x, y, z - 1)),
@@ -979,7 +989,7 @@ impl VoxelGrid {
 
                     // Y-axis edge from (x, y, z) to (x, y + 1, z)
                     let vy = self.get_sdf(x, y + 1, z);
-                    if (v0 < 0.0) != (vy < 0.0) {
+                    if x > 0 && z > 0 && (v0 < 0.0) != (vy < 0.0) {
                         if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
                             cell_to_vert.get(&(x - 1, y, z - 1)),
                             cell_to_vert.get(&(x - 1, y, z)),
@@ -996,7 +1006,7 @@ impl VoxelGrid {
 
                     // Z-axis edge from (x, y, z) to (x, y, z + 1)
                     let vz = self.get_sdf(x, y, z + 1);
-                    if (v0 < 0.0) != (vz < 0.0) {
+                    if x > 0 && y > 0 && (v0 < 0.0) != (vz < 0.0) {
                         if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
                             cell_to_vert.get(&(x - 1, y - 1, z)),
                             cell_to_vert.get(&(x, y - 1, z)),
@@ -1023,66 +1033,18 @@ impl VoxelGrid {
     /// Blocky cubic voxel mesh generator with hidden-face culling.
     pub fn extract_blocky_mesh(&self) -> Mesh {
         let [nx, ny, nz] = self.dims;
-        let h = self.voxel_size * 0.5;
         let mut positions = Vec::new();
         let mut colors = Vec::new();
         let mut faces = Vec::new();
 
-        let dirs: [([isize; 3], [Vec3; 4]); 6] = [
-            (
-                [1, 0, 0],
-                [
-                    Vec3::new(h, -h, h),
-                    Vec3::new(h, -h, -h),
-                    Vec3::new(h, h, -h),
-                    Vec3::new(h, h, h),
-                ],
-            ),
-            (
-                [-1, 0, 0],
-                [
-                    Vec3::new(-h, -h, -h),
-                    Vec3::new(-h, -h, h),
-                    Vec3::new(-h, h, h),
-                    Vec3::new(-h, h, -h),
-                ],
-            ),
-            (
-                [0, 1, 0],
-                [
-                    Vec3::new(-h, h, h),
-                    Vec3::new(h, h, h),
-                    Vec3::new(h, h, -h),
-                    Vec3::new(-h, h, -h),
-                ],
-            ),
-            (
-                [0, -1, 0],
-                [
-                    Vec3::new(-h, -h, -h),
-                    Vec3::new(h, -h, -h),
-                    Vec3::new(h, -h, h),
-                    Vec3::new(-h, -h, h),
-                ],
-            ),
-            (
-                [0, 0, 1],
-                [
-                    Vec3::new(-h, -h, h),
-                    Vec3::new(h, -h, h),
-                    Vec3::new(h, h, h),
-                    Vec3::new(-h, h, h),
-                ],
-            ),
-            (
-                [0, 0, -1],
-                [
-                    Vec3::new(h, -h, -h),
-                    Vec3::new(-h, -h, -h),
-                    Vec3::new(-h, h, -h),
-                    Vec3::new(h, h, -h),
-                ],
-            ),
+        // Each side's direction, and its corners as steps from the voxel's lowest corner.
+        let dirs: [([isize; 3], [[usize; 3]; 4]); 6] = [
+            ([1, 0, 0], [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]]),
+            ([-1, 0, 0], [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]]),
+            ([0, 1, 0], [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]]),
+            ([0, -1, 0], [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]),
+            ([0, 0, 1], [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]),
+            ([0, 0, -1], [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]]),
         ];
 
         for z in 0..nz {
@@ -1091,10 +1053,9 @@ impl VoxelGrid {
                     if self.get_sdf(x, y, z) >= 0.0 {
                         continue;
                     }
-                    let center = self.cell_pos(x, y, z);
                     let col = self.colors[self.idx(x, y, z)];
 
-                    for (d, quad_offsets) in &dirs {
+                    for (d, corners) in &dirs {
                         let nx_i = x as isize + d[0];
                         let ny_i = y as isize + d[1];
                         let nz_i = z as isize + d[2];
@@ -1108,8 +1069,8 @@ impl VoxelGrid {
 
                         if !neighbor_solid {
                             let base = positions.len();
-                            for &off in quad_offsets {
-                                positions.push(center + off);
+                            for c in corners {
+                                positions.push(self.corner_pos(x + c[0], y + c[1], z + c[2]));
                                 colors.push(col);
                             }
                             faces.push(vec![base, base + 1, base + 2, base + 3]);
@@ -1428,6 +1389,23 @@ mod sculpt_tests {
             let touched = apply_sculpt_stroke(&mut mesh, hit, Vec3::Y, Vec3::new(0.0, 0.1, 0.05), &settings(brush, 0.4));
             assert!(touched > 0 && mesh.positions.to_vec() != source.positions.to_vec(), "{brush:?}");
             assert!(closed(&mesh), "{brush:?}: {:?}", check_mesh(&mesh));
+        }
+    }
+
+    #[test]
+    fn voxel_surfaces_are_closed() {
+        for mode in [VoxelMeshingMode::SmoothSurfaceNets, VoxelMeshingMode::BlockyVoxels] {
+            let (mut ball_on_cube, _) = VoxelGrid::from_mesh(&Mesh::cube(1.0), 32).unwrap();
+            ball_on_cube.meshing_mode = mode;
+            assert!(ball_on_cube.apply_brush(VoxelBrushOp::AddSphere, Vec3::new(0.0, 0.4, 0.0), 0.5, [1.0; 3], false));
+            // Far more than a grid can hold: it ends at the grid's walls, on all six sides.
+            let (mut cut_off, _) = VoxelGrid::from_mesh(&Mesh::cube(1.0), 32).unwrap();
+            cut_off.meshing_mode = mode;
+            assert!(!cut_off.apply_brush(VoxelBrushOp::AddBox, Vec3::ZERO, 45.0, [1.0; 3], false));
+            for (name, grid) in [("ball on cube", ball_on_cube), ("cut off", cut_off)] {
+                let r = check_mesh(&grid.extract_mesh());
+                assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0 && r.components == 1, "{name} {mode:?}: {r:?}");
+            }
         }
     }
 
