@@ -538,10 +538,11 @@ impl Scene {
         let mut display = Scene::empty();
         display.objects = objects;
         // Comparisons show geometry only; selection tint would read as a material change.
+        // Leave mesh.version intact so the GPU cache stays warm across review frames
+        // (MeshCacheKey tracks has_selected_faces separately).
         for o in &mut display.objects {
             if !o.mesh.selected_faces.is_empty() {
                 o.mesh.selected_faces.clear();
-                o.mesh.bump_version();
             }
         }
         display.clip_plane = self.clip_plane;
