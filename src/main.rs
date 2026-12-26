@@ -425,8 +425,6 @@ impl ModelerApp {
                 self.scene.selection_volume = None;
             }
 
-            self.scene.selected_object = Some(hit.object_idx);
-
             let already_selected = self.scene.objects.get(hit.object_idx).map_or(false, |o| {
                 o.mesh.selected_faces.contains(&hit.local_hit.face_idx)
             });
@@ -442,6 +440,10 @@ impl ModelerApp {
             } else {
                 false
             };
+
+            if !subtract {
+                self.scene.selected_object = Some(hit.object_idx);
+            }
 
             let additive = multi_active && !subtract;
 
@@ -564,6 +566,17 @@ impl ModelerApp {
                     .transform_vector3(ln)
                     .normalize_or_zero();
                 self.scene.pending_anchor = Some((obj_id, wc, lc, wn));
+            } else if subtract {
+                // Deselecting the last face on this part must not leave `selected_object` or
+                // `pending_anchor` pinned to the deselected face.
+                if self.scene.selected_object == Some(hit.object_idx) {
+                    self.scene.selected_object = self
+                        .scene
+                        .objects
+                        .iter()
+                        .position(|o| !o.mesh.selected_faces.is_empty());
+                }
+                update_pending_anchor_from_selection(&mut self.scene);
             } else {
                 self.scene.pending_anchor = Some((
                     obj_id,
@@ -699,16 +712,29 @@ impl ModelerApp {
         }
     }
 
+    fn clear_transient_input(&mut self) {
+        self.modifiers = ModifiersState::empty();
+        self.left_mouse_down = false;
+        self.middle_mouse_down = false;
+        self.right_mouse_down = false;
+        self.box_drag_start = None;
+        self.ui_state.box_rect = None;
+        self.last_sculpt_local_hit = None;
+        self.hover_brush_world = None;
+        self.gizmo.end_drag();
+        self.update_hover_preview(None);
+    }
+
     fn handle_key_press(&mut self, code: KeyCode) {
         if code == KeyCode::F1 || (code == KeyCode::Slash && self.modifiers.shift_key()) {
             self.ui_state.show_shortcuts = !self.ui_state.show_shortcuts;
             return;
         }
-        // Escape closes the open dialog/overlay (handled by the UI) instead of clearing the selection.
-        if code == KeyCode::Escape && (self.ui_state.modal_open() || self.ui_state.show_shortcuts) {
+        // Modals and overlays keep keyboard input so viewport shortcuts never fire behind them.
+        if self.ui_state.modal_open() || self.ui_state.show_shortcuts {
             return;
         }
-        if code == KeyCode::Backquote && !self.modifiers.control_key() {
+        if code == KeyCode::Backquote && !self.modifiers.control_key() && !self.modifiers.alt_key() {
             self.set_fly(true);
             return;
         }
@@ -721,11 +747,15 @@ impl ModelerApp {
         if self.scene.preview_revision.is_some() {
             return;
         }
-        if code == KeyCode::KeyC && self.modifiers.control_key() && !self.modifiers.shift_key() {
+        if code == KeyCode::KeyC
+            && self.modifiers.control_key()
+            && !self.modifiers.shift_key()
+            && !self.modifiers.alt_key()
+        {
             self.toggle_box_select();
             return;
         }
-        if self.modifiers.control_key() || self.modifiers.super_key() {
+        if self.modifiers.control_key() || self.modifiers.super_key() || self.modifiers.alt_key() {
             return;
         }
         match code {
@@ -790,9 +820,10 @@ impl ModelerApp {
             KeyCode::KeyA => {
                 if let Some(obj) = self.scene.active_object_mut() {
                     obj.mesh.select_all(EditElementMode::Face);
+                    self.scene.selection_volume = None;
+                    update_pending_anchor_from_selection(&mut self.scene);
+                    self.persist();
                 }
-                update_pending_anchor_from_selection(&mut self.scene);
-                self.persist();
             }
             KeyCode::KeyC | KeyCode::Escape => {
                 self.scene.clear_all_selections();
@@ -810,6 +841,7 @@ impl ModelerApp {
                     }
                 }
                 if shrunk {
+                    self.scene.selection_volume = None;
                     update_pending_anchor_from_selection(&mut self.scene);
                     self.persist();
                 }
@@ -822,6 +854,7 @@ impl ModelerApp {
                     }
                 }
                 if grown {
+                    self.scene.selection_volume = None;
                     update_pending_anchor_from_selection(&mut self.scene);
                     self.persist();
                 }
@@ -1531,6 +1564,19 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     gpu.window.request_redraw();
                 }
             }
+            WindowEvent::Focused(false) => {
+                self.clear_transient_input();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hover_brush_world = None;
+                self.update_hover_preview(None);
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.process_pointer();
                 let Some(gpu) = &mut self.gpu else {
@@ -1793,6 +1839,7 @@ fn main() {
         let path = args
             .get(pos + 1)
             .map(String::as_str)
+            .filter(|a| !a.starts_with("--"))
             .unwrap_or(&default_path);
         let (scene, camera) = if let Some(source) = args
             .iter()
@@ -1919,6 +1966,66 @@ mod tests {
         app.flush_saves();
 
         assert_eq!(app.scene.project_name, "Saved");
+    }
+
+    #[test]
+    fn focus_loss_deselection_and_modal_shortcuts_behave_cleanly() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("A", Mesh::cube(1.0), [0.8; 3]);
+        scene.add_mesh_object("B", Mesh::cube(1.0), [0.5; 3]);
+        scene.objects[1].transform.translation = Vec3::new(3.0, 0.0, 0.0);
+        let mut app = ModelerApp::with_scene(scene);
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+
+        // 1. Window focus loss clears stuck modifiers, mouse buttons, and box drag state.
+        app.modifiers = ModifiersState::ALT | ModifiersState::SHIFT;
+        app.left_mouse_down = true;
+        app.middle_mouse_down = true;
+        app.box_drag_start = Some(Vec2::new(10.0, 10.0));
+        app.ui_state.box_rect = Some(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(20.0, 20.0)));
+        app.clear_transient_input();
+        assert!(app.modifiers.is_empty());
+        assert!(!app.left_mouse_down && !app.middle_mouse_down && !app.right_mouse_down);
+        assert!(app.box_drag_start.is_none() && app.ui_state.box_rect.is_none());
+
+        // 2. Subtracting the last face on A must not leave selected_object/pending_anchor on A.
+        app.scene.objects[0].mesh.selected_faces.insert(0);
+        app.scene.selected_object = Some(0);
+        app.ui_state.select_mode = SmartSelectMode::Face;
+        let hit = crate::scene::WorldRayHit {
+            object_idx: 0,
+            world_distance: 1.0,
+            world_point: Vec3::new(0.0, 0.5, 0.0),
+            world_normal: Vec3::Y,
+            local_hit: crate::mesh::RayHit {
+                distance: 1.0,
+                face_idx: 0,
+                point: Vec3::new(0.0, 0.5, 0.0),
+                normal: Vec3::Y,
+            },
+        };
+        app.apply_section_selection_at_hit(&hit, false, true);
+        assert_eq!(app.scene.selected_object, None);
+        assert!(app.scene.pending_anchor.is_none());
+
+        // 3. Modals and Alt-modified keys must not fire viewport shortcuts like C (clear selection).
+        app.scene.objects[0].mesh.selected_faces.insert(0);
+        app.scene.selected_object = Some(0);
+        app.ui_state.library.open = true;
+        app.handle_key_press(KeyCode::KeyC);
+        assert_eq!(app.scene.selected_object, Some(0));
+        assert!(app.scene.objects[0].mesh.selected_faces.contains(&0));
+        app.ui_state.library.open = false;
+
+        app.modifiers = ModifiersState::ALT;
+        app.handle_key_press(KeyCode::KeyC);
+        assert_eq!(app.scene.selected_object, Some(0));
+        app.modifiers = ModifiersState::empty();
+
+        // 4. KeyA / BracketRight clear dangling selection_volume.
+        app.scene.selection_volume = Some(crate::scene::SelectionVolume::new(Vec3::ZERO, Vec3::ONE));
+        app.handle_key_press(KeyCode::KeyA);
+        assert!(app.scene.selection_volume.is_none());
     }
 
     #[test]

@@ -305,7 +305,10 @@ impl Scene {
         self.next_revision_id = id + 1;
         // Bound retained history; unresolved work is never evicted.
         while self.revisions.len() >= MAX_REVISIONS {
-            self.revisions.remove(0);
+            let removed = self.revisions.remove(0);
+            if self.preview_revision.is_some_and(|(pid, _)| pid == removed.id) {
+                self.preview_revision = None;
+            }
         }
         let mut revision = Revision {
             id,
@@ -426,6 +429,7 @@ impl Scene {
                 }
             }
             self.clear_all_selections();
+            self.selection_volume = None;
             self.selected_object = None;
         }
         let revision = self.revisions.iter_mut().find(|r| r.id == id).unwrap();
@@ -530,11 +534,18 @@ impl Scene {
         if r.geometry_pruned {
             return None;
         }
-        let objects = if before {
+        let mut objects = if before {
             r.before_objects(&self.objects)
         } else {
             r.after_objects(&self.objects)
         };
+        // Follow live visibility toggles on parts that exist in the live scene so the eye icon
+        // and Isolate work consistently on both changed and unchanged parts during comparison.
+        for o in &mut objects {
+            if let Some(live) = self.objects.iter().find(|live| live.id == o.id) {
+                o.visible = live.visible;
+            }
+        }
         let mut display = Scene::empty();
         display.objects = objects;
         // Comparisons show geometry only; selection tint would read as a material change.
@@ -578,5 +589,49 @@ impl Scene {
             Some(view) => std::borrow::Cow::Owned(view),
             None => std::borrow::Cow::Borrowed(self),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Mesh;
+    use glam::Vec3;
+
+    #[test]
+    fn revision_view_follows_live_visibility_and_revert_clears_selection_volume() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Body", Mesh::cube(1.0), [0.8; 3]);
+        let rid = scene.begin_revision("Stretch".into(), None).unwrap();
+        scene.objects[0].transform.scale = Vec3::new(1.0, 2.0, 1.0);
+        scene.finish_revision(rid, "Stretched".into(), vec![]).unwrap();
+
+        // Hiding a changed part in the live scene must hide it in both Before and After views.
+        scene.objects[0].visible = false;
+        assert!(!scene.revision_view(rid, true).unwrap().objects[0].visible);
+        assert!(!scene.revision_view(rid, false).unwrap().objects[0].visible);
+        scene.objects[0].visible = true;
+        assert!(scene.revision_view(rid, true).unwrap().objects[0].visible);
+        assert!(scene.revision_view(rid, false).unwrap().objects[0].visible);
+
+        // Reverting a revision clears any active 3D selection volume.
+        scene.selection_volume = Some(crate::scene::SelectionVolume::new(Vec3::ZERO, Vec3::ONE));
+        scene.review_revision(rid, false).unwrap();
+        assert!(scene.selection_volume.is_none());
+
+        // Evicting a previewed revision at MAX_REVISIONS clears dangling preview_revision.
+        let mut first_id = None;
+        for i in 0..MAX_REVISIONS {
+            let id = scene.begin_revision(format!("R{i}"), None).unwrap();
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            scene.finish_revision(id, "ok".into(), vec![]).unwrap();
+            scene.review_revision(id, true).unwrap();
+        }
+        let oldest = scene.revisions[0].id;
+        scene.preview_revision = Some((oldest, true));
+        let _ = scene.begin_revision("Overflow".into(), None).unwrap();
+        assert!(scene.preview_revision.is_none());
     }
 }
