@@ -10,7 +10,6 @@ use crate::scene::{Scene, SceneObject};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -276,7 +275,14 @@ pub fn delete_section(root: &Path, section: &str, subsection: Option<&str>) -> R
         let occupied = fs::read_dir(dir)
             .map_err(|e| e.to_string())?
             .flatten()
-            .any(|e| !e.path().is_dir() || (subsection.is_some() || *dir != section_dir));
+            .any(|e| {
+                let p = e.path();
+                if subsection.is_none() && *dir == section_dir {
+                    !dirs.contains(&p)
+                } else {
+                    true
+                }
+            });
         if occupied {
             return Err("Only empty sections can be deleted; move or delete its assets first".into());
         }
@@ -491,7 +497,11 @@ pub fn move_asset(root: &Path, info: &AssetInfo, section: &str, subsection: &str
     }) {
         return Err(format!("'{section}/{subsection}/{name}' already exists"));
     }
-    let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
+    let from_dir = Path::new(&info.path).parent().unwrap_or(Path::new("."));
+    let case_only = from_dir == dir && info.name.eq_ignore_ascii_case(&name);
+    if !case_only {
+        let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
+    }
     move_files(info, &dir, "", &name)?;
     Ok(asset_info(&dir, &section, &subsection, &name))
 }
@@ -864,32 +874,29 @@ pub fn dispatch(
             ))
         }
         "library_export" => {
-            let directory = PathBuf::from(text("directory").ok_or("Missing 'directory' to export into")?);
+            let directory = PathBuf::from(crate::project::expand_home(
+                text("directory").ok_or("Missing 'directory' to export into")?,
+            ));
+            let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err("Scale must be a positive number".into());
+            }
             let options = ExportOptions {
                 target: ExportTarget::from_name(text("target").unwrap_or("godot"))?,
                 collision: crate::gltf::Collision::from_name(text("collision").unwrap_or("none"))?,
                 merge: args["merge"].as_bool(),
-                scale: args["scale"].as_f64().unwrap_or(1.0) as f32,
+                scale,
                 max_triangles: args["max_triangles"].as_u64().filter(|&b| b > 0).map(|b| b as usize),
                 bake_texture: crate::gltf::parse_bake_texture(args, None)?,
             };
             let assets: Vec<AssetInfo> = match (&args["assets"], text("asset")) {
-                (Value::Array(references), None) => {
-                    let by_reference: HashMap<_, _> = list(&root)
-                        .into_iter()
-                        .flat_map(|section| section.subsections)
-                        .flat_map(|subsection| subsection.assets)
-                        .map(|asset| (asset.reference(), asset))
-                        .collect();
-                    references
-                        .iter()
-                        .map(|reference| {
-                            let reference = reference.as_str().ok_or("Asset references must be strings")?;
-                            by_reference.get(reference).cloned()
-                                .ok_or_else(|| format!("No library asset named '{reference}'"))
-                        })
-                        .collect::<Result<_, _>>()?
-                }
+                (Value::Array(references), None) => references
+                    .iter()
+                    .map(|reference| {
+                        let reference = reference.as_str().ok_or("Asset references must be strings")?;
+                        find_asset(&root, reference)
+                    })
+                    .collect::<Result<_, _>>()?,
                 (Value::Null, Some(reference)) => vec![find_asset(&root, reference)?],
                 (Value::Null, None) => list(&root)
                     .into_iter()
@@ -1207,5 +1214,61 @@ mod tests {
         scene.clear_all_selections();
         scene.selected_object = None;
         assert!(parts_from_args(&scene, &json!({})).is_err());
+    }
+
+    #[test]
+    fn library_export_lookup_hidden_section_and_case_rename() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_lib_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let mut scene = chair_scene();
+        let (mut camera, mut history, mut ui) = (OrbitCamera::default(), UndoHistory::default(), crate::ui::UiState::default());
+        let mut run = |scene: &mut Scene, tool: &str, args: Value| {
+            crate::ipc::execute_ipc_command(
+                &IpcRequest { tool: tool.into(), args },
+                scene,
+                &mut camera,
+                &mut history,
+                &mut ui,
+                &mut ViewportShading::StudioLit,
+                &mut false,
+                &mut true,
+            )
+        };
+
+        // Save with a fake thumbnail and verify case-only rename keeps the thumbnail.
+        let saved = run(&mut scene, "library_save_asset", json!({
+            "name": "oak chair", "section": "Furniture", "subsection": "Seating", "group": "Chair", "thumbnail": false
+        }));
+        assert!(saved.ok, "{}", saved.message);
+        let thumb = Path::new(saved.data["path"].as_str().unwrap()).with_file_name("oak chair.png");
+        fs::write(&thumb, b"png").unwrap();
+        let renamed = run(&mut scene, "library_move_asset", json!({
+            "asset": "Furniture/Seating/oak chair", "name": "Oak Chair"
+        }));
+        assert!(renamed.ok, "{}", renamed.message);
+        assert!(Path::new(renamed.data["path"].as_str().unwrap()).with_file_name("Oak Chair.png").exists());
+
+        // library_export `assets` accepts case-insensitive references and short names, and rejects scale <= 0.
+        let out = root.join("exported");
+        assert!(!run(&mut scene, "library_export", json!({ "directory": out, "assets": ["Oak Chair"], "scale": 0 })).ok);
+        let exported = run(&mut scene, "library_export", json!({
+            "directory": out,
+            "assets": ["furniture/seating/oak chair"],
+        }));
+        assert!(exported.ok, "{}", exported.message);
+        let exported_short = run(&mut scene, "library_export", json!({
+            "directory": out.join("short"),
+            "assets": ["oak chair"],
+        }));
+        assert!(exported_short.ok, "{}", exported_short.message);
+
+        // A hidden directory inside a section prevents deleting sibling empty subsections.
+        create_section(&root, "Props", Some("EmptySub")).unwrap();
+        fs::create_dir_all(root.join("Props/.hidden")).unwrap();
+        assert!(delete_section(&root, "Props", None).is_err());
+        assert!(root.join("Props/EmptySub").is_dir(), "refused delete must leave sibling subsections intact");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

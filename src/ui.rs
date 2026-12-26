@@ -2924,29 +2924,7 @@ fn library_export_form(
 
 /// `~/game` -> `/home/me/game` (or `C:\Users\me\game` on Windows).
 fn expand_home(path: &str) -> String {
-    let path = path.trim();
-    let Some(rest) = path.strip_prefix('~') else {
-        return path.to_string();
-    };
-    let is_sep = rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
-    if !rest.is_empty() && !is_sep {
-        return path.to_string();
-    }
-    match crate::project::home_dir() {
-        Some(home) => {
-            let trimmed = if cfg!(windows) {
-                rest.trim_start_matches(['/', '\\'])
-            } else {
-                rest.trim_start_matches('/')
-            };
-            if trimmed.is_empty() {
-                home.to_string_lossy().into_owned()
-            } else {
-                home.join(trimmed).to_string_lossy().into_owned()
-            }
-        }
-        None => path.to_string(),
-    }
+    crate::project::expand_home(path)
 }
 
 fn library_asset_tip(ui: &mut egui::Ui, asset: &crate::library::AssetInfo) {

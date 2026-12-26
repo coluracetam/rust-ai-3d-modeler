@@ -1924,10 +1924,11 @@ fn dispatch(
         }
 
         "export_model" => {
-            let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
                 return IpcResponse::error("Missing 'path' argument for export_model");
             };
-            let path = Path::new(path_str);
+            let path_str = crate::project::expand_home(raw_path);
+            let path = Path::new(&path_str);
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -2029,10 +2030,11 @@ fn dispatch(
         }
 
         "import_model" => {
-            let Some(path_str) = args.get("path").and_then(|v| v.as_str()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
                 return IpcResponse::error("Missing 'path' argument for import_model");
             };
-            let path = Path::new(path_str);
+            let path_str = crate::project::expand_home(raw_path);
+            let path = Path::new(&path_str);
             let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
             if !(scale.is_finite() && scale > 0.0) {
                 return IpcResponse::error("Scale must be a positive number");
@@ -2089,7 +2091,7 @@ fn dispatch(
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(String::from)
+                .map(crate::project::expand_home)
                 .unwrap_or_else(|| {
                     std::env::temp_dir()
                         .join("spatial_studio.png")
@@ -2142,7 +2144,7 @@ fn dispatch(
             let path_str = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(String::from)
+                .map(crate::project::expand_home)
                 .unwrap_or_else(|| {
                     std::env::temp_dir()
                         .join("rust_modeler_viewport.png")

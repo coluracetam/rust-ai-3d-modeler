@@ -1229,7 +1229,7 @@ pub fn dispatch(
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .map(String::from)
+                .map(crate::project::expand_home)
                 .unwrap_or_else(|| {
                     std::env::temp_dir()
                         .join("rust_modeler_views.png")
@@ -1389,7 +1389,8 @@ pub fn dispatch(
 
             // What it shows: a PNG file, or text drawn to fit the rectangle.
             let image = if let Some(path) = args["image_path"].as_str() {
-                tri!(TextureImage::load(Path::new(path)))
+                let expanded = crate::project::expand_home(path);
+                tri!(TextureImage::load(Path::new(&expanded)))
             } else if let Some(text) = args["text"].as_str() {
                 let resolution = usize_arg(args, "resolution", 512).clamp(32, crate::texture::MAX_IMAGE_SIDE as usize) as f32;
                 let (px_w, px_h) = if width >= height {
