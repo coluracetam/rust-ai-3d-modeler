@@ -491,14 +491,15 @@ pub fn move_asset(root: &Path, info: &AssetInfo, section: &str, subsection: &str
         return Ok(info.clone());
     }
     let folded_name = name.to_lowercase();
-    if target.exists() || asset_names(&dir).iter().any(|existing| {
+    // Windows and macOS find the asset itself under its new name when only the capitals change.
+    let from_dir = Path::new(&info.path).parent().unwrap_or(Path::new("."));
+    let case_only = from_dir == dir && info.name.to_lowercase() == folded_name;
+    if (!case_only && target.exists()) || asset_names(&dir).iter().any(|existing| {
         existing.to_lowercase() == folded_name
             && dir.join(format!("{existing}{ASSET_EXT}")) != Path::new(&info.path)
     }) {
         return Err(format!("'{section}/{subsection}/{name}' already exists"));
     }
-    let from_dir = Path::new(&info.path).parent().unwrap_or(Path::new("."));
-    let case_only = from_dir == dir && info.name.eq_ignore_ascii_case(&name);
     if !case_only {
         let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
     }
