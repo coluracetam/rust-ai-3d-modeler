@@ -207,6 +207,144 @@ pub fn mirrored(mesh: &Mesh, axis: usize) -> Mesh {
     join_copies(mesh, &[Mat4::from_scale(scale)])
 }
 
+/// What `add_mirrored_half` did.
+#[derive(Debug, PartialEq)]
+pub struct MirroredHalf {
+    /// Faces the reflection added. None when the part was symmetric already.
+    pub added: usize,
+    /// Faces of the part that reach across the plane and so run through their own reflection.
+    pub crossing: usize,
+    /// Edges that more than two faces share now, and did not before.
+    pub crowded: usize,
+}
+
+/// Adds the reflection of `mesh` across the local plane through the origin normal to `axis`, as
+/// one surface where the two halves meet:
+/// - the wall that closes a half at the plane is left out, or it would stay inside the result twice
+/// - faces that are their own reflection, or have it already, are not doubled
+///
+/// Keeps the selected faces selected.
+pub fn add_mirrored_half(mesh: &mut Mesh, axis: usize) -> MirroredHalf {
+    let mut reflection = Vec3::ONE;
+    reflection[axis] = -1.0;
+    // Points this close are the same one. Far finer than what `check_mesh` tells apart, which would
+    // lose small details, and what lies close to the plane where a ball rests on it.
+    let (min, max) = mesh.bounds();
+    let same = ((max - min).max_element() * 1e-5).max(min.abs().max(max.abs()).max_element() * 2.5e-6);
+    let on_plane = |v: usize| mesh.positions[v][axis].abs() <= same;
+
+    // One number per place. A point close to the side of its cell is looked for next door too:
+    // the two halves of a symmetric part can be a rounding error apart.
+    let mut places = HashMap::new();
+    let mut place = |p: Vec3| -> u32 {
+        let cell = |shift: Vec3| (p / same + shift).round().as_ivec3();
+        let near = |i: usize| {
+            let side = |bit: usize| if i >> bit & 1 == 0 { 0.05 } else { -0.05 };
+            cell(Vec3::new(side(0), side(1), side(2)))
+        };
+        let next = places.len() as u32;
+        let known = (0..8).find_map(|i| places.get(&near(i)).copied());
+        known.unwrap_or_else(|| *places.entry(cell(Vec3::ZERO)).or_insert(next))
+    };
+    let here: Vec<u32> = mesh.positions.iter().map(|&p| place(p)).collect();
+    let there: Vec<u32> = mesh.positions.iter().map(|&p| place(p * reflection)).collect();
+
+    let walls = walls_on_plane(mesh, &here, &on_plane);
+    // A face as the places around it, from the lowest one on, so that equal faces compare equal.
+    let ring = |places: &mut dyn Iterator<Item = u32>| {
+        let mut ring: Vec<u32> = places.collect();
+        let first = (0..ring.len()).min_by_key(|&i| ring[i]).unwrap_or(0);
+        ring.rotate_left(first);
+        ring
+    };
+    let present: HashSet<Vec<u32>> =
+        mesh.faces.iter().map(|f| ring(&mut f.iter().map(|&v| here[v]))).collect();
+
+    let mut result = MirroredHalf { added: 0, crossing: 0, crowded: 0 };
+    // How many faces use each edge: walls, the other faces of the part, and their reflections.
+    let mut users: HashMap<(u32, u32), [u32; 3]> = HashMap::with_capacity(mesh.faces.len() * 4);
+    let mut count = |places: &[u32], face: &[usize], kind: usize| {
+        for edge in edges(places, face) {
+            users.entry(edge).or_default()[kind] += 1;
+        }
+    };
+    let base = mesh.positions.len();
+    let mut faces = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut copies = Vec::with_capacity(mesh.faces.len());
+    let mut selected = HashSet::new();
+    for (i, face) in mesh.faces.iter().enumerate() {
+        if walls.contains(&i) {
+            count(&here, face, 0);
+            continue;
+        }
+        count(&here, face, 1);
+        if mesh.selected_faces.contains(&i) {
+            selected.insert(faces.len());
+        }
+        faces.push(face.clone());
+        if present.contains(&ring(&mut face.iter().rev().map(|&v| there[v]))) {
+            continue;
+        }
+        count(&there, face, 2);
+        copies.push(face.iter().rev().map(|&v| v + base).collect::<Vec<_>>());
+        let side = |sign: f32| face.iter().any(|&v| mesh.positions[v][axis] * sign > same);
+        result.crossing += usize::from(side(1.0) && side(-1.0));
+    }
+    result.added = copies.len();
+    result.crowded = users.values().filter(|[wall, own, new]| wall + own <= 2 && *new <= 2 && own + new > 2).count();
+    if copies.is_empty() && walls.is_empty() {
+        return result;
+    }
+    faces.extend(copies);
+
+    // The two halves meet at exactly the same points.
+    let mut positions = mesh.positions.to_vec();
+    positions.iter_mut().filter(|p| p[axis].abs() <= same).for_each(|p| p[axis] = 0.0);
+    positions.extend_from_within(..);
+    positions[base..].iter_mut().for_each(|p| *p *= reflection);
+    let mut colors = mesh.colors.to_vec();
+    colors.resize(base, [1.0; 3]);
+    colors.extend_from_within(..);
+    *mesh = mesh_from_parts(positions, colors, faces);
+    mesh.compact_unused_vertices();
+    mesh.selected_faces = selected;
+    result
+}
+
+/// The edges of a face as pairs of places, the lower one first, without those too short to have two.
+fn edges<'a>(places: &'a [u32], face: &'a [usize]) -> impl Iterator<Item = (u32, u32)> + 'a {
+    (0..face.len()).map(move |i| {
+        let (a, b) = (places[face[i]], places[face[(i + 1) % face.len()]]);
+        (a.min(b), a.max(b))
+    }).filter(|(a, b)| a != b)
+}
+
+/// The faces in the mirror plane that close a half there. A sheet that lies in the plane and ends
+/// there closes nothing, so a face with a free edge is not one, nor are its neighbours in the plane.
+fn walls_on_plane(mesh: &Mesh, places: &[u32], on_plane: &dyn Fn(usize) -> bool) -> HashSet<usize> {
+    let edges = |f: usize| edges(places, &mesh.faces[f]);
+    let mut walls: HashSet<usize> =
+        (0..mesh.faces.len()).filter(|&f| mesh.faces[f].iter().all(|&v| on_plane(v))).collect();
+    if walls.is_empty() {
+        return walls;
+    }
+    let mut users: HashMap<(u32, u32), Vec<usize>> = walls.iter().flat_map(|&f| edges(f)).map(|e| (e, Vec::new())).collect();
+    for f in 0..mesh.faces.len() {
+        for e in edges(f) {
+            if let Some(faces) = users.get_mut(&e) {
+                faces.push(f);
+            }
+        }
+    }
+    let mut open: Vec<usize> = walls.iter().copied().filter(|&f| edges(f).any(|e| users[&e].len() < 2)).collect();
+    while let Some(f) = open.pop() {
+        if walls.remove(&f) {
+            open.extend(edges(f).flat_map(|e| &users[&e]).copied().filter(|n| walls.contains(n)));
+        }
+    }
+    walls
+}
+
 /// Append `other` (already in this mesh's space) to `mesh`.
 pub fn append(mesh: &mut Mesh, other: &Mesh) {
     join(mesh, other);
@@ -1797,6 +1935,81 @@ mod tests {
         assert!((signed_volume(&spike) - 0.04 / 3.0).abs() < 1e-5);
         let still = super::sweep(&[Vec3::ONE; 3], &square, false, true, 0.0, 1.0, [1.0; 3]);
         assert!(still.unwrap_err().contains("2 different points"));
+    }
+
+    #[test]
+    fn a_mirrored_half_becomes_one_closed_part() {
+        for axis in 0..3 {
+            let moved = |mesh: &Mesh, by: f32| {
+                let mut offset = Vec3::ZERO;
+                offset[axis] = by;
+                transformed(mesh, Mat4::from_translation(offset))
+            };
+            // A half that is closed at the mirror plane, with every face selected in turn.
+            for f in 0..6 {
+                let mut half = moved(&Mesh::cube(1.0), 0.5);
+                let (center, is_wall) = (half.face_center(f), half.face_center(f)[axis].abs() < 1e-6);
+                half.selected_faces.insert(f);
+                assert_eq!(add_mirrored_half(&mut half, axis), MirroredHalf { added: 5, crossing: 0, crowded: 0 });
+                assert!(closed(&half) && crate::modeling_ops::check_mesh(&half).components == 1);
+                assert!((signed_volume(&half) - 2.0).abs() < 1e-5);
+                let kept: Vec<Vec3> = half.selected_faces.iter().map(|&f| half.face_center(f)).collect();
+                assert_eq!(kept, if is_wall { vec![] } else { vec![center] });
+            }
+            // The same with a ball cut in half, whose wall has many corners.
+            let ball = Mesh::sphere(1.0, 16, 24);
+            let half = boolean(&ball, Mat4::IDENTITY, &moved(&Mesh::cube(4.0), -2.0), Mat4::IDENTITY, BooleanOp::Subtract, [1.0; 3]).unwrap();
+            let mut whole = half.clone();
+            let result = add_mirrored_half(&mut whole, axis);
+            assert!(closed(&whole) && (result.crossing, result.crowded) == (0, 0), "{result:?} {:?}", crate::modeling_ops::check_mesh(&whole));
+            assert!((signed_volume(&whole) - 2.0 * signed_volume(&half)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn mirroring_does_not_double_what_is_symmetric() {
+        for mesh in [Mesh::cube(1.0), Mesh::sphere(0.7, 16, 24), Mesh::cylinder(0.3, 1.0, 12), Mesh::torus(0.5, 0.2, 24, 12)] {
+            for axis in 0..3 {
+                let mut same = mesh.clone();
+                assert_eq!(add_mirrored_half(&mut same, axis), MirroredHalf { added: 0, crossing: 0, crowded: 0 });
+                assert_eq!((&same.positions, &same.faces), (&mesh.positions, &mesh.faces));
+            }
+        }
+        // Only the handle is new.
+        let mut mug = Mesh::cylinder(0.3, 1.0, 12);
+        let sides = mug.faces.len();
+        append(&mut mug, &transformed(&Mesh::cube(0.2), Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0))));
+        assert_eq!(add_mirrored_half(&mut mug, 0), MirroredHalf { added: 6, crossing: 0, crowded: 0 });
+        assert!(closed(&mug) && mug.faces.len() == sides + 12 && crate::modeling_ops::check_mesh(&mug).components == 3);
+    }
+
+    #[test]
+    fn mirroring_keeps_sheets_and_counts_faces_that_cross() {
+        // An angled sheet: one side lies in the mirror plane but closes nothing there.
+        let corners = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
+        let mut sheet = Mesh::new(corners.map(Vec3::from_array).to_vec(), vec![vec![0, 1, 2, 3], vec![0, 3, 5, 4]]);
+        // Its fold is the one edge that all four faces share now.
+        assert_eq!(add_mirrored_half(&mut sheet, 0), MirroredHalf { added: 2, crossing: 0, crowded: 1 });
+        assert_eq!(sheet.faces.len(), 4);
+        // A cube that is not in the middle: four of its sides run through their reflections.
+        let mut cube = transformed(&Mesh::cube(1.0), Mat4::from_translation(Vec3::new(0.25, 0.0, 0.0)));
+        assert_eq!(add_mirrored_half(&mut cube, 0), MirroredHalf { added: 6, crossing: 4, crowded: 0 });
+        // A ball with details finer than `check_mesh` tells apart loses none of them, not even
+        // where it rests on the plane.
+        let ball = Mesh::sphere(1.0, 300, 100);
+        for (height, added) in [(2.0, ball.faces.len()), (1.0, ball.faces.len()), (0.0, 0)] {
+            let mut balls = transformed(&ball, Mat4::from_translation(Vec3::new(0.0, height, 0.0)));
+            assert_eq!(add_mirrored_half(&mut balls, 1), MirroredHalf { added, crossing: 0, crowded: 0 });
+            assert_eq!(balls.faces.len(), ball.faces.len() + added);
+        }
+        // Triangles that meet at the plane do not cross it, but these are split differently on
+        // each side, so both halves cover the same square.
+        let corners = [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0]];
+        let split = vec![vec![0, 3, 1], vec![1, 3, 4], vec![1, 4, 2], vec![2, 4, 5]];
+        let same = vec![vec![0, 3, 1], vec![1, 3, 4], vec![1, 5, 2], vec![1, 4, 5]];
+        let result = |faces| add_mirrored_half(&mut Mesh::new(corners.map(Vec3::from_array).to_vec(), faces), 0);
+        assert!(result(split).crowded > 0);
+        assert_eq!(result(same), MirroredHalf { added: 0, crossing: 0, crowded: 0 });
     }
 
     #[test]

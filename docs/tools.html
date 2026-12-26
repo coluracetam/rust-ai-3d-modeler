@@ -531,7 +531,7 @@
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="mirror_object"><code>mirror_object</code></h3>
-<p>Mirror a part across the plane through its local origin normal to <code>axis</code>. merge=true (default) adds the reflected half to the same mesh (build half a symmetric part, then mirror); merge=false creates a separate mirrored part.</p>
+<p>Mirror a part across the plane through its local origin normal to <code>axis</code>. merge=true (default) adds the reflected half to the same mesh (build half a symmetric part, then mirror; the wall between the halves is removed and faces that are symmetric already are not doubled); merge=false creates a separate mirrored part.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>

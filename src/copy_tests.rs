@@ -54,6 +54,23 @@ fn labels_follow_mirrored_parts() {
 }
 
 #[test]
+fn mirroring_says_when_the_halves_do_not_fit() {
+    let mirror = |at: f32| {
+        let mut e = Editor::new();
+        let id = e.scene.objects[0].id;
+        ok(&mut e, "edit_mesh", json!({"object_id": id, "operation": "select_all"}));
+        ok(&mut e, "edit_mesh", json!({"object_id": id, "operation": "translate_selected", "delta": [0, at, 0]}));
+        ok(&mut e, "mirror_object", json!({"object_id": id, "axis": "y"}))
+    };
+    // The cube is 2 m wide: in the middle, standing on the plane, and part of the way through it.
+    let (centred, standing, sunk) = (mirror(0.0), mirror(1.0), mirror(0.5));
+    assert_eq!((&centred["faces"], &standing["faces"], &sunk["faces"]), (&json!(6), &json!(10), &json!(12)));
+    assert!(centred["warnings"][0].as_str().unwrap().contains("already symmetric across local Y = 0"));
+    assert_eq!(standing["warnings"], json!([]));
+    assert!(sunk["warnings"][0].as_str().unwrap().contains("4 faces reach across local Y = 0"));
+}
+
+#[test]
 fn labels_stay_on_scattered_and_joined_parts() {
     let (mut e, id) = labelled();
     ok(&mut e, "transform_object", json!({"object_id": id, "scale": [0.2, 0.4, -0.3], "rotation_deg": [0, 40, 0]}));
