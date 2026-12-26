@@ -974,29 +974,41 @@ fn launch_gui_if_needed() -> IpcResponse {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    match cmd.spawn()
+    #[cfg(unix)]
     {
-        Ok(child) => {
-            let pid = child.id();
-            // Wait briefly for the GUI window to initialize its IPC socket
-            for _ in 0..25 {
-                std::thread::sleep(Duration::from_millis(100));
-                if let Some(resp) = send_to_live_gui(&ping_req) {
-                    return IpcResponse::success(
-                        format!(
-                            "Launched 3D Modeler GUI window (PID {pid}) and connected live IPC."
-                        ),
-                        resp.data,
-                    );
-                }
-            }
-            IpcResponse::success(
-                format!("Spawned 3D Modeler GUI process (PID {pid})."),
-                json!({ "pid": pid }),
-            )
-        }
-        Err(e) => IpcResponse::error(format!("Failed to spawn GUI process: {e}")),
+        use std::os::unix::process::CommandExt;
+        // A group of its own: Ctrl+C in the agent's terminal must not close the window as well.
+        cmd.process_group(0);
     }
+    start_window(cmd, || send_to_live_gui(&ping_req))
+}
+
+/// Starts the window and waits a little for it to answer.
+fn start_window(mut cmd: Command, ping: impl Fn() -> Option<IpcResponse>) -> IpcResponse {
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return IpcResponse::error(format!("Failed to spawn GUI process: {e}")),
+    };
+    let pid = child.id();
+    let mut response = None;
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(live) = ping() {
+            let message = format!("Launched 3D Modeler GUI window (PID {pid}) and connected live IPC.");
+            response = Some(IpcResponse::success(message, live.data));
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return IpcResponse::error(format!(
+                "The window closed again right away ({status}). It needs a display and a graphics driver. The modelling tools also work without it"
+            ));
+        }
+    }
+    // Collect it when it closes, or it stays in the process list for as long as this server runs.
+    std::thread::spawn(move || child.wait());
+    response.unwrap_or_else(|| {
+        IpcResponse::success(format!("Spawned 3D Modeler GUI process (PID {pid})."), json!({ "pid": pid }))
+    })
 }
 
 /// Serialize headless read/modify/write transactions across CLI and MCP processes.
@@ -1472,5 +1484,16 @@ mod tests {
             let frames = (framed(1) + &framed(2)).into_bytes();
             assert_eq!(ids([&unusable[..], &frames].concat()), [1, 2], "frames after {text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_that_closes_right_away_is_not_reported_as_open() {
+        let failed = start_window(Command::new("false"), || None);
+        assert!(!failed.ok && failed.message.contains("right away"), "{}", failed.message);
+        let mut stays = Command::new("sleep");
+        stays.arg("1");
+        let answered = start_window(stays, || Some(IpcResponse::success("", json!({ "scene": 1 }))));
+        assert!(answered.ok && answered.data["scene"] == 1, "{}", answered.message);
     }
 }
