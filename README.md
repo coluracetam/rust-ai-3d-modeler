@@ -1,15 +1,17 @@
 # 🤖 Rust AI 3D Modeler & Spatial Review Studio (`rust_modeler`)
 
+### 📖 [Read the Spatial Studio manual](https://coluracetam.github.io/rust-ai-3d-modeler/)
+
+Everything the app does, step by step and with clips: installing it, connecting your agent, selecting, commenting, reviewing, the asset library, projects and export. It also lists [every button and field](https://coluracetam.github.io/rust-ai-3d-modeler/controls.html) and [every agent tool](https://coluracetam.github.io/rust-ai-3d-modeler/tools.html).
+
+---
+
 An **AI-driven 3D Modeling, Voxel Sculpting & Spatial Review Studio** written in Rust (`wgpu` + `egui` + `winit`), featuring a built-in **Model Context Protocol (MCP) server** (`rust_modeler --mcp`) and an interactive **Smart Section Selection & Spatial Commenting GUI**.
 
 Instead of forcing users to manually extrude vertices or wrestle with complex 3D gizmos, **Rust AI 3D Studio** implements an **AI-Agent-Driven 3D Workflow**:
 1. **The AI Agent builds, sculpts, textures, and renders the 3D model** via MCP tools (`add_primitive`, `add_lathe`, `add_sweep`, `boolean`, `mirror_object`, `array_object`, `edit_mesh` incl. `bevel`, `sculpt_stroke`, `voxel_brush`, `voxel_remesh`, `set_material`, `capture_viewport`, `import_model`, `export_model`).
 2. **The User inspects the 3D scene in the live GUI**, selects one or more **connected parts**, **crease-bounded surfaces**, **whole layers**, **painted regions** or **boxed areas**—even across multiple objects at once—and writes **Spatial 3D Comments** (or **Scene comments**), optionally with reference images. By default, the user saves drafts and sends them individually or together.
 3. **Any AI Agent (Claude Code, OpenAI Codex, Google Antigravity, Cursor)** waits with `wait_for_feedback`, activates the user's exact 3D face selections via `select_comment_region`, applies the requested changes inside a revision, verifies them with `capture_viewport` / `capture_studio`, and submits the revision with `finish_revision`. The user compares (including a draggable before/after split), accepts, or requests changes—which reopens the comment and wakes the agent again.
-
-> [!NOTE]
-> **New here? Read the [Spatial Studio guide](https://coluracetam.github.io/rust-ai-3d-modeler/).** It explains the whole app step by step, with a clip for almost everything: installing it, connecting your agent, selecting, commenting, reviewing, the asset library, projects and export.
-
 
 ## How to select and comment
 

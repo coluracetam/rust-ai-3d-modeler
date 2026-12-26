@@ -109,7 +109,7 @@
     if (small.matches && e.target.closest("a")) toc.open = false;
   });
 
-  const links = [...toc.querySelectorAll("a")];
+  const links = [...toc.querySelectorAll('a[href^="#"]')];
   const sections = links.map((a) => document.querySelector(a.getAttribute("href")));
   let current;
   const spy = () => {

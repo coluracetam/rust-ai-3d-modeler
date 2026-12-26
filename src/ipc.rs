@@ -481,6 +481,11 @@ fn dispatch(
                 Ok(p) => p,
                 Err(e) => return IpcResponse::error(e),
             };
+            // The projects folder is only made when the first project goes there.
+            let projects = crate::project::projects_dir();
+            if Path::new(&path).parent() == Some(&projects) {
+                let _ = std::fs::create_dir_all(&projects);
+            }
             let old_path = scene.project_path.clone();
             scene.project_path = Some(path.clone());
             match crate::project::save(Path::new(&path), scene, camera) {

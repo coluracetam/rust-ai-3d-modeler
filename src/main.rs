@@ -12,6 +12,8 @@ mod copy_tests;
 pub mod camera;
 pub mod gizmo;
 pub mod gltf;
+#[cfg(test)]
+mod guide;
 pub mod history;
 pub mod io;
 pub mod ipc;
