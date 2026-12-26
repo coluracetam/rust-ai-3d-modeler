@@ -1147,12 +1147,8 @@ pub fn dispatch(
             let mut ids = Vec::new();
             let mut warnings = Vec::new();
             if bool_arg(args, "merge", true) {
-                let mut merged = Mesh::default();
-                for m in &transforms {
-                    crate::modeling::join(&mut merged, &crate::modeling::transformed(&template.mesh, *m * base));
-                }
-                merged.recalculate_normals();
-                merged.bump_version();
+                let placed: Vec<Mat4> = transforms.iter().map(|m| *m * base).collect();
+                let merged = crate::modeling::join_copies(&template.mesh, &placed);
                 let mut obj = template.clone();
                 obj.id = scene.alloc_id();
                 obj.name = name.clone();
