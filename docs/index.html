@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spatial Studio guide</title>
+<title>Spatial Studio manual</title>
 <meta name="description" content="How to use Spatial Studio: point at a 3D model, say what should change, and review what your AI agent built.">
-<meta property="og:title" content="Spatial Studio guide">
+<meta property="og:title" content="Spatial Studio manual">
 <meta property="og:description" content="Point at a 3D model, say what should change, and review what your AI agent built.">
 <meta property="og:image" content="https://coluracetam.github.io/rust-ai-3d-modeler/guide/media/tour.webp">
 <meta name="color-scheme" content="light dark">
@@ -15,17 +15,22 @@
 <script src="guide/site.js" defer></script>
 </head>
 <body>
-<a class="skip" href="#content">Skip to the guide</a>
+<a class="skip" href="#content">Skip to the manual</a>
 <header class="top">
   <a class="brand" href="#content"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
-  <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+  <nav aria-label="Pages">
+    <a href="./" aria-current="page">Guide</a>
+    <a href="controls.html">Every control</a>
+    <a href="tools.html">Agent tools</a>
+    <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+  </nav>
 </header>
 
 <section class="hero">
   <div class="hero-text">
     <h1>Point at it, say what should change, and let your agent build it</h1>
     <p>Spatial Studio is a 3D app for working with an AI agent such as Claude Code or Codex. You mark a place in the model and write a comment. The agent does the modelling. You compare before and after, then accept the result or ask for changes.</p>
-    <p class="go"><a class="button" href="#install">Install it</a> <a href="#window">Learn the window</a></p>
+    <p class="go"><a class="button" href="#install">Install it</a> <a href="#window">Learn the window</a> <a href="controls.html">Look up a button</a></p>
   </div>
 <figure class="clip">
   <video src="guide/media/comment-workflow.mp4" poster="guide/media/comment-workflow.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="The whole loop: marking a spot on a table with a 3D box, asking for a vase with three tulips, watching the agent build it, comparing before and after, and accepting"></video>
@@ -63,6 +68,7 @@
     <p>Go further</p>
     <ul>
       <li><a href="#parts">Parts and saved views</a></li>
+      <li><a href="#undo">Undo and messages</a></li>
       <li><a href="#inspect">Look inside and measure</a></li>
       <li><a href="#library">Asset library</a></li>
       <li><a href="#projects">Projects and saving</a></li>
@@ -72,7 +78,10 @@
     <p>Look up</p>
     <ul>
       <li><a href="#keys">Keys and commands</a></li>
+      <li><a href="#files">Files and options</a></li>
       <li><a href="#trouble">When something is wrong</a></li>
+      <li><a href="controls.html">Every button and field</a></li>
+      <li><a href="tools.html">Every agent tool</a></li>
     </ul>
   </nav>
 </details>
@@ -83,9 +92,9 @@
 <h2>Install and start</h2>
 <p>You build the app yourself, which takes a few commands. You need:</p>
 <ul>
-  <li><b>Linux or macOS.</b> It does not build on Windows, because the window and the agent talk over a Unix socket.</li>
+  <li><b>Linux, macOS, or Windows.</b></li>
   <li><b>A current Rust.</b> Get it from <a href="https://rustup.rs">rustup.rs</a>, or run <code>rustup update stable</code> if you have it.</li>
-  <li><b>A graphics driver</b> with Vulkan (Linux) or Metal (macOS).</li>
+  <li><b>A graphics driver</b> with Vulkan (Linux), Metal (macOS), or DirectX 12 / Vulkan (Windows).</li>
 </ul>
 <pre><code>git clone https://github.com/coluracetam/rust-ai-3d-modeler
 cd rust-ai-3d-modeler
@@ -102,10 +111,13 @@ cargo run</code></pre>
 <h3>Claude Code</h3>
 <p>If you start Claude Code inside the project folder, it finds the app by itself and asks whether you want to use it. To have it in every folder, run this once:</p>
 <pre><code>claude mcp add --scope user rust-modeler -- sh "/path/to/rust-ai-3d-modeler/scripts/mcp.sh"</code></pre>
+<p>On Windows (PowerShell or Command Prompt):</p>
+<pre><code>claude mcp add --scope user rust-modeler -- "C:\path\to\rust-ai-3d-modeler\scripts\mcp.cmd"</code></pre>
+<p>Inside the project folder, leave out <code>--scope user</code> there. The project's own setting needs <code>sh</code>, and this one then comes before it.</p>
 <p>Type <code>/mcp</code> in Claude Code to check that <b>rust-modeler</b> is connected.</p>
 
 <h3>Codex</h3>
-<p>Add this to <code>~/.codex/config.toml</code>. The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
+<p>Add this to <code>~/.codex/config.toml</code> (on Windows, point <code>command</code> to <code>C:\path\to\rust-ai-3d-modeler\target\debug\rust_modeler.exe</code>). The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
 <pre><code>[mcp_servers.rust-modeler]
 command = "/path/to/rust-ai-3d-modeler/target/debug/rust_modeler"
 args = ["--mcp"]
@@ -122,7 +134,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     }
   }
 }</code></pre>
-<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>. Change the path in its <code>mcp_config.json</code> to your own folder first.</p>
+<p>On Windows, use <code>"command": "C:\\path\\to\\rust-ai-3d-modeler\\scripts\\mcp.cmd"</code> with <code>"args": []</code> (or point <code>command</code> directly to <code>rust_modeler.exe</code> with <code>"args": ["--mcp"]</code>).</p>
+<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself. On Windows, first set <code>command</code> in its <code>mcp_config.json</code> to the full path of <code>scripts\mcp.cmd</code>, and <code>args</code> to <code>[]</code>.</p>
 
 <h3>Check that it works</h3>
 <p>Ask your agent:</p>
@@ -155,7 +168,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="window">
 <h2>The window</h2>
-<p>The model is in the middle, its parts are on the left, and your talk with the agent is on the right.</p>
+<p>The model is in the middle, its parts are on the left, and your talk with the agent is on the right. Drag the edge of a side panel to make it wider.</p>
 <figure class="tour">
   <div>
     <img src="guide/media/tour.webp" width="1420" height="860" loading="lazy" alt="The Spatial Studio window with a small living room, the list of parts on the left and two comments on the right">
@@ -187,6 +200,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li id="w11"><b>Feedback.</b> Your comments, and the revisions the agent made for them.</li>
   <li id="w12"><b>Status.</b> The agent, unsent comments, the last action and the size of the scene.</li>
 </ol>
+<p>Hover over any button to read what it does and which key it has. <a href="controls.html">Every button and field</a> is explained on a page of its own.</p>
 </section>
 
 <section id="move">
@@ -208,8 +222,10 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td>Slide the view</td><td>Drag with the right button, or hold <kbd>Shift</kbd> and drag with the middle one</td></tr>
 <tr><td>Zoom</td><td>Scroll</td></tr>
 <tr><td>Move to the selection</td><td><kbd>F</kbd>. With nothing selected it shows everything</td></tr>
-<tr><td>Look from the front, right or top</td><td>Click an axis, or open the <b>Persp</b> menu at the top right</td></tr>
-<tr><td>Turn off perspective</td><td><b>Persp</b> menu, <b>Orthographic</b></td></tr>
+<tr><td>Look from the front, right or top</td><td>Click <b>Z</b>, <b>X</b> or <b>Y</b> on the axes at the bottom right, or open the <b>Persp</b> menu at the top right</td></tr>
+<tr><td>Look from the back, left or below</td><td>Click the small dot without a letter on the other end of that axis</td></tr>
+<tr><td>Show everything</td><td><b>Persp</b> menu, <b>Frame all</b></td></tr>
+<tr><td>Turn off perspective</td><td><b>Persp</b> menu, <b>Orthographic</b>. The menu is then called <b>Ortho</b></td></tr>
 </tbody></table></div>
 
 <h3>Fly through large scenes</h3>
@@ -231,9 +247,10 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></td><td>Move. The arrow keys work too</td></tr>
 <tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Down and up. <kbd>Space</kbd> also goes up</td></tr>
 <tr><td><kbd>Shift</kbd> / <kbd>Ctrl</kbd></td><td>Faster and slower while you hold it</td></tr>
-<tr><td>Scroll</td><td>Sets the normal speed</td></tr>
+<tr><td>Scroll</td><td>Sets the normal speed. The line at the bottom shows it</td></tr>
 <tr><td>Click</td><td>Selects what is under the crosshair, with the tool you picked</td></tr>
-<tr><td><kbd>Esc</kbd> or right-click</td><td>Leaves. The view then turns around what you were looking at</td></tr>
+<tr><td><kbd>F</kbd></td><td>Jumps to the selection</td></tr>
+<tr><td><kbd>Esc</kbd> or right-click</td><td>Leaves. The view then turns around what you were looking at. Fly mode also ends when you switch to another program</td></tr>
 </tbody></table></div>
 </section>
 
@@ -260,7 +277,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td>Place it</td><td>Press <kbd>6</kbd> and click a surface. The box centres on that spot, so half of it starts inside the surface</td></tr>
 <tr><td>Move it</td><td>Drag the purple dot in the middle. It follows the mouse across your view, so look from the side to lift it and from above to slide it</td></tr>
 <tr><td>Resize one side</td><td>Drag a coloured dot: red for width (X), green for height (Y), blue for depth (Z). The opposite side stays put</td></tr>
-<tr><td>Set an exact size</td><td>Click <b>X</b>, <b>Y</b> or <b>Z</b> at the top of the view and type, or drag the number sideways</td></tr>
+<tr><td>Set an exact size</td><td>Click <b>X</b>, <b>Y</b> or <b>Z</b> at the top of the view and type, or drag the number sideways. It uses the unit from the project menu, and a side is at least 1 cm</td></tr>
 <tr><td>Name it</td><td>Fill in <b>Name this region</b>. The agent sees the name</td></tr>
 <tr><td>Remove it</td><td>Click the bin next to the name, or press <kbd>Esc</kbd></td></tr>
 </tbody></table></div>
@@ -306,17 +323,19 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </div>
 
 <h3>Add, remove and adjust</h3>
-<p><b>Add</b> is on when you start, so each click adds to the selection, also across different objects. With it off, a click starts over and <kbd>Shift</kbd>+click adds.</p>
+<p><b>Add</b> is on when you start, so each click adds to the selection, also across different objects, and a click on something selected takes it out again. With <b>Add</b> off, a click starts over, <kbd>Shift</kbd>+click adds, and a click beside the model clears the selection. The 3D box has no <b>Add</b>, because there is only one box.</p>
 <div class="wide"><table>
 <thead><tr><th>Do this</th><th>What happens</th></tr></thead>
 <tbody>
 <tr><td><kbd>Ctrl</kbd>+click, or <kbd>Ctrl</kbd>+drag with Box</td><td>Takes it out of the selection</td></tr>
 <tr><td><kbd>]</kbd> / <kbd>[</kbd></td><td>Grows or shrinks by one ring of faces</td></tr>
 <tr><td><kbd>I</kbd></td><td>Swaps selected and unselected faces on the selected parts</td></tr>
-<tr><td>Wand button</td><td>Adds faces with a similar direction, size or colour</td></tr>
+<tr><td>Wand button in the bar</td><td>Adds faces on the selected parts that have a similar <b>Direction</b>, <b>Size</b> or <b>Colour</b></td></tr>
 <tr><td><kbd>A</kbd></td><td>Takes every face of the active part</td></tr>
+<tr><td><kbd>Esc</kbd> while you drag a box</td><td>Drops the box and leaves the selection as it was</td></tr>
 <tr><td><kbd>Esc</kbd></td><td>Clears everything</td></tr>
 </tbody></table></div>
+<p>You can also select a whole part by clicking its name in the <a href="#parts">Parts</a> list.</p>
 </section>
 
 <section id="comment">
@@ -332,7 +351,12 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     <li data-t="10.45">Both wait as drafts until you send them</li>
   </ol>
 </figure>
-<p>To talk about the model as a whole, choose <b>Whole scene</b> instead of <b>Selection</b>.</p>
+<p>To talk about the model as a whole, choose <b>Whole scene</b> instead of <b>Selection</b>. With nothing selected, a comment is always about the whole scene.</p>
+<ul>
+  <li><b>The form follows your selection.</b> It lists the selected parts. The <b>×</b> beside one takes it out.</li>
+  <li><b>You can stop halfway.</b> <b>Comments</b> at the top of the form goes back to the list and keeps your text. The button there then says <b>Continue writing</b>.</li>
+  <li><b>Save a draft before you leave.</b> Text you haven't saved is gone when you close the window.</li>
+</ul>
 
 <h3>When words are not enough</h3>
 <figure class="clip">
@@ -346,9 +370,10 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   </ol>
 </figure>
 <ul>
-  <li><b>Name or remove regions</b> gives each selected place a name, so you can write "swap the left one and the right one".</li>
-  <li><b>Snapshot</b> attaches what you see. You can also drop pictures on the window, or type an <b>Image path</b>.</li>
+  <li><b>Name or remove regions</b> gives each selected place a name, so you can write "swap the left one and the right one". The crosshair shows which one you are naming, and <b>×</b> takes it out.</li>
   <li><b>Dimensions &amp; constraints</b> holds exact sizes and things that must not change, such as "opening +20 mm" or "keep the base".</li>
+  <li><b>Snapshot</b> attaches what you see in the 3D view.</li>
+  <li><b>Your own pictures</b> attach when you drop them on the window, or type an <b>Image path</b>. PNG, JPG, WebP, GIF and BMP work. Only PNG shows a preview, the others show an icon. Click a picture to take it off again.</li>
   <li><b>Send immediately</b> skips the draft. It stays on until you turn it off.</li>
 </ul>
 
@@ -368,7 +393,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     <li data-t="5.95">Reply right there</li>
   </ol>
 </figure>
-<p>The list is sorted by whose turn it is: <b>Your turn</b> on top, then your <b>Drafts</b>, then what is <b>With the agent</b>. If the agent has a question, answer with <b>Reply</b>. A reply goes out at once.</p>
+<p>The list is sorted by whose turn it is: <b>Your turn</b> on top, then your <b>Drafts</b>, then what is <b>With the agent</b>. If the agent has a question, answer with <b>Reply</b>. A reply goes out at once. Click a comment to open the whole conversation and to light up its pin.</p>
 
 <h3>Pins and what they mean</h3>
 <div class="wide"><table>
@@ -376,11 +401,22 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tbody>
 <tr><td><span class="pin amber">#01</span> Amber</td><td>A draft, not sent yet</td></tr>
 <tr><td><span class="pin grey">#01</span> Grey</td><td>Sent. The card says <b>Read by the agent</b> once it has it</td></tr>
-<tr><td><span class="pin blue">#01</span> Blue</td><td>The agent is working on it</td></tr>
+<tr><td><span class="pin blue">#01</span> Blue</td><td>In progress: part of the revision the agent is building</td></tr>
 <tr><td><span class="pin teal">#01</span> Teal</td><td>Your turn: a question, or work to review</td></tr>
+<tr><td><span class="pin violet">#01</span> Violet</td><td>The comment you have open, or the one the agent is on right now</td></tr>
 </tbody></table></div>
+<p>Hover over a pin to read the comment. When pins would overlap, they become one, such as <b>#01 +2</b>, and each click opens the next. Comments that are done, that are about the whole scene, or whose place is gone have no pin.</p>
 
 <h3>Change your mind</h3>
+<figure class="clip">
+  <video src="guide/media/change-comments.mp4" poster="guide/media/change-comments.webp" width="1280" height="806" preload="none" controls muted loop playsinline aria-label="Rewording a draft, marking a comment as done, deleting another and bringing it back"></video>
+  <ol>
+    <li data-t="0">Edit draft changes the words. The pin stays where it is</li>
+    <li data-t="7.6">Mark done closes a comment you no longer need</li>
+    <li data-t="10.15">The three dots hold Delete</li>
+    <li data-t="14.15">Undo brings a deleted comment back</li>
+  </ol>
+</figure>
 <ul>
   <li><b>Edit draft</b> changes the words and leaves the pin where it is.</li>
   <li><b>Locate</b> selects the place again and moves the view there.</li>
@@ -388,7 +424,22 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li>The <b>···</b> menu copies the text or deletes the comment. <b>Undo</b> in the message that appears brings it back.</li>
   <li>If a comment says <b>Geometry changed</b>, the faces it was pinned to are gone. Select the new place and click <b>Attach current selection</b>.</li>
 </ul>
-<p>With many comments, search by number, part name or text, or turn on <b>Selected</b> to see only those on the selected parts. The small number beside a part in the list opens its comments.</p>
+<h3 id="find">Find a comment</h3>
+<figure class="clip">
+  <video src="guide/media/find-comments.mp4" poster="guide/media/find-comments.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Searching the comments by a word, showing only the drafts, and opening the comments of one part from the parts list"></video>
+  <ol>
+    <li data-t="0">Search for a word you wrote</li>
+    <li data-t="5.05">Show one kind only, such as Drafts</li>
+    <li data-t="9.35">The number beside a part opens its comments</li>
+    <li data-t="12.3">The × shows all of them again</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Search</b> looks at numbers, part names, the names you gave, your words and the replies.</li>
+  <li><b>Active</b> shows all that isn't finished. <b>Drafts</b>, <b>Review</b>, <b>Done</b> and <b>All</b> show one kind each, or everything.</li>
+  <li><b>Selected</b> shows only comments on the parts you have selected.</li>
+  <li><b>The number beside a part</b> in the parts list opens the comments on that part. <b>×</b> above the list ends it.</li>
+</ul>
 </section>
 
 <section id="watch">
@@ -426,7 +477,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="review">
 <h2>Review the result</h2>
-<p>When the work is ready, the agent hands it over as a <b>revision</b>. Click <b>Review changes</b>. The view moves to what changed and splits in two, with before on the left of the divider and after on the right.</p>
+<p>When the work is ready, the agent hands it over as a <b>revision</b>. One revision can answer several comments. Click <b>Review changes</b>. The view moves to what changed and splits in two, with before on the left of the divider and after on the right.</p>
 <figure class="clip">
   <video src="guide/media/comment-review.mp4" poster="guide/media/comment-review.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Dragging the divider to see the old and the new lamp and table, flipping with Space, and accepting"></video>
   <ol>
@@ -447,10 +498,10 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><b>Highlight changed parts</b></td><td>Colours what is different</td></tr>
 <tr><td><kbd>Esc</kbd></td><td>Closes the comparison, so you can decide later</td></tr>
 </tbody></table></div>
-<p>You can turn, slide and zoom while you compare. Then click <b>Accept</b> to keep the result and close its comments.</p>
+<p>You can turn, slide and zoom while you compare, but not select or edit. Then click <b>Accept</b> to keep the result and close its comments.</p>
 
 <h3 id="changes">Ask for changes</h3>
-<p><b>Request changes</b> undoes the work and sends your notes to the agent, which tries again.</p>
+<p><b>Request changes</b> asks what should be different. <b>Revert &amp; send notes</b> then undoes the work, sends your notes to the agent and opens the comments again, so that it can try once more.</p>
 <figure class="clip">
   <video src="guide/media/comment-request-changes.mp4" poster="guide/media/comment-request-changes.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Asking for yellow tulips and a smaller vase, watching the agent rebuild them, comparing again and accepting"></video>
   <ol>
@@ -465,6 +516,9 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>The <b>Revisions</b> tab lists everything the agent has handed over, with the comments each one answers. The arrow button beside <b>Request changes</b> undoes a revision without sending notes.</p>
 <figure><img src="guide/media/revisions.webp" width="1420" height="860" loading="lazy" alt="The Revisions tab with one revision ready for review and an accepted one below it"></figure>
 <ul>
+  <li><b>Look at an old one.</b> <b>Live</b>, <b>Before</b>, <b>Split</b> and <b>After</b> on a revision compare it at any time. <b>Live</b> goes back to the scene.</li>
+  <li><b>Pictures</b> the agent took of its work are under the revision. Click one to enlarge it.</li>
+  <li><b>Stop one that is under way</b> with <b>Cancel revision</b>. The model goes back to how it was before the agent started.</li>
   <li><b>One at a time.</b> The agent can't start the next revision until you have decided about this one. You can't switch projects either.</li>
   <li><b>One undo step.</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back a whole revision and keeps newer comments.</li>
   <li><b>History stays small.</b> Only the two latest reviewed revisions keep their shapes for comparing. Older ones keep their summary.</li>
@@ -489,15 +543,40 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li><b>Click</b> selects a part. <b>Double-click</b> also moves the view to it.</li>
   <li><b>The eye</b> hides a part or a whole group. The eye above the list shows everything again.</li>
   <li><b>Isolate</b> hides all but the selection.</li>
-  <li><b>The bin</b> or <kbd>Del</kbd> deletes the selected parts. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings them back.</li>
+  <li><b>The arrow beside a group</b> folds it.</li>
+  <li><b>The bin above the list</b> or <kbd>Del</kbd> deletes the selected parts. The bin on a group appears when you point at it, and deletes the whole group. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings them back.</li>
 </ul>
-<p>In the <b>Saved</b> tab, the bookmark, you can keep two things under a name: the current <b>selection</b>, to point at the same place later, and the current <b>view</b>, to return to the same camera angle. Both are stored in the project.</p>
+<p><kbd>Del</kbd> only takes whole parts. When just some faces of a part are selected, it does nothing and says so.</p>
+<p class="note"><b>Moving, turning and renaming parts</b> is the agent's work. Select the part and write what you want, such as "10 cm to the left" or "call this Desk lamp".</p>
+
+<h3 id="saved">Saved selections and views</h3>
+<figure class="clip">
+  <video src="guide/media/saved.mp4" poster="guide/media/saved.webp" width="1280" height="880" preload="none" controls muted loop playsinline aria-label="Keeping a selection and a camera angle under a name, then returning to both"></video>
+  <ol>
+    <li data-t="0">Select something and save it under a name</li>
+    <li data-t="5.6">Save the camera angle the same way</li>
+    <li data-t="8.1">Work somewhere else for a while</li>
+    <li data-t="11">Click a name to go back to it</li>
+  </ol>
+</figure>
+<p>The <b>Saved</b> tab, the bookmark, keeps two things in the project: a <b>selection</b>, to point at the same place later, and a <b>view</b>, to return to the same camera angle. Type a name and click <b>Save</b>. Without a name they are called Selection 1, View 1 and so on. Click one to go back to it, or <b>×</b> to delete it.</p>
+</section>
+
+<section id="undo">
+<h2>Undo and messages</h2>
+<p><kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change to the model and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> brings it back. The app remembers up to 40 steps, fewer in very large scenes, until you close the window.</p>
+<ul>
+  <li><b>It covers the model:</b> what the agent built, parts you deleted, assets you added, and opening another project.</li>
+  <li><b>It leaves your comments alone,</b> and also saved selections, saved views and the project's title.</li>
+  <li><b>It waits for the agent.</b> While a revision is being built or you compare one, undo is off.</li>
+</ul>
+<p>After you delete, add or decide something, a message appears for eight seconds. Where it has an <b>Undo</b> button, that takes the step back. This is also the way to get a deleted comment back. A red message says that something went wrong and stays until you close it. The line at the bottom of the 3D view tells you what the tool you picked does.</p>
 </section>
 
 <section id="inspect">
 <h2>Look inside and measure</h2>
 <h3>Cut and ghost</h3>
-<p>The knife button cuts the model with a plane, so you can look into closed shapes and select what is behind. The ghost button fades everything except your selection.</p>
+<p>The knife button cuts the model with a plane, so you can look into closed shapes and select what is behind. The ghost button fades everything except your selection. Both only change the picture, not the model.</p>
 <figure class="clip">
   <video src="guide/media/inspect.mp4" poster="guide/media/inspect.webp" width="1100" height="756" preload="none" controls muted loop playsinline aria-label="Cutting a room with a movable plane in two directions, then fading everything except the table top"></video>
   <ol>
@@ -507,6 +586,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     <li data-t="13.3">Ghost fades everything except the selection</li>
   </ol>
 </figure>
+<p>The settings are in the <b>Inspect</b> tab. <b>X</b>, <b>Y</b> and <b>Z</b> choose the direction of the cut, <b>Flip</b> keeps the other half, and dragging <b>Position</b> moves the plane. <b>Show selection through geometry</b> keeps the outline of your selection visible behind other parts.</p>
 
 <h3>Measure</h3>
 <figure class="clip">
@@ -517,10 +597,28 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     <li data-t="8.4">Add the numbers to a comment</li>
   </ol>
 </figure>
-<p>Click the ruler, then two points on the model for the distance. A third point gives the angle at the middle one. <b>Add to comment</b> puts the numbers and the exact points into your comment. Choose metres, centimetres, millimetres or inches in the project menu.</p>
+<p>Click the ruler, then two points on the model for the distance. A third point gives the angle at the middle one, and a fourth starts over. <b>Add to comment</b> puts the numbers and the exact points into your comment, and <b>Clear points</b> removes them. Click the ruler again to go back to selecting. Choose metres, centimetres, millimetres or inches in the project menu.</p>
 
 <h3>See the shape</h3>
-<p>The buttons at the top right change how the model is drawn, not the model itself. <b>Lit</b> shows colours and materials. <b>Clay</b> paints everything alike, which shows dents and uneven curves. <b>Wireframe</b> and <b>edges</b> show how the faces are laid out.</p>
+<figure class="clip">
+  <video src="guide/media/view-modes.mp4" poster="guide/media/view-modes.webp" width="1280" height="1200" preload="none" controls muted loop playsinline aria-label="Switching between the lit, clay and wireframe view, showing edges, and turning the grid off"></video>
+  <ol>
+    <li data-t="0">Clay: colours fade towards one tone, so the shape stands out</li>
+    <li data-t="3.35">Wireframe: only the lines</li>
+    <li data-t="5.8">Lit: colours, materials and light</li>
+    <li data-t="7.95">Show edges draws the lines on top</li>
+    <li data-t="11.05">The grid button hides the floor grid and the shadow</li>
+  </ol>
+</figure>
+<p>The buttons at the top right change how the model is drawn, not the model itself.</p>
+<div class="wide"><table>
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe472;</i> <b>Lit</b></td><td>Colours, materials and light. This is the normal view</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xee66;</i> <b>Clay</b></td><td>Colours fade towards one clay tone, so dents and uneven curves stand out</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xec7c;</i> <b>Wireframe only</b></td><td>Just the edges of the faces</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6d0;</i> <b>Show edges</b></td><td>The edges on top of any of these</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe296;</i> <b>Ground grid and contact shadow</b></td><td>The floor grid and the soft shadow under the model</td></tr>
+</tbody></table></div>
 </section>
 
 <section id="library">
@@ -536,12 +634,42 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     <li data-t="21.5">Add puts a copy into the scene, in any project</li>
   </ol>
 </figure>
+
+<h3>Save something</h3>
+<p>Open the <b>Library</b> tab, the books, and click <b>Save model to library</b>. Choose <b>Whole model</b>, which takes everything visible, or <b>Selection</b>, which takes only the selected parts. Then type a name, a section such as Furniture and a subsection such as Lamps. The arrow beside a field lists the names you already have, and a new name makes a new folder.</p>
+<p>If the name is taken, the button says <b>Replace it</b>.</p>
+
+<h3>Use it again</h3>
+<figure class="clip">
+  <video src="guide/media/library-browse.mp4" poster="guide/media/library-browse.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Opening the library, choosing a section, searching, and opening the export form for one asset"></video>
+  <ol>
+    <li data-t="0">Open library shows every asset with a picture</li>
+    <li data-t="3.15">Choose a section or subsection on the left</li>
+    <li data-t="7.15">Or search in names, descriptions and tags</li>
+    <li data-t="9.75">The arrow on a card exports that one asset</li>
+    <li data-t="11.9">Choose Godot or Blender, then the folder</li>
+  </ol>
+</figure>
+<p><b>Open library</b> shows every asset with a picture. The small list in the tab does the same with less room: <b>+</b> or a double-click adds an asset.</p>
 <ul>
-  <li><b>Save</b> the whole model or only the selected parts. Assets are sorted into sections and subsections, such as Furniture and Lamps.</li>
-  <li><b>Add</b> puts a copy where you last clicked in the scene. With nothing selected it stands beside what is already there.</li>
-  <li><b>Open</b> starts a new project with just that asset, to work on it alone.</li>
-  <li><b>Export</b> writes one asset, or everything you see, as files for Godot or Blender.</li>
-  <li><b>Deleted assets</b> go to a <code>.trash</code> folder inside the library.</li>
+  <li><b>Add</b> puts a copy in the scene, on the spot you last clicked. With nothing selected it stands beside what is already there.</li>
+  <li><b>Open</b> starts a new project with just that asset, to work on it alone. Your current project is saved first.</li>
+  <li><b>The search field</b> looks at names, descriptions and tags. Agents can write descriptions and tags when they save an asset.</li>
+</ul>
+
+<h3 id="library-export">Export for Godot or Blender</h3>
+<p>The arrow on an asset exports that one. <b>Export</b> at the top exports everything the view is showing, so choose a section or search first to export less. Each asset becomes its own <code>.glb</code> file in a folder for its section and subsection.</p>
+<ul>
+  <li><b>Godot</b> writes names like <code>oak_bookshelf.glb</code>. Point it at a folder inside your Godot project, and a line below the field confirms that it found the project. Godot reads the files when you switch to its window. Export again and it updates them.</li>
+  <li><b>Blender</b> keeps the original names. In Blender, use File, Import, glTF 2.0.</li>
+</ul>
+<p>The options are the same as when you <a href="#export">export a scene</a>. The app remembers them for next time.</p>
+
+<h3>Keep it tidy</h3>
+<ul>
+  <li><b>New section</b> and <b>New subsection</b> make folders ahead of time. You can delete a folder when it is empty.</li>
+  <li><b>The bin</b> on an asset needs a second click. The asset then goes to a <code>.trash</code> folder inside the library, so you can still get it back by hand.</li>
+  <li><b>To rename or move an asset,</b> ask your agent: "Move the desk lamp to Lighting".</li>
 </ul>
 </section>
 
@@ -550,17 +678,28 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>A project holds the model, your comments, saved views and the revision history. <kbd>Ctrl</kbd>+<kbd>O</kbd> shows them all with a picture. <kbd>Ctrl</kbd>+<kbd>N</kbd> starts a new one and saves the one you are leaving.</p>
 <figure><img src="guide/media/projects.webp" width="1420" height="860" loading="lazy" alt="The Projects view with three saved projects and a field for a new one"></figure>
 <ul>
-  <li><b>You don't lose unsaved work.</b> The app stores the scene as you go and opens with it again, also when it never got a name.</li>
-  <li><b>Named projects</b> say <b>Autosave on</b> in the top bar. <kbd>Ctrl</kbd>+<kbd>S</kbd> writes the project file and keeps the previous version beside it as <code>.bak</code>.</li>
-  <li><b>Go back</b> with <b>Recover autosave</b> in the project menu. It loads the latest automatic copy of the project.</li>
-  <li><b>Files from elsewhere</b> open at the bottom of the Projects view. They end in <code>.spatial.json</code>.</li>
+  <li><b>Make one:</b> type a name at the top and click <b>Create</b>. It starts empty and is saved by itself.</li>
+  <li><b>Switch:</b> click a picture. The project you are leaving is saved first.</li>
+  <li><b>Open a file from elsewhere:</b> type its path at the bottom. It ends in <code>.spatial.json</code>, and then stays in the list.</li>
+  <li><b>Delete:</b> the bin needs a second click and moves the project to a <code>.trash</code> folder. A file from elsewhere is only taken off the list. You can't delete the project that is open.</li>
 </ul>
-<p>Projects are in <code>~/.local/share/rust_modeler/projects</code> and the library is in <code>~/.local/share/rust_modeler/library</code>. To keep them somewhere else, set <code>RUST_MODELER_PROJECTS</code> or <code>RUST_MODELER_LIBRARY</code> to a folder before you start the app and your agent.</p>
+
+<h3 id="saving">Save and go back</h3>
+<ul>
+  <li><b>You don't lose unsaved work.</b> The app stores the scene as you go and opens with it again, also when it never got a name.</li>
+  <li><b><kbd>Ctrl</kbd>+<kbd>S</kbd></b> writes the project file and keeps the previous version beside it as <code>.bak</code>. The first time, it asks where, and suggests your projects folder.</li>
+  <li><b>Autosave on</b> in the top bar means that the project has a file. After every change the app also writes a copy beside it, which ends in <code>.autosave</code>.</li>
+  <li><b>Recover autosave</b> in the project menu loads that copy. Use it when a project file is damaged or gone. To go back to the version before your last save instead, rename the <code>.bak</code> file so that it ends in <code>.spatial.json</code>, and open it.</li>
+  <li><b>Save project as</b> writes a second file and goes on working in that one.</li>
+</ul>
+
+<h3>Title and units</h3>
+<p>The project menu also has the <b>Project title</b> and the <b>Display units</b>: metres, centimetres, millimetres or inches. Units change what you read and type in the app. The model itself is always stored in metres.</p>
 </section>
 
 <section id="export">
 <h2>Import and export</h2>
-<p>Choose <b>Export model</b> in the project menu.</p>
+<p>Choose <b>Export model</b> in the project menu, pick a format, type where the file should go and click <b>Export scene</b>. Hidden parts are left out. A path can start with <code>~</code> for your home folder. A name without a folder goes to the folder you started the app from.</p>
 <figure><img src="guide/media/export.webp" width="1420" height="860" loading="lazy" alt="The Export model dialog set to GLB with a baked texture"></figure>
 <div class="wide"><table>
 <thead><tr><th>Format</th><th>Good for</th></tr></thead>
@@ -572,12 +711,13 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>GLB has options for games:</p>
 <ul>
   <li><b>Merge parts that share a material</b> makes the file faster to draw. Turn it off to move parts separately later.</li>
-  <li><b>Collision</b> adds simple shapes that Godot uses for physics.</li>
-  <li><b>Triangle budget</b> simplifies the model to about that many triangles.</li>
-  <li><b>Bake colours into a texture</b> stores painted detail in a picture, so it stays sharp on a much simpler model.</li>
+  <li><b>Collision</b> adds shapes that Godot uses for physics: <b>One box</b>, a <b>Convex hull</b>, a <b>Box per part</b>, or the <b>Exact mesh</b>, which only suits things that don't move.</li>
+  <li><b>Triangle budget</b> simplifies the model to about that many triangles. Empty means that nothing is simplified, unless you bake.</li>
+  <li><b>Bake colours into a texture</b> stores painted detail in a picture, so it stays sharp on a much simpler model. Choose how many pixels wide the picture is.</li>
 </ul>
 <p>Save inside a Godot project and Godot picks the file up by itself.</p>
-<p><b>To import</b> an OBJ, STL or GLB file, ask your agent: "Import ~/models/chair.glb". For a file made in millimetres, say so, and it scales it.</p>
+<h3>Import</h3>
+<p>Ask your agent: "Import ~/models/chair.glb". It reads GLB, OBJ and STL. A file with several objects becomes a group of parts that keep their names, places and colours. Pictures inside the file are not read. For a file made in millimetres, say so, and the agent scales it.</p>
 </section>
 
 <section id="ask">
@@ -596,13 +736,13 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td>Patterns, pictures and text</td><td>"Give the wall bricks", "Put this logo on the front", "Write OPEN on the sign."</td></tr>
 <tr><td>Check and prepare</td><td>"Check for holes and get it under 20,000 triangles."</td></tr>
 </tbody></table></div>
-<p>The <a href="https://github.com/coluracetam/rust-ai-3d-modeler#-complete-mcp-tool-reference">full tool list</a> is on GitHub, with every argument.</p>
+<p>The <a href="tools.html">full list of tools</a> explains each one with everything it accepts.</p>
 </section>
 
 <section id="keys">
 <h2>Keys and commands</h2>
 <h3>Every action by name</h3>
-<p>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. This is the quickest way to anything whose key or button you don't know.</p>
+<p>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. Words can be in any order, the arrow keys choose, and <kbd>Enter</kbd> runs it. This is the quickest way to anything whose key or button you don't know. The list only shows what is possible right now. Here are <a href="controls.html#commands">all commands</a>.</p>
 <figure class="clip">
   <video src="guide/media/command-palette.mp4" poster="guide/media/command-palette.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Finding the clay view and the top view by typing in the command list"></video>
   <ol>
@@ -613,7 +753,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   </ol>
 </figure>
 <h3>Keys</h3>
-<p><kbd>F1</kbd> shows them in the app.</p>
+<p><kbd>F1</kbd> or <kbd>?</kbd> shows them in the app. The keys for fly mode are <a href="#move">further up</a>.</p>
 <div class="keys">
 <table>
 <caption>Select</caption>
@@ -636,13 +776,13 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Save the draft, send or reply</td></tr>
 <tr><td><kbd>Space</kbd></td><td>Flip before and after</td></tr>
 <tr><td><kbd>F</kbd></td><td>Show what changed</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Leave the comparison</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Leave the comparison, or put away what you are writing and keep the text</td></tr>
 </tbody></table>
 <table>
 <caption>View</caption>
 <tbody>
 <tr><td>Middle-drag, <kbd>Alt</kbd>+drag</td><td>Turn</td></tr>
-<tr><td>Right-drag</td><td>Slide</td></tr>
+<tr><td>Right-drag, <kbd>Shift</kbd>+middle-drag</td><td>Slide</td></tr>
 <tr><td>Scroll</td><td>Zoom</td></tr>
 <tr><td><kbd>F</kbd></td><td>Move to the selection</td></tr>
 <tr><td><kbd>`</kbd></td><td>Fly mode</td></tr>
@@ -661,6 +801,40 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </div>
 </section>
 
+<section id="files">
+<h2>Files and options</h2>
+<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>, or <code>%LOCALAPPDATA%\rust_modeler</code> on Windows. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
+<div class="wide"><table>
+<thead><tr><th>File or folder</th><th>What it holds</th></tr></thead>
+<tbody>
+<tr><td><code>scene.json</code></td><td>What is open right now, saved or not</td></tr>
+<tr><td><code>projects/</code></td><td>Your projects, one <code>.spatial.json</code> file each. <code>.bak</code> is the version before the last save, <code>.autosave</code> the latest automatic copy</td></tr>
+<tr><td><code>projects/Name.attachments/</code></td><td>Snapshots from your comments. Before a project has a file, they go to <code>attachments/</code></td></tr>
+<tr><td><code>library/</code></td><td>The asset library, with a folder for each section</td></tr>
+<tr><td><code>.trash/</code> in both</td><td>What you deleted. Nothing empties it, so clear it yourself when you like</td></tr>
+</tbody></table></div>
+<h3>Settings before you start</h3>
+<p>Set these for the window and for your agent, or the two look in different places.</p>
+<div class="wide"><table>
+<thead><tr><th>Setting</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>RUST_MODELER_PROJECTS</code></td><td>Another folder for projects</td></tr>
+<tr><td><code>RUST_MODELER_LIBRARY</code></td><td>Another folder for the library</td></tr>
+<tr><td><code>RUST_MODELER_WAIT_SECONDS</code></td><td>Only for the agent: how long one wait for your comments lasts</td></tr>
+</tbody></table></div>
+<h3>Commands for a terminal</h3>
+<p>These are for scripts and for looking into problems. You don't need them to use the app.</p>
+<div class="wide"><table>
+<thead><tr><th>Command</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>rust_modeler</code></td><td>Opens the window</td></tr>
+<tr><td><code>rust_modeler --mcp</code></td><td>Runs the tools for an agent. Agents start this themselves</td></tr>
+<tr><td><code>rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'</code></td><td>Runs one <a href="tools.html">tool</a> and prints the answer. It talks to the open window, or works on the stored scene when none is open</td></tr>
+<tr><td><code>rust_modeler --preview-studio picture.png</code></td><td>Draws the window into a picture without opening it. Add <code>--project file.spatial.json</code> for another project and <code>--review-tab</code> for the revisions</td></tr>
+</tbody></table></div>
+<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder (<code>target\debug\rust_modeler.exe</code> on Windows).</p>
+</section>
+
 <section id="trouble">
 <h2>When something is wrong</h2>
 <details><summary>"No agent is listening yet"</summary>
@@ -675,10 +849,14 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>A revision is waiting for you. Accept it, ask for changes or undo it in the <b>Revisions</b> tab.</p></details>
 <details><summary>"Geometry changed" on a comment</summary>
 <p>The faces it was pinned to were rebuilt. Select the place it is about now and click <b>Attach current selection</b>.</p></details>
+<details><summary>I deleted a comment or a part by mistake</summary>
+<p>Click <b>Undo</b> in the message that appears. For a part, <kbd>Ctrl</kbd>+<kbd>Z</kbd> also works later. A comment is gone once the message has closed.</p></details>
 <details><summary>I hid something and can't find it</summary>
 <p>Click the eye above the parts list to show every part. If the model looks cut off, turn off the section plane with the knife button.</p></details>
+<details><summary>I don't know where my export went</summary>
+<p>The status bar at the bottom names the file. A name without a folder goes to the folder you started the app from. Type a whole path, such as <code>~/models/chair.glb</code>, to choose the place.</p></details>
 <details><summary>The window doesn't open</summary>
-<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> and read the last lines. On Linux, check that a Vulkan driver is installed. <code>vulkaninfo --summary</code> should list your graphics card.</p></details>
+<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> (PowerShell: <code>$env:RUST_LOG="info"; cargo run</code>) and read the last lines. On Linux, check that a Vulkan driver is installed (<code>vulkaninfo --summary</code> should list your graphics card). On Windows, check that your graphics driver supports DirectX 12 or Vulkan.</p></details>
 <details><summary>Two windows are open</summary>
 <p>Close both and start one. The agent only talks to the window that opened last.</p></details>
 <details><summary>How do I update?</summary>

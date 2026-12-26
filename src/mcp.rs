@@ -1,6 +1,6 @@
 use crate::camera::OrbitCamera;
 use crate::history::UndoHistory;
-use crate::ipc::{IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command};
+use crate::ipc::{IpcRequest, IpcResponse, execute_ipc_command};
 use crate::listen::Listener;
 use crate::renderer::ViewportShading;
 use crate::scene::Scene;
@@ -8,37 +8,14 @@ use crate::ui::UiState;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-/// Sends an `IpcRequest` to the running GUI over `/tmp/rust_modeler_ipc.sock`.
+/// Sends an `IpcRequest` to the running GUI over the platform IPC channel.
 pub fn send_to_live_gui(req: &IpcRequest) -> Option<IpcResponse> {
-    let mut stream = UnixStream::connect(IPC_SOCKET_PATH).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    let mut payload = serde_json::to_vec(req).ok()?;
-    payload.push(b'\n');
-    if stream.write_all(&payload).is_err() || stream.flush().is_err() {
-        return Some(IpcResponse::error(
-            "Could not send command to the live editor; inspect its state before retrying",
-        ));
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return Some(IpcResponse::error(
-            "The live editor did not reply. Inspect its state before retrying; the command may have completed.",
-        ));
-    }
-    Some(
-        serde_json::from_str::<IpcResponse>(&line)
-            .unwrap_or_else(|_| IpcResponse::error("Invalid response from live editor")),
-    )
+    crate::ipc_transport::send_request(req)
 }
 
 /// The tools agents get from `tools/list`. `tool_check` holds every call to these schemas.
@@ -536,7 +513,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Destination PNG file path (defaults to '/tmp/rust_modeler_viewport.png')." },
+                    "path": { "type": "string", "description": "Destination PNG file path (defaults to 'rust_modeler_viewport.png' in the system temp folder)." },
                     "width": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Image width in pixels (default 960)." },
                     "height": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Image height in pixels (default 640)." },
                     "target": { "type": "array", "items": { "type": "number" }, "description": "Optional camera look-at target [x, y, z] override for the screenshot." },
@@ -981,12 +958,23 @@ fn launch_gui_if_needed() -> IpcResponse {
                 p
             }
         })
-        .unwrap_or_else(|_| "target/debug/rust_modeler".into());
-    match Command::new(&exe)
-        .stdin(Stdio::null())
+        .unwrap_or_else(|_| {
+            format!("target/debug/rust_modeler{}", std::env::consts::EXE_SUFFIX).into()
+        });
+    let mut cmd = Command::new(&exe);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: avoid a spare console window and
+        // keep the GUI alive independently of the MCP host's console group.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    match cmd.spawn()
     {
         Ok(child) => {
             let pid = child.id();
@@ -1058,17 +1046,21 @@ pub fn execute_headless(
     response
 }
 
-/// Where versions before the data folder kept the live scene. `/tmp` is emptied on restart.
+/// Where versions before the data folder kept the live scene on Unix. `/tmp` is emptied on restart.
+#[cfg(unix)]
 const LEGACY_SCENE_PATH: &str = "/tmp/rust_modeler_scene.json";
 
-/// The live scene: the last saved state, its backup, one left in `/tmp` by an older version, or
-/// the bundled example. The text is for the user when their last scene could not be read.
+/// The live scene: the last saved state, its backup, one left in `/tmp` by an older Unix version,
+/// or the bundled example. The text is for the user when their last scene could not be read.
 pub fn load_fallback_scene() -> (Option<Scene>, Option<String>) {
     load_live_scene(&crate::project::live_scene_path(), || {
-        let legacy = Path::new(LEGACY_SCENE_PATH);
-        (!cfg!(test)).then(|| read_scene_or_backup(legacy)).flatten().or_else(|| {
-            read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
-        })
+        #[cfg(unix)]
+        if !cfg!(test) {
+            if let Some(scene) = read_scene_or_backup(Path::new(LEGACY_SCENE_PATH)) {
+                return Some(scene);
+            }
+        }
+        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
     })
 }
 
@@ -1140,6 +1132,7 @@ fn read_scene(path: &Path) -> Option<Scene> {
     scene.validate().is_ok().then_some(scene)
 }
 
+#[cfg(any(unix, test))]
 fn read_scene_or_backup(path: &Path) -> Option<Scene> {
     read_scene(path).or_else(|| read_scene(&crate::project::backup_path(path)))
 }
@@ -1381,6 +1374,33 @@ mod tests {
         let data = crate::project::data_dir();
         assert!(data.starts_with(std::env::temp_dir()), "{}", data.display());
         assert!(crate::project::live_scene_path().starts_with(&data));
+    }
+
+    /// Checked-in MCP configs must stay portable across machines and invoke `scripts/mcp.sh`.
+    #[test]
+    fn mcp_configs_point_to_the_launcher_script() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let launcher = root.join("scripts/mcp.sh").canonicalize().unwrap();
+        let plugin_root = root.join(".agents/plugins/rust-modeler-mcp");
+
+        for (rel, expand_plugin_root) in [
+            (".mcp.json", false),
+            (".agents/plugins/rust-modeler-mcp/mcp_config.json", true),
+        ] {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            assert!(!text.contains("/home/") && !text.contains("/Users/"), "{rel} contains a machine-specific path");
+            let config: Value = serde_json::from_str(&text).unwrap();
+            let server = &config["mcpServers"]["rust-modeler"];
+            assert_eq!(server["command"], "sh", "{rel} should launch through sh");
+            let arg = server["args"][0].as_str().unwrap();
+            let resolved = if expand_plugin_root {
+                assert!(arg.starts_with("${PLUGIN_ROOT}/"), "{rel} should resolve relative to ${{PLUGIN_ROOT}}");
+                std::path::PathBuf::from(arg.replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy()))
+            } else {
+                root.join(arg)
+            };
+            assert_eq!(resolved.canonicalize().unwrap(), launcher, "{rel} does not point to scripts/mcp.sh");
+        }
     }
 
     #[test]

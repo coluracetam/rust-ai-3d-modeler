@@ -12,9 +12,12 @@ mod copy_tests;
 pub mod camera;
 pub mod gizmo;
 pub mod gltf;
+#[cfg(test)]
+mod guide;
 pub mod history;
 pub mod io;
 pub mod ipc;
+mod ipc_transport;
 pub mod library;
 mod listen;
 mod live_merge;
@@ -46,14 +49,12 @@ pub mod voxel;
 use crate::camera::OrbitCamera;
 use crate::gizmo::GizmoState;
 use crate::history::UndoHistory;
-use crate::ipc::{IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command};
+use crate::ipc::{IpcRequest, IpcResponse, execute_ipc_command};
 use crate::mesh::EditElementMode;
 use crate::renderer::{Renderer3D, ViewportShading};
 use crate::scene::Scene;
 use crate::ui::{SmartSelectMode, UiState, draw_ui, update_pending_anchor_from_selection};
 use glam::{Vec2, Vec3};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, mpsc};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -199,6 +200,8 @@ pub struct ModelerApp {
     follow_ups: u8,
     /// What the title bar shows now.
     title: String,
+    /// Removes the live IPC endpoint when this editor closes.
+    ipc_cleanup: Option<ipc_transport::Cleanup>,
 }
 
 /// Frames drawn after the one that handles an input or a command. The interface is laid out from
@@ -253,6 +256,7 @@ impl ModelerApp {
             repaint_at: None,
             follow_ups: 0,
             title: String::new(),
+            ipc_cleanup: None,
         }
     }
 }
@@ -1096,7 +1100,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: IpcEvent) {
         self.follow_ups = FOLLOW_UP_FRAMES;
         if event.request.tool == "quit_gui" {
-            let _ = std::fs::remove_file(IPC_SOCKET_PATH);
+            self.ipc_cleanup = None;
             self.flush_saves();
             let _ = event.reply_tx.send(IpcResponse::success(
                 "Closed GUI window",
@@ -1317,6 +1321,12 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         });
     }
 
+    /// Lets go of the window while the display connection is still open. The clipboard thread uses
+    /// that connection until it is stopped, and on Wayland the app crashed when it was gone first.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.gpu = None;
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         self.poll_operation();
@@ -1438,7 +1448,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                let _ = std::fs::remove_file(IPC_SOCKET_PATH);
+                self.ipc_cleanup = None;
                 self.flush_saves();
                 event_loop.exit();
             }
@@ -1526,6 +1536,11 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 let Some(gpu) = &mut self.gpu else {
                     return;
                 };
+                // Minimized windows on Windows report 0x0; skip acquiring a swapchain frame.
+                let inner_size = gpu.window.inner_size();
+                if inner_size.width == 0 || inner_size.height == 0 {
+                    return;
+                }
 
                 if let Some(new_size) = gpu.pending_resize.take() {
                     if new_size.width > 0
@@ -1755,58 +1770,30 @@ fn next_repaint(delay: std::time::Duration, now: std::time::Instant) -> Option<s
         .filter(|_| delay < std::time::Duration::from_secs(24 * 3600))
 }
 
-fn spawn_ipc_listener_thread(proxy: EventLoopProxy<IpcEvent>) {
-    std::thread::spawn(move || {
-        let _ = std::fs::remove_file(IPC_SOCKET_PATH);
-        let listener = match UnixListener::bind(IPC_SOCKET_PATH) {
-            Ok(l) => l,
-            Err(e) => {
-                log::warn!("Failed to bind IPC socket at {IPC_SOCKET_PATH}: {e}");
-                return;
-            }
-        };
-
-        for stream in listener.incoming().flatten() {
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => return,
-                });
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                    if let Ok(req) = serde_json::from_str::<IpcRequest>(&line) {
-                        let (tx, rx) = mpsc::channel();
-                        if proxy
-                            .send_event(IpcEvent {
-                                request: req,
-                                reply_tx: tx,
-                            })
-                            .is_ok()
-                        {
-                            if let Ok(resp) = rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                                if let Ok(mut out_bytes) = serde_json::to_vec(&resp) {
-                                    out_bytes.push(b'\n');
-                                    let mut write_stream = stream;
-                                    let _ = write_stream.write_all(&out_bytes);
-                                    let _ = write_stream.flush();
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+fn spawn_ipc_listener_thread(proxy: EventLoopProxy<IpcEvent>) -> Option<ipc_transport::Cleanup> {
+    ipc_transport::spawn_listener(move |req| {
+        let (tx, rx) = mpsc::channel();
+        proxy
+            .send_event(IpcEvent {
+                request: req,
+                reply_tx: tx,
+            })
+            .ok()?;
+        rx.recv_timeout(std::time::Duration::from_secs(120)).ok()
+    })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--preview-studio") {
+        let default_path = std::env::temp_dir()
+            .join("spatial_studio.png")
+            .to_string_lossy()
+            .into_owned();
         let path = args
             .get(pos + 1)
             .map(String::as_str)
-            .unwrap_or("/tmp/spatial_studio.png");
+            .unwrap_or(&default_path);
         let (scene, camera) = if let Some(source) = args
             .iter()
             .position(|a| a == "--project")
@@ -1891,11 +1878,10 @@ fn main() {
     let event_loop = EventLoop::<IpcEvent>::with_user_event()
         .build()
         .expect("Failed to create event loop");
-    spawn_ipc_listener_thread(event_loop.create_proxy());
-
     let mut app = ModelerApp::default();
+    app.ipc_cleanup = spawn_ipc_listener_thread(event_loop.create_proxy());
     let res = event_loop.run_app(&mut app);
-    let _ = std::fs::remove_file(IPC_SOCKET_PATH);
+    app.ipc_cleanup = None;
     res.expect("Event loop terminated with error");
 }
 

@@ -2,6 +2,8 @@
 @font-face{font-family:Fira;src:url(fonts/FiraSans-Regular.woff2) format("woff2");font-weight:400;font-display:swap}
 @font-face{font-family:Fira;src:url(fonts/FiraSans-Medium.woff2) format("woff2");font-weight:500;font-display:swap}
 @font-face{font-family:Fira;src:url(fonts/FiraSans-SemiBold.woff2) format("woff2");font-weight:600;font-display:swap}
+/* Only the icons the app uses, for the page of controls. */
+@font-face{font-family:Phosphor;src:url(fonts/Phosphor.woff2) format("woff2");font-display:block}
 :root{
   color-scheme:light dark;
   --bg:light-dark(#fff,#161722);
@@ -25,6 +27,8 @@ a{color:var(--link);text-underline-offset:3px}
 .top{position:sticky;top:0;z-index:5;height:var(--top);display:flex;align-items:center;justify-content:space-between;padding:0 max(24px,3vw);background:#0f1018;color:#efeff9;border-bottom:1px solid #2f3145}
 .top a{color:inherit;text-decoration:none;padding:8px 0}
 .top a:hover{color:var(--accent)}
+.top nav{display:flex;gap:clamp(14px,2.4vw,30px);font-size:16px;white-space:nowrap}
+.top [aria-current]{box-shadow:inset 0 -2px var(--accent)}
 .brand{display:flex;align-items:center;gap:11px;font-weight:600;font-size:18px}
 
 /* The start of the page has the backdrop of the 3D view, in both themes. */
@@ -115,7 +119,19 @@ td:last-child,th:last-child{padding-right:0}
 .keys td{padding-block:8px}
 .keys td:first-child{width:48%}
 .pin{display:inline-block;font-weight:600;font-size:14px;line-height:1;padding:6px 8px;border-radius:7px;margin-right:8px;background:#1f212f;border:1px solid currentColor}
-.amber{color:#ffc37e}.grey{color:#b0b3c9}.blue{color:#8bc0ff}.teal{color:#68dec1}
+.amber{color:#ffc37e}.grey{color:#b0b3c9}.blue{color:#8bc0ff}.teal{color:#68dec1}.violet{color:#b7a6ff}
+.ic{font:normal 21px/1 Phosphor;display:inline-block;width:1em;vertical-align:-.17em;color:var(--link)}
+.controls td:first-child{width:36px;padding-right:12px}
+.controls td:nth-child(2){width:36%}
+.controls.commands :is(th,td):first-child{width:40%;padding-right:18px}
+.controls.commands td:nth-child(2){width:17%;white-space:nowrap}
+.arguments{font-size:16px}
+.arguments td:first-child{width:27%}
+.arguments td:nth-child(2){width:27%}
+.arguments td{padding-block:8px}
+.arguments b{display:block;font-size:14px;color:var(--link)}
+h1{font-size:clamp(32px,3.6vw,46px);line-height:1.1;font-weight:600;margin:44px 0 18px;text-wrap:balance}
+q{quotes:"“" "”"}
 
 main details{border-bottom:1px solid var(--line)}
 main details p,main details .code{margin-right:0}
@@ -139,11 +155,19 @@ footer a{color:#d6ccff}
 }
 @media(max-width:640px){
   body{font-size:16px}
+  .top{gap:14px;padding:0 16px}
+  .brand{font-size:0;gap:0}
+  .top nav{font-size:15px;gap:16px}
   .pair,.keys{grid-template-columns:minmax(0,1fr)}
   .parts{columns:1}
   .code pre{padding:52px 16px 14px}
   .tour a{width:19px;height:19px;line-height:19px;font-size:11px}
   th,td{padding-right:12px}
   td:first-child{width:36%}
+  .arguments thead{display:none}
+  .arguments tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}
+  .arguments td{display:block;width:auto!important;padding:2px 0;border:0}
+  .arguments td:nth-child(2){font-size:14.5px;color:var(--muted)}
+  .arguments b{display:inline;margin-left:8px}
 }
 @media print{.toc,.top,.tools,.skip{display:none!important}.page{display:block}}

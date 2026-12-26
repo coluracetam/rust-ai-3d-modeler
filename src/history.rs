@@ -82,6 +82,7 @@ fn restore(current: &mut Scene, mut restored: Scene) {
     {
         restored.comments = current.comments.clone();
         restored.next_comment_id = current.next_comment_id;
+        restored.feedback_batch = restored.feedback_batch.max(current.feedback_batch);
         restored.saved_selections = current.saved_selections.clone();
         restored.saved_views = current.saved_views.clone();
         restored.project_name = current.project_name.clone();
