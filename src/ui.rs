@@ -1514,6 +1514,7 @@ pub fn draw_ui(
     state: &mut UiState,
     _hover_world_pt: Option<Vec3>,
 ) {
+    crate::viewport_input::begin_frame(ctx);
     let comparing = scene.preview_revision.is_some();
     if !comparing {
         state.compare_split = None;
@@ -1690,7 +1691,7 @@ fn draw_header(
                 let short: String = scene.project_name.chars().take(limit).collect();
                 let ellipsis = if short.len() < scene.project_name.len() { "…" } else { "" };
                 let title = format!("{short}{ellipsis}  {}", icon::CARET_DOWN);
-                let menu = ui.menu_button(semibold(title, 14.0), |ui| {
+                let menu = crate::viewport_input::menu_button(ui, semibold(title, 14.0), |ui| {
                     ui.set_min_width(250.0);
                     let item = |ui: &mut egui::Ui, glyph: &str, text: &str, keys: &str, enabled: bool| {
                         ui.add_enabled(enabled, egui::Button::new(icon_text(glyph, text)).shortcut_text(keys))
@@ -2329,7 +2330,7 @@ fn name_with_choices(ui: &mut egui::Ui, value: &mut String, placeholder: &str, c
         let width = (ui.available_width() - 56.0).max(60.0);
         text_field(ui, value, placeholder, width);
         ui.add_enabled_ui(!choices.is_empty(), |ui| {
-            ui.menu_button(icon::CARET_DOWN, |ui| {
+            crate::viewport_input::menu_button(ui, icon::CARET_DOWN, |ui| {
                 for choice in choices {
                     if ui.button(choice).clicked() {
                         *value = choice.clone();
@@ -4816,14 +4817,29 @@ fn draw_viewport(
             top = resp.response.rect.bottom() + 8.0;
             if let Some(split) = state.compare_split {
                 // Wipe divider: drag to reveal before (left) and after (right).
+                // Placed in its own Middle-order Area so presses never leak to the 3D viewport.
                 let x = rect.left() + rect.width() * split;
-                let handle = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(28.0, rect.height()));
-                let drag = ui.interact(handle, egui::Id::new("compare_split"), egui::Sense::drag());
-                if drag.dragged() {
-                    if let Some(p) = drag.interact_pointer_pos() {
-                        state.compare_split = Some(((p.x - rect.left()) / rect.width()).clamp(0.02, 0.98));
-                    }
-                }
+                let handle_top = top.min(rect.bottom());
+                let handle_height = (rect.bottom() - handle_top).max(1.0);
+                let mut dragged = false;
+                let mut hovered = false;
+                egui::Area::new("compare_split_handle".into())
+                    .order(egui::Order::Middle)
+                    .fixed_pos(egui::pos2(x - 14.0, handle_top))
+                    .show(ctx, |ui| {
+                        let (_, drag) = ui.allocate_exact_size(
+                            egui::vec2(28.0, handle_height),
+                            egui::Sense::drag(),
+                        );
+                        dragged = drag.dragged();
+                        hovered = drag.hovered();
+                        if dragged {
+                            if let Some(p) = drag.interact_pointer_pos() {
+                                state.compare_split =
+                                    Some(((p.x - rect.left()) / rect.width()).clamp(0.02, 0.98));
+                            }
+                        }
+                    });
                 let painter = ui.painter().with_clip_rect(rect);
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
@@ -4841,7 +4857,7 @@ fn draw_viewport(
                     painter.rect_filled(r, 6, OVERLAY);
                     painter.galley(r.min + egui::vec2(8.0, 4.0), g, TEXT);
                 }
-                if drag.hovered() || drag.dragged() {
+                if hovered || dragged {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
             }
@@ -5483,7 +5499,7 @@ fn viewport_selection_chip(
                         }
                         let mut similar = None;
                         ui.add_enabled_ui(has_faces, |ui| {
-                            ui.menu_button(RichText::new(icon::MAGIC_WAND).size(16.0), |ui| {
+                            crate::viewport_input::menu_button(ui, RichText::new(icon::MAGIC_WAND).size(16.0), |ui| {
                                 ui.label(small_muted("Also select faces with a similar…"));
                                 for (label, by, tip) in [
                                     ("Direction", crate::mesh::SimilarBy::Normal, "Faces pointing the same way, e.g. every sill or every roof slope"),
@@ -5578,7 +5594,8 @@ fn viewport_view_controls(
                             }
                         }
                         vdivider(ui);
-                        ui.menu_button(
+                        crate::viewport_input::menu_button(
+                            ui,
                             RichText::new(format!(
                                 "{}  {}",
                                 if camera.orthographic { "Ortho" } else { "Persp" },
