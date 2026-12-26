@@ -482,6 +482,9 @@ pub fn lathe(
     let full = angle_deg.abs() >= 359.999;
     let angle = angle_deg.abs().clamp(1.0, 360.0).copysign(angle_deg).to_radians();
     let on_axis = |p: &Vec2| p.x < 1e-5;
+    if profile.iter().all(on_axis) {
+        return Err("At least one lathe profile point must have a radius greater than zero".into());
+    }
     if cap && !full && !looped {
         // The ends of a part turn are drawn as part of the profile.
         let (first, last) = (profile[0], profile[profile.len() - 1]);
@@ -547,6 +550,9 @@ pub fn lathe(
             faces.push(t.map(|i| ring[i][0]).to_vec());
             faces.push(t.map(|i| ring[i][segments]).into_iter().rev().collect());
         }
+    }
+    if faces.is_empty() {
+        return Err("Lathe profile produced no faces".into());
     }
     let mut mesh = Mesh::new(positions, faces);
     let closed = if full { looped || cap || (closed_end(0) && closed_end(count - 1)) } else { cap };
@@ -1394,6 +1400,9 @@ fn stitch(polys: &[Poly], to_local: DMat4, solids: impl FnOnce() -> bool) -> Mes
             mesh.faces.push(face.into_iter().map(|i| vertices[i]).collect());
         }
     }
+    if to_local.determinant() < 0.0 {
+        flip_faces(&mut mesh);
+    }
     mesh
 }
 
@@ -2166,5 +2175,32 @@ mod tests {
         let stretched = Mat4::from_scale(Vec3::new(1e12, 255.0, 255.0));
         let turned = Mat4::from_rotation_z(0.3) * stretched;
         let _ = boolean(&sheet, turned, &wavy_ball(12), Mat4::from_scale(Vec3::splat(80.0)), BooleanOp::Subtract, [1.0; 3]);
+    }
+
+    #[test]
+    fn boolean_on_negatively_scaled_target_keeps_outward_winding() {
+        let target = Mesh::cube(2.0);
+        let target_m = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let tool1 = Mesh::cube(1.0);
+        let tool1_m = Mat4::from_translation(Vec3::new(0.8, 0.0, 0.0));
+        let first = boolean(&target, target_m, &tool1, tool1_m, BooleanOp::Subtract, [1.0; 3]).unwrap();
+        let r1 = crate::modeling_ops::check_mesh(&first);
+        assert!(r1.watertight && !r1.inside_out, "first cut inside out: {r1:?}");
+        assert!((r1.signed_volume - 7.3).abs() < 0.05, "unexpected volume {}", r1.signed_volume);
+
+        // A second cut on the same negatively-scaled part must keep cutting, not invert.
+        let tool2 = Mesh::cube(1.0);
+        let tool2_m = Mat4::from_translation(Vec3::new(-0.8, 0.0, 0.0));
+        let second = boolean(&first, target_m, &tool2, tool2_m, BooleanOp::Subtract, [1.0; 3]).unwrap();
+        let r2 = crate::modeling_ops::check_mesh(&second);
+        assert!(r2.watertight && !r2.inside_out, "second cut inside out: {r2:?}");
+        assert!((r2.signed_volume - 6.6).abs() < 0.05, "unexpected volume {}", r2.signed_volume);
+    }
+
+    #[test]
+    fn lathe_rejects_on_axis_profile_instead_of_panicking() {
+        let on_axis = [Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0)];
+        assert!(lathe(&on_axis, 16, 180.0, false, [1.0; 3]).is_err());
+        assert!(lathe(&on_axis, 16, 360.0, true, [1.0; 3]).is_err());
     }
 }

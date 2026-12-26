@@ -113,13 +113,37 @@ pub fn apply_sculpt_stroke(
         }
     }
 
-    let mut touched = 0;
-    for (center, normal, delta) in dabs {
-        if settings.dyntopo_enabled && settings.brush != SculptBrush::Grab {
+    if settings.dyntopo_enabled && settings.brush != SculptBrush::Grab {
+        for &(center, _, _) in &dabs {
             subdivide_edges_in_sphere(mesh, center, settings.radius, settings.dyntopo_detail_size);
         }
-        touched += mesh.positions.iter().filter(|p| p.distance(center) < settings.radius).count();
-        apply_single_sculpt_dab(mesh, center, normal.normalize_or_zero(), delta, settings);
+    }
+
+    // Evaluate every mirrored dab against the same starting positions so overlapping symmetry
+    // brushes stay symmetric and centerline vertices stay on the mirror plane.
+    let base_positions = mesh.positions.to_vec();
+    let ids = matches!(settings.brush, SculptBrush::Inflate | SculptBrush::Smooth)
+        .then(|| weld_ids(mesh));
+    let mut deltas = vec![Vec3::ZERO; base_positions.len()];
+    let mut touched = 0;
+    for (center, normal, delta) in dabs {
+        touched += base_positions
+            .iter()
+            .filter(|p| p.distance(center) < settings.radius)
+            .count();
+        accumulate_sculpt_dab(
+            mesh,
+            &base_positions,
+            ids.as_deref(),
+            &mut deltas,
+            center,
+            normal.normalize_or_zero(),
+            delta,
+            settings,
+        );
+    }
+    for (pos, delta) in mesh.positions.iter_mut().zip(deltas) {
+        *pos += delta;
     }
 
     mesh.recalculate_normals();
@@ -180,8 +204,11 @@ fn weld_ids(mesh: &Mesh) -> Vec<u32> {
         .collect()
 }
 
-fn apply_single_sculpt_dab(
-    mesh: &mut Mesh,
+fn accumulate_sculpt_dab(
+    mesh: &Mesh,
+    positions: &[Vec3],
+    ids: Option<&[u32]>,
+    deltas: &mut [Vec3],
     center: Vec3,
     normal: Vec3,
     grab_delta: Vec3,
@@ -194,48 +221,48 @@ fn apply_single_sculpt_dab(
 
     match settings.brush {
         SculptBrush::Draw => {
-            for pos in &mut mesh.positions {
+            for (pos, delta) in positions.iter().zip(deltas.iter_mut()) {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius);
-                    *pos += normal * (dir_sign * strength * radius * w);
+                    *delta += normal * (dir_sign * strength * radius * w);
                 }
             }
         }
         SculptBrush::Inflate => {
-            let ids = weld_ids(mesh);
+            let ids = ids.expect("weld_ids computed for Inflate");
             let mut normals: HashMap<u32, Vec3> = HashMap::new();
-            for (i, pos) in mesh.positions.iter().enumerate() {
+            for (i, pos) in positions.iter().enumerate() {
                 if pos.distance_squared(center) < r2 {
                     *normals.entry(ids[i]).or_default() += mesh.normals.get(i).copied().unwrap_or(normal);
                 }
             }
-            for (i, pos) in mesh.positions.iter_mut().enumerate() {
+            for (i, (pos, delta)) in positions.iter().zip(deltas.iter_mut()).enumerate() {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius);
                     let vn = normals.get(&ids[i]).map_or(normal, |n| n.normalize_or(normal));
-                    *pos += vn * (dir_sign * strength * radius * w);
+                    *delta += vn * (dir_sign * strength * radius * w);
                 }
             }
         }
         SculptBrush::Smooth => {
             // Neighbours of every place inside the brush sphere, whichever vertex they belong to.
-            let ids = weld_ids(mesh);
+            let ids = ids.expect("weld_ids computed for Smooth");
             let mut neighbors: HashMap<u32, HashMap<u32, Vec3>> = HashMap::new();
             for face in &mesh.faces {
                 let n = face.len();
                 for i in 0..n {
                     let (a, b) = (face[i], face[(i + 1) % n]);
                     for (from, to) in [(a, b), (b, a)] {
-                        if ids[from] != ids[to] && mesh.positions[from].distance_squared(center) < r2 {
-                            neighbors.entry(ids[from]).or_default().insert(ids[to], mesh.positions[to]);
+                        if ids[from] != ids[to] && positions[from].distance_squared(center) < r2 {
+                            neighbors.entry(ids[from]).or_default().insert(ids[to], positions[to]);
                         }
                     }
                 }
             }
             let smooth_factor = (settings.strength * 0.65).clamp(0.05, 0.95);
-            for (vi, pos) in mesh.positions.iter_mut().enumerate() {
+            for (vi, (pos, delta)) in positions.iter().zip(deltas.iter_mut()).enumerate() {
                 let d = pos.distance(center);
                 let Some(around) = neighbors.get(&ids[vi]).filter(|_| d < radius) else {
                     continue;
@@ -245,7 +272,7 @@ fn apply_single_sculpt_dab(
                 let mut around: Vec<(u32, Vec3)> = around.iter().map(|(&id, &p)| (id, p)).collect();
                 around.sort_unstable_by_key(|n| n.0);
                 let avg: Vec3 = around.iter().map(|n| n.1).sum::<Vec3>() / around.len() as f32;
-                *pos = pos.lerp(avg, w);
+                *delta += (avg - *pos) * w;
             }
         }
         SculptBrush::Flatten => {
@@ -253,7 +280,7 @@ fn apply_single_sculpt_dab(
             let mut sum_pos = Vec3::ZERO;
             let mut sum_norm = Vec3::ZERO;
             let mut count = 0usize;
-            for (i, &pos) in mesh.positions.iter().enumerate() {
+            for (i, &pos) in positions.iter().enumerate() {
                 if pos.distance_squared(center) < r2 {
                     sum_pos += pos;
                     sum_norm += mesh.normals.get(i).copied().unwrap_or(normal);
@@ -270,37 +297,37 @@ fn apply_single_sculpt_dab(
                 normal
             };
             let flat_strength = (settings.strength * 0.5).clamp(0.05, 1.0);
-            for pos in &mut mesh.positions {
+            for (pos, delta) in positions.iter().zip(deltas.iter_mut()) {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius) * flat_strength;
                     let signed_dist = (*pos - plane_pt).dot(plane_n);
                     let projected = *pos - plane_n * signed_dist;
-                    *pos = pos.lerp(projected, w);
+                    *delta += (projected - *pos) * w;
                 }
             }
         }
         SculptBrush::Grab => {
-            for pos in &mut mesh.positions {
+            for (pos, delta) in positions.iter().zip(deltas.iter_mut()) {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius);
-                    *pos += grab_delta * w;
+                    *delta += grab_delta * w;
                 }
             }
         }
         SculptBrush::Pinch => {
             let pinch_strength = (settings.strength * 0.35 * dir_sign).clamp(-0.8, 0.8);
-            for pos in &mut mesh.positions {
+            for (pos, delta) in positions.iter().zip(deltas.iter_mut()) {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let w = brush_falloff(d2.sqrt() / radius) * pinch_strength;
-                    *pos = pos.lerp(center, w);
+                    *delta += (center - *pos) * w;
                 }
             }
         }
         SculptBrush::Crease => {
-            for pos in &mut mesh.positions {
+            for (pos, delta) in positions.iter().zip(deltas.iter_mut()) {
                 let d2 = pos.distance_squared(center);
                 if d2 < r2 {
                     let t = d2.sqrt() / radius;
@@ -308,7 +335,7 @@ fn apply_single_sculpt_dab(
                     let sharp = w * w;
                     // Pull toward center and push/carve along normal
                     let to_center = center - *pos;
-                    *pos += to_center * (sharp * settings.strength * 0.25)
+                    *delta += to_center * (sharp * settings.strength * 0.25)
                         - normal * (dir_sign * sharp * strength * radius * 0.9);
                 }
             }
@@ -1423,6 +1450,40 @@ mod sculpt_tests {
         let both = bump(true, 1.0);
         let raised = |x: f32| both.positions.iter().filter(|p| (p.x - x).abs() < 0.4 && p.y > 0.01).count();
         assert!(raised(1.0) > 0 && raised(1.0) == raised(-1.0));
+    }
+
+    #[test]
+    fn overlapping_symmetry_stroke_stays_symmetric_and_keeps_centerline_centered() {
+        let mut mesh = Mesh::plane(4.0, 40);
+        let mut s = settings(SculptBrush::Grab, 0.6);
+        s.symmetry_x = true;
+        apply_sculpt_stroke(
+            &mut mesh,
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::Y,
+            Vec3::new(0.3, 0.1, 0.0),
+            &s,
+        );
+        // Vertices that started on x = 0 must remain on x = 0.
+        let center_drift = mesh
+            .positions
+            .iter()
+            .zip(Mesh::plane(4.0, 40).positions.iter())
+            .filter(|(_, orig)| orig.x.abs() < 1e-5)
+            .map(|(after, _)| after.x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(center_drift < 1e-5, "centerline drifted by {center_drift}");
+
+        // Every displaced vertex must have an exact mirror counterpart across X.
+        for &p in &mesh.positions {
+            let mirror = Vec3::new(-p.x, p.y, p.z);
+            let nearest = mesh
+                .positions
+                .iter()
+                .map(|q| q.distance(mirror))
+                .fold(f32::INFINITY, f32::min);
+            assert!(nearest < 1e-4, "vertex {p} broke X symmetry (nearest mirror {nearest})");
+        }
     }
 
     #[test]
