@@ -1321,6 +1321,12 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         });
     }
 
+    /// Lets go of the window while the display connection is still open. The clipboard thread uses
+    /// that connection until it is stopped, and on Wayland the app crashed when it was gone first.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.gpu = None;
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         self.poll_operation();
