@@ -677,7 +677,10 @@ pub fn dispatch(
                 .objects
                 .iter()
                 .enumerate()
-                .filter(|(i, o)| single.is_none_or(|s| s == *i) && o.visible)
+                .filter(|(i, o)| match single {
+                    Some(s) => s == *i,
+                    None => o.visible,
+                })
                 .map(|(_, o)| object_report(o))
                 .collect();
             let mut overlaps = Vec::new();
@@ -1154,7 +1157,13 @@ pub fn dispatch(
             let template = source.clone();
             history.record("MCP: scatter_object", scene);
             let default_name = format!("{} Scatter", template.name);
-            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(&default_name).to_string();
+            // When `object_id` is omitted, `name` identifies the source part rather than naming the output.
+            let explicit_output_name = if args["object_id"].is_null() {
+                None
+            } else {
+                args.get("name").and_then(|v| v.as_str())
+            };
+            let name = explicit_output_name.unwrap_or(&default_name).to_string();
             let mut ids = Vec::new();
             let mut warnings = Vec::new();
             if bool_arg(args, "merge", true) {
@@ -1172,9 +1181,7 @@ pub fn dispatch(
                 }
                 ids.push(obj.id);
                 scene.objects.push(obj);
-                if args["name"].is_null() {
-                    scene.make_name_free(scene.objects.len() - 1);
-                }
+                scene.make_name_free(scene.objects.len() - 1);
             } else {
                 // The copies share the source's mesh, and each can be turned around its own origin.
                 let taken: HashSet<String> = scene.objects.iter().map(|o| o.name.to_lowercase()).collect();
