@@ -48,14 +48,16 @@ impl Phase {
 /// A tool call that has come in; give it back to `end`.
 #[derive(Clone, Debug)]
 pub struct Call {
+    id: u64,
     phase: Phase,
     text: String,
-    started: Instant,
     /// Selecting and moving the camera are not worth a line of their own.
     minor: bool,
     /// Said with `report_progress`.
     said: bool,
     hands_over: bool,
+    prev_note: Option<Option<Note>>,
+    prev_focus: Option<Option<u64>>,
 }
 
 /// Something the agent did, for the list of recent steps.
@@ -112,6 +114,7 @@ impl Presence {
 
 #[derive(Clone, Default, Debug)]
 pub struct AgentActivity {
+    next_id: u64,
     /// When the last call came in or returned.
     last: Option<Instant>,
     listening: Option<Instant>,
@@ -141,9 +144,9 @@ impl AgentActivity {
     pub fn begin_at(&mut self, tool: &str, args: &Value, scene: &Scene, now: Instant) -> Option<Call> {
         if tool == "get_feedback_state" {
             // Going back to waiting ends the work in hand. A wait can also go on in the background
-            // while the agent does something else.
+            // while the agent does something else (explicit `new_wait: false` never cancels active work).
             let gap = self.listening.is_none_or(|t| now.saturating_duration_since(t) >= LISTENING);
-            if args["new_wait"] == true || gap {
+            if args["new_wait"].as_bool().unwrap_or(gap) {
                 self.turn = None;
                 self.focus = None;
                 self.note = None;
@@ -159,23 +162,32 @@ impl AgentActivity {
             self.note = None;
         }
         self.last = Some(now);
+        let mut prev_focus = None;
         if let Some(id) = args["comment_id"].as_u64() {
+            prev_focus = Some(self.focus);
             self.focus = Some(id);
         }
+        let mut prev_note = None;
         let batch = args["commands"].as_array().filter(|_| tool == "batch").into_iter().flatten();
         for (tool, args) in batch.map(|c| (c["tool"].as_str().unwrap_or(""), &c["args"])).chain([(tool, args)]) {
-            if tool == "report_progress" {
-                self.note = note(args);
+            if tool == "report_progress" && let Some(next_note) = note(args) {
+                if prev_note.is_none() {
+                    prev_note = Some(self.note.clone());
+                }
+                self.note = Some(next_note);
             }
         }
         let (phase, text) = describe(tool, args, scene);
+        self.next_id += 1;
         let call = Call {
+            id: self.next_id,
             phase: phase.unwrap_or(self.phase.unwrap_or(Phase::Building)),
             text,
-            started: now,
             minor: phase.is_none(),
             said: tool == "report_progress",
             hands_over: tool == "finish_revision",
+            prev_note,
+            prev_focus,
         };
         if !call.minor {
             self.phase = Some(call.phase);
@@ -192,8 +204,16 @@ impl AgentActivity {
 
     pub fn end_at(&mut self, call: Call, ok: bool, message: &str, now: Instant) {
         self.last = Some(now);
-        if self.running.as_ref().is_some_and(|r| r.started == call.started) {
+        if self.running.as_ref().is_some_and(|r| r.id == call.id) {
             self.running = None;
+        }
+        if !ok {
+            if let Some(prev) = call.prev_note {
+                self.note = prev;
+            }
+            if let Some(prev) = call.prev_focus {
+                self.focus = prev;
+            }
         }
         if ok && call.hands_over {
             self.turn = None;
@@ -316,8 +336,15 @@ impl AgentActivity {
 
 fn note(args: &Value) -> Option<Note> {
     let text = args["text"].as_str()?.trim();
-    let step = args["step"].as_u64().zip(args["steps"].as_u64());
-    (!text.is_empty()).then(|| Note { text: text.to_string(), step })
+    if text.is_empty() {
+        return None;
+    }
+    let step = match (args["step"].as_u64(), args["steps"].as_u64()) {
+        (Some(step), Some(steps)) if steps > 0 && (1..=steps).contains(&step) => Some((step, steps)),
+        (None, None) => None,
+        _ => return None,
+    };
+    Some(Note { text: text.to_string(), step })
 }
 
 /// What a tool does, as "Adding “Lamp”". No phase: it does not say what the agent is up to.
@@ -513,6 +540,46 @@ mod tests {
         }
         a.call("get_feedback_state", json!({"new_wait": true}));
         assert_eq!(a.after(S), Presence::Listening);
+    }
+
+    #[test]
+    fn background_poll_after_long_tool_keeps_active_work_and_bad_progress_does_not_clobber_note() {
+        let mut a = Agent::new(&["Fix hinge"]);
+        a.call("get_feedback_state", json!({"new_wait": true}));
+        a.call("report_progress", json!({"text": "Cutting hinge", "comment_id": 1, "step": 1, "steps": 3}));
+        // Simulate a heavy tool taking 5 seconds (> LISTENING = 3s) before the background poll resumes.
+        a.now += 5 * S;
+        a.call("get_feedback_state", json!({"new_wait": false}));
+        let w = a.work(S);
+        assert_eq!(w.note, Some(Note { text: "Cutting hinge".into(), step: Some((1, 3)) }));
+        assert_eq!(w.comments, [1]);
+
+        // An invalid report_progress (out-of-range step or empty text) must not clobber the valid note.
+        let bad_step = a.activity.begin_at(
+            "report_progress",
+            &json!({"text": "Broken", "step": 5, "steps": 3}),
+            &a.scene,
+            a.now,
+        ).unwrap();
+        a.activity.end_at(bad_step, false, "step exceeds steps", a.now);
+        assert_eq!(a.work(S).note, Some(Note { text: "Cutting hinge".into(), step: Some((1, 3)) }));
+
+        let empty_text = a.activity.begin_at(
+            "report_progress",
+            &json!({"text": "   "}),
+            &a.scene,
+            a.now,
+        ).unwrap();
+        a.activity.end_at(empty_text, false, "text empty", a.now);
+        assert_eq!(a.work(S).note, Some(Note { text: "Cutting hinge".into(), step: Some((1, 3)) }));
+
+        // A quick call on the exact same Instant must not clear an already-running operation.
+        let heavy = a.activity.begin_at("boolean", &json!({"object_id": 1}), &a.scene, a.now).unwrap();
+        let quick = a.activity.begin_at("get_scene_info", &json!({}), &a.scene, a.now).unwrap();
+        a.activity.end_at(quick, true, "ok", a.now);
+        assert!(a.activity.is_running());
+        a.activity.end_at(heavy, true, "ok", a.now);
+        assert!(!a.activity.is_running());
     }
 
     #[test]

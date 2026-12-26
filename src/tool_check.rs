@@ -91,10 +91,44 @@ fn check_value(spec: &Value, value: &Value) -> Result<(), (String, String)> {
     match spec["type"].as_str() {
         Some("string") if !value.is_string() => return wrong_kind("text"),
         Some("boolean") if !value.is_boolean() => return wrong_kind("true or false"),
-        Some("object") if !value.is_object() => return wrong_kind("an object"),
-        // Handlers read whole numbers as unsigned; the ones with fixed choices also take others.
-        Some("integer") if value.as_u64().is_none() && spec["enum"].is_null() => {
+        Some("object") => {
+            let Some(obj) = value.as_object() else {
+                return wrong_kind("an object");
+            };
+            if let Some(properties) = spec["properties"].as_object() {
+                if let Some(required) = spec["required"].as_array() {
+                    for req in required.iter().filter_map(Value::as_str) {
+                        if obj.get(req).is_none_or(Value::is_null) {
+                            return fail(format!("needs `{req}`"));
+                        }
+                    }
+                }
+                for (key, val) in obj.iter().filter(|(_, v)| !v.is_null()) {
+                    if let Some(prop_spec) = properties.get(key) {
+                        check_value(prop_spec, val)
+                            .map_err(|(place, problem)| (format!(".{key}{place}"), problem))?;
+                    } else {
+                        let names = || properties.keys().map(String::as_str);
+                        return Err((
+                            format!(".{key}"),
+                            match closest(key, names()) {
+                                Some(name) => format!("is not a known field; did you mean `{name}`?"),
+                                None => format!(
+                                    "is not a known field. Allowed: {}",
+                                    names().collect::<Vec<_>>().join(", ")
+                                ),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        // Handlers read whole numbers as unsigned; the ones with fixed choices also take negative whole numbers.
+        Some("integer") if spec["enum"].is_null() && value.as_u64().is_none() => {
             return wrong_kind("a whole number, 0 or more");
+        }
+        Some("integer") if !spec["enum"].is_null() && value.as_i64().is_none() && value.as_u64().is_none() => {
+            return wrong_kind("a whole number");
         }
         Some("integer" | "number") => {
             let Some(number) = value.as_f64().filter(|n| (*n as f32).is_finite()) else {
@@ -365,6 +399,31 @@ mod tests {
         for tool in ["save_project", "open_project", "new_project"] {
             check_args(tool, &json!({"thumbnail": true})).unwrap();
         }
+        // Nested object schemas (such as batch commands) validate keys and required fields,
+        // and enum-constrained integers still reject fractional numbers.
+        let bad_args = Editor::new()
+            .refused("batch", json!({"commands": [{"tool": "delete_object", "arguments": {"object_id": 1}}]}));
+        assert!(bad_args.contains("not a known field") && bad_args.contains("args"), "{bad_args}");
+        assert!(
+            Editor::new()
+                .refused("batch", json!({"commands": [{"tool": "delete_object", "arg": {"object_id": 1}}]}))
+                .contains("did you mean `args`?")
+        );
+        assert!(
+            Editor::new()
+                .refused("batch", json!({"commands": [{"args": {}}]}))
+                .contains("needs `tool`")
+        );
+        assert!(
+            Editor::new()
+                .refused("set_texture", json!({"text": "A", "side": "front", "rotate_deg": 90.5}))
+                .contains("must be a whole number")
+        );
+        assert!(
+            Editor::new()
+                .refused("capture_studio", json!({"tab": 1.5}))
+                .contains("must be a whole number")
+        );
     }
 
     #[test]

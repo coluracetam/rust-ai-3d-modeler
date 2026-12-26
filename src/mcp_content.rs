@@ -77,6 +77,7 @@ fn captured_files(tool: &str, response: &IpcResponse) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
     for result in response.data["results"].as_array().into_iter().flatten().rev() {
         if result["ok"] == true
+            && result["undone"] != true
             && is_capture(result["tool"].as_str().unwrap_or_default())
             && let Some(file) = path(&result["data"])
             // Several captures into one file: only the last one is still in it.
@@ -158,6 +159,16 @@ mod tests {
         assert_eq!(captured_files("batch", &batch(&results)), [large.clone(), small.clone()]);
         results.extend((0..9).map(|i| done("capture_viewport", &format!("{i}.png"))));
         assert_eq!(captured_files("batch", &batch(&results)), ["5.png", "6.png", "7.png", "8.png"]);
+
+        // Rolled-back batch captures must not be attached.
+        let rolled_back = IpcResponse::error("failed later");
+        let mut rolled_back = rolled_back;
+        rolled_back.data = json!({
+            "results": [
+                { "tool": "capture_viewport", "ok": true, "undone": true, "data": { "path": small } }
+            ]
+        });
+        assert!(captured_files("batch", &rolled_back).is_empty());
 
         for path in [small, large] {
             fs::remove_file(path).unwrap();
