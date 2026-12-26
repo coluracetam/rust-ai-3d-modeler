@@ -117,11 +117,12 @@ fn bevel_region(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
             *vertex_normal.entry(u).or_default() += n;
         }
     }
-    let boundary: Vec<(usize, usize)> = directed
+    let mut boundary: Vec<(usize, usize)> = directed
         .iter()
         .copied()
         .filter(|&(u, v)| !directed.contains(&(v, u)))
         .collect();
+    boundary.sort_unstable();
     if boundary.is_empty() {
         return Err("The selection has no open border to bevel; select a region, not a whole closed part".into());
     }
@@ -201,20 +202,9 @@ pub fn axis_index(axis: &str) -> Result<usize, String> {
 
 /// A copy of `mesh` reflected across the local plane through the origin normal to `axis`.
 pub fn mirrored(mesh: &Mesh, axis: usize) -> Mesh {
-    let mut m = Mesh::new(
-        mesh.positions
-            .iter()
-            .map(|p| {
-                let mut q = *p;
-                q[axis] = -q[axis];
-                q
-            })
-            .collect(),
-        mesh.faces.iter().map(|f| f.iter().rev().copied().collect()).collect(),
-    );
-    m.colors = mesh.colors.clone();
-    m.recalculate_normals();
-    m
+    let mut scale = Vec3::ONE;
+    scale[axis] = -1.0;
+    join_copies(mesh, &[Mat4::from_scale(scale)])
 }
 
 /// Append `other` (already in this mesh's space) to `mesh`.
@@ -226,27 +216,77 @@ pub fn append(mesh: &mut Mesh, other: &Mesh) {
 /// `append` without working out the normals again, for adding many pieces in a row.
 pub fn join(mesh: &mut Mesh, other: &Mesh) {
     let base = mesh.positions.len();
+    let v = other.positions.len();
     mesh.positions.extend_from_slice(&other.positions);
     mesh.normals.extend_from_slice(&other.normals);
-    let mut colors = other.colors.to_vec();
-    colors.resize(other.positions.len(), [0.8, 0.8, 0.8]);
     mesh.colors.resize(base, [0.8, 0.8, 0.8]);
-    mesh.colors.extend(colors);
+    let given = other.colors.len().min(v);
+    mesh.colors.extend_from_slice(&other.colors[..given]);
+    mesh.colors.resize(base + v, [0.8, 0.8, 0.8]);
     mesh.faces
         .extend(other.faces.iter().map(|f| f.iter().map(|i| i + base).collect::<Vec<_>>()));
 }
 
-pub fn transformed(mesh: &Mesh, m: Mat4) -> Mesh {
-    let mut out = Mesh::new(
-        mesh.positions.iter().map(|p| m.transform_point3(*p)).collect(),
-        mesh.faces.to_vec(),
-    );
-    out.colors = mesh.colors.clone();
-    if m.determinant() < 0.0 {
-        flip_faces(&mut out);
+/// Appends `source`, moved by `m`, straight into the target buffers without building a temporary
+/// mesh or recalculating normals.
+pub fn join_transformed_into(
+    positions: &mut Vec<Vec3>,
+    colors: &mut Vec<[f32; 3]>,
+    faces: &mut Vec<Vec<usize>>,
+    source: &Mesh,
+    m: Mat4,
+    tint: Option<[f32; 3]>,
+) {
+    let base = positions.len();
+    let v = source.positions.len();
+    if m == Mat4::IDENTITY {
+        positions.extend_from_slice(&source.positions);
+    } else {
+        positions.extend(source.positions.iter().map(|&p| m.transform_point3(p)));
     }
-    out.recalculate_normals();
-    out
+    let given = source.colors.len().min(v);
+    match tint {
+        Some(t) => {
+            colors.extend(source.colors[..given].iter().map(|c| [c[0] * t[0], c[1] * t[1], c[2] * t[2]]));
+            colors.resize(base + v, t);
+        }
+        None => {
+            colors.extend_from_slice(&source.colors[..given]);
+            colors.resize(base + v, [1.0, 1.0, 1.0]);
+        }
+    }
+    if m.determinant() < 0.0 {
+        faces.extend(source.faces.iter().map(|f| f.iter().rev().map(|&i| i + base).collect()));
+    } else {
+        faces.extend(source.faces.iter().map(|f| f.iter().map(|&i| i + base).collect()));
+    }
+}
+
+/// Finishes buffers filled with `join_transformed_into` in one normal pass.
+pub fn mesh_from_parts(positions: Vec<Vec3>, colors: Vec<[f32; 3]>, faces: Vec<Vec<usize>>) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.positions = positions.into();
+    mesh.colors = colors.into();
+    mesh.faces = faces.into();
+    mesh.recalculate_normals();
+    mesh
+}
+
+/// Joins one copy of `source` per transform into a single mesh, with one allocation and one normal
+/// pass.
+pub fn join_copies(source: &Mesh, transforms: &[Mat4]) -> Mesh {
+    let n = transforms.len();
+    let mut positions = Vec::with_capacity(source.positions.len() * n);
+    let mut colors = Vec::with_capacity(source.positions.len() * n);
+    let mut faces = Vec::with_capacity(source.faces.len() * n);
+    for &m in transforms {
+        join_transformed_into(&mut positions, &mut colors, &mut faces, source, m, None);
+    }
+    mesh_from_parts(positions, colors, faces)
+}
+
+pub fn transformed(mesh: &Mesh, m: Mat4) -> Mesh {
+    join_copies(mesh, &[m])
 }
 
 /// Scales the mesh itself, for edits measured at the size a part has in the scene.
@@ -925,14 +965,25 @@ pub fn boolean(
         if disjoint {
             return match op {
                 BooleanOp::Union => {
-                    let mut joined = target.clone();
-                    let mut placed = transformed(tool, target_m.inverse() * tool_m);
+                    let verts = target.positions.len() + tool.positions.len();
+                    let faces = target.faces.len() + tool.faces.len();
+                    let mut positions = Vec::with_capacity(verts);
+                    let mut colors = Vec::with_capacity(verts);
+                    let mut out_faces = Vec::with_capacity(faces);
+                    join_transformed_into(&mut positions, &mut colors, &mut out_faces, target, Mat4::IDENTITY, None);
+                    let before = colors.len();
+                    join_transformed_into(
+                        &mut positions,
+                        &mut colors,
+                        &mut out_faces,
+                        tool,
+                        target_m.inverse() * tool_m,
+                        None,
+                    );
                     if tool.colors.len() < tool.positions.len() {
-                        placed.colors = vec![tool_color; placed.positions.len()].into();
+                        colors[before..].fill(tool_color);
                     }
-                    joined.selected_faces.clear();
-                    append(&mut joined, &placed);
-                    Ok(joined)
+                    Ok(mesh_from_parts(positions, colors, out_faces))
                 }
                 BooleanOp::Subtract => Err(NOTHING_TO_CUT.into()),
                 BooleanOp::Intersect => {

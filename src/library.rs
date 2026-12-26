@@ -10,7 +10,6 @@ use crate::scene::{Scene, SceneObject};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +121,35 @@ pub fn clean_name(name: &str, what: &str) -> Result<String, String> {
         return Err(format!(
             "The {what} name '{name}' cannot start or end with a dot or contain / \\ : * ? \" < > |"
         ));
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let is_windows_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return Err(format!("The {what} name '{name}' is a reserved system file name"));
     }
     Ok(name.to_string())
 }
@@ -247,7 +275,14 @@ pub fn delete_section(root: &Path, section: &str, subsection: Option<&str>) -> R
         let occupied = fs::read_dir(dir)
             .map_err(|e| e.to_string())?
             .flatten()
-            .any(|e| !e.path().is_dir() || (subsection.is_some() || *dir != section_dir));
+            .any(|e| {
+                let p = e.path();
+                if subsection.is_none() && *dir == section_dir {
+                    !dirs.contains(&p)
+                } else {
+                    true
+                }
+            });
         if occupied {
             return Err("Only empty sections can be deleted; move or delete its assets first".into());
         }
@@ -456,13 +491,18 @@ pub fn move_asset(root: &Path, info: &AssetInfo, section: &str, subsection: &str
         return Ok(info.clone());
     }
     let folded_name = name.to_lowercase();
-    if target.exists() || asset_names(&dir).iter().any(|existing| {
+    // Windows and macOS find the asset itself under its new name when only the capitals change.
+    let from_dir = Path::new(&info.path).parent().unwrap_or(Path::new("."));
+    let case_only = from_dir == dir && info.name.to_lowercase() == folded_name;
+    if (!case_only && target.exists()) || asset_names(&dir).iter().any(|existing| {
         existing.to_lowercase() == folded_name
             && dir.join(format!("{existing}{ASSET_EXT}")) != Path::new(&info.path)
     }) {
         return Err(format!("'{section}/{subsection}/{name}' already exists"));
     }
-    let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
+    if !case_only {
+        let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
+    }
     move_files(info, &dir, "", &name)?;
     Ok(asset_info(&dir, &section, &subsection, &name))
 }
@@ -835,32 +875,29 @@ pub fn dispatch(
             ))
         }
         "library_export" => {
-            let directory = PathBuf::from(text("directory").ok_or("Missing 'directory' to export into")?);
+            let directory = PathBuf::from(crate::project::expand_home(
+                text("directory").ok_or("Missing 'directory' to export into")?,
+            ));
+            let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err("Scale must be a positive number".into());
+            }
             let options = ExportOptions {
                 target: ExportTarget::from_name(text("target").unwrap_or("godot"))?,
                 collision: crate::gltf::Collision::from_name(text("collision").unwrap_or("none"))?,
                 merge: args["merge"].as_bool(),
-                scale: args["scale"].as_f64().unwrap_or(1.0) as f32,
+                scale,
                 max_triangles: args["max_triangles"].as_u64().filter(|&b| b > 0).map(|b| b as usize),
                 bake_texture: crate::gltf::parse_bake_texture(args, None)?,
             };
             let assets: Vec<AssetInfo> = match (&args["assets"], text("asset")) {
-                (Value::Array(references), None) => {
-                    let by_reference: HashMap<_, _> = list(&root)
-                        .into_iter()
-                        .flat_map(|section| section.subsections)
-                        .flat_map(|subsection| subsection.assets)
-                        .map(|asset| (asset.reference(), asset))
-                        .collect();
-                    references
-                        .iter()
-                        .map(|reference| {
-                            let reference = reference.as_str().ok_or("Asset references must be strings")?;
-                            by_reference.get(reference).cloned()
-                                .ok_or_else(|| format!("No library asset named '{reference}'"))
-                        })
-                        .collect::<Result<_, _>>()?
-                }
+                (Value::Array(references), None) => references
+                    .iter()
+                    .map(|reference| {
+                        let reference = reference.as_str().ok_or("Asset references must be strings")?;
+                        find_asset(&root, reference)
+                    })
+                    .collect::<Result<_, _>>()?,
                 (Value::Null, Some(reference)) => vec![find_asset(&root, reference)?],
                 (Value::Null, None) => list(&root)
                     .into_iter()
@@ -1046,6 +1083,8 @@ mod tests {
         create_section(&root, "Props", Some("Empty")).unwrap();
         assert!(create_section(&root, "../escape", None).is_err());
         assert!(clean_name(".hidden", "section").is_err());
+        assert!(clean_name("CON", "asset").is_err());
+        assert!(clean_name("nul.txt", "asset").is_err());
         let info = save_asset(&root, &scene, &[2], options("Props", "Lights", "Lamp")).unwrap();
         assert!(delete_section(&root, "Props", None).is_err());
         assert!(root.join("Props/Empty").is_dir(), "a refused delete removes nothing");
@@ -1114,7 +1153,7 @@ mod tests {
         let godot = run(&mut scene, "library_export", json!({ "directory": out, "collision": "box" }));
         assert!(godot.ok, "{}", godot.message);
         let entry = &godot.data["exported"][0];
-        assert!(entry["path"].as_str().unwrap().ends_with("furniture/general/oak_chair.glb"));
+        assert!(Path::new(entry["path"].as_str().unwrap()).ends_with("furniture/general/oak_chair.glb"));
         assert_eq!((entry["meshes"].as_u64(), entry["collision_shapes"].as_u64()), (Some(1), Some(1)));
         assert!(godot.message.contains("not inside a Godot project"));
         let blender = run(
@@ -1123,7 +1162,7 @@ mod tests {
             json!({ "directory": out, "asset": "Oak chair", "target": "blender", "collision": "box" }),
         );
         let entry = &blender.data["exported"][0];
-        assert!(entry["path"].as_str().unwrap().ends_with("Furniture/General/Oak chair.glb"));
+        assert!(Path::new(entry["path"].as_str().unwrap()).ends_with("Furniture/General/Oak chair.glb"));
         assert_eq!((entry["meshes"].as_u64(), entry["collision_shapes"].as_u64()), (Some(2), Some(0)));
         let back = crate::io::import_file(Path::new(entry["path"].as_str().unwrap())).unwrap();
         assert_eq!(back.parts.len(), 2);
@@ -1176,5 +1215,61 @@ mod tests {
         scene.clear_all_selections();
         scene.selected_object = None;
         assert!(parts_from_args(&scene, &json!({})).is_err());
+    }
+
+    #[test]
+    fn library_export_lookup_hidden_section_and_case_rename() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_lib_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let mut scene = chair_scene();
+        let (mut camera, mut history, mut ui) = (OrbitCamera::default(), UndoHistory::default(), crate::ui::UiState::default());
+        let mut run = |scene: &mut Scene, tool: &str, args: Value| {
+            crate::ipc::execute_ipc_command(
+                &IpcRequest { tool: tool.into(), args },
+                scene,
+                &mut camera,
+                &mut history,
+                &mut ui,
+                &mut ViewportShading::StudioLit,
+                &mut false,
+                &mut true,
+            )
+        };
+
+        // Save with a fake thumbnail and verify case-only rename keeps the thumbnail.
+        let saved = run(&mut scene, "library_save_asset", json!({
+            "name": "oak chair", "section": "Furniture", "subsection": "Seating", "group": "Chair", "thumbnail": false
+        }));
+        assert!(saved.ok, "{}", saved.message);
+        let thumb = Path::new(saved.data["path"].as_str().unwrap()).with_file_name("oak chair.png");
+        fs::write(&thumb, b"png").unwrap();
+        let renamed = run(&mut scene, "library_move_asset", json!({
+            "asset": "Furniture/Seating/oak chair", "name": "Oak Chair"
+        }));
+        assert!(renamed.ok, "{}", renamed.message);
+        assert!(Path::new(renamed.data["path"].as_str().unwrap()).with_file_name("Oak Chair.png").exists());
+
+        // library_export `assets` accepts case-insensitive references and short names, and rejects scale <= 0.
+        let out = root.join("exported");
+        assert!(!run(&mut scene, "library_export", json!({ "directory": out, "assets": ["Oak Chair"], "scale": 0 })).ok);
+        let exported = run(&mut scene, "library_export", json!({
+            "directory": out,
+            "assets": ["furniture/seating/oak chair"],
+        }));
+        assert!(exported.ok, "{}", exported.message);
+        let exported_short = run(&mut scene, "library_export", json!({
+            "directory": out.join("short"),
+            "assets": ["oak chair"],
+        }));
+        assert!(exported_short.ok, "{}", exported_short.message);
+
+        // A hidden directory inside a section prevents deleting sibling empty subsections.
+        create_section(&root, "Props", Some("EmptySub")).unwrap();
+        fs::create_dir_all(root.join("Props/.hidden")).unwrap();
+        assert!(delete_section(&root, "Props", None).is_err());
+        assert!(root.join("Props/EmptySub").is_dir(), "refused delete must leave sibling subsections intact");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

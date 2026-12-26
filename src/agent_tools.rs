@@ -187,7 +187,8 @@ pub fn frame_camera(camera: &mut OrbitCamera, bounds: (Vec3, Vec3), padding: f32
     let radius = ((bounds.1 - bounds.0).length() * 0.5).max(0.01);
     let half = (camera.fov_y_radians * 0.5)
         .min(((camera.fov_y_radians * 0.5).tan() * camera.aspect).atan());
-    camera.distance = (radius / half.sin().max(0.1) * padding).clamp(crate::camera::MIN_DISTANCE, 400.0);
+    camera.distance = (radius / half.sin().max(0.1) * padding.max(0.1))
+        .clamp(crate::camera::MIN_DISTANCE, crate::camera::MAX_DISTANCE);
 }
 
 fn view_direction(name: &str) -> Option<Vec3> {
@@ -597,7 +598,7 @@ pub fn dispatch(
                     "object_id": obj.id,
                     "name": obj.name,
                     "space": "world",
-                    "units": scene.units,
+                    "units": "m",
                     "scope": scope,
                     "object_world_bounds_min": round3(wb.0),
                     "object_world_bounds_max": round3(wb.1),
@@ -625,8 +626,8 @@ pub fn dispatch(
                 let segments: Vec<f32> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
                 let total: f32 = segments.iter().sum();
                 return Some(IpcResponse::success(
-                    format!("Distance {total:.4} {}", scene.units),
-                    json!({"distance": total, "segments": segments, "delta": round3(pts[pts.len() - 1] - pts[0])}),
+                    format!("Distance {total:.4} m"),
+                    json!({"distance": total, "units": "m", "segments": segments, "delta": round3(pts[pts.len() - 1] - pts[0])}),
                 ));
             }
             let Some(a) = resolve_object_index(scene, args) else {
@@ -836,6 +837,9 @@ pub fn dispatch(
                     .compute_smart_surface(tri!(need_seed(seed, count)), f32_arg(args, "crease_deg", 32.0)),
                 "normal" => {
                     let n = parse_vec3(&args["normal"], Vec3::Y).normalize_or_zero();
+                    if n == Vec3::ZERO {
+                        return Some(IpcResponse::error("normal must be a non-zero [x, y, z] direction"));
+                    }
                     let to_space = if world { model.inverse().transpose() } else { Mat4::IDENTITY };
                     let facing = |f: usize| {
                         to_space.transform_vector3(obj.mesh.face_normal(f)).normalize_or_zero().dot(n)
@@ -854,12 +858,17 @@ pub fn dispatch(
                 }
                 "path" => {
                     let (Some(from), Some(to)) = (
-                        args.get("from_face").and_then(|v| v.as_u64()),
-                        args.get("to_face").and_then(|v| v.as_u64()),
+                        args.get("from_face").and_then(|v| v.as_u64()).map(|v| v as usize),
+                        args.get("to_face").and_then(|v| v.as_u64()).map(|v| v as usize),
                     ) else {
                         return Some(IpcResponse::error("mode=path needs from_face and to_face"));
                     };
-                    match obj.mesh.face_path(from as usize, to as usize) {
+                    if from >= count || to >= count {
+                        return Some(IpcResponse::error(format!(
+                            "from_face ({from}) and to_face ({to}) must be below {count}"
+                        )));
+                    }
+                    match obj.mesh.face_path(from, to) {
                         Some(p) => p.into_iter().collect(),
                         None => return Some(IpcResponse::error("No connected path between those faces")),
                     }
@@ -1025,13 +1034,15 @@ pub fn dispatch(
             }
             history.record(format!("MCP: deform {mode}"), scene);
             let obj = &mut scene.objects[idx];
-            if !bool_arg(args, "selected_only", true) {
-                obj.mesh.selected_faces.clear();
-            }
+            let saved_selection = (!bool_arg(args, "selected_only", true))
+                .then(|| std::mem::take(&mut obj.mesh.selected_faces));
             let scale = obj.transform.scale.abs();
             crate::modeling::stretch(&mut obj.mesh, scale);
             let moved = tri!(ops::deform(&mut obj.mesh, axis, kind));
             crate::modeling::stretch(&mut obj.mesh, scale.recip());
+            if let Some(selected) = saved_selection {
+                obj.mesh.selected_faces = selected;
+            }
             let b = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             IpcResponse::success(
                 format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
@@ -1147,12 +1158,8 @@ pub fn dispatch(
             let mut ids = Vec::new();
             let mut warnings = Vec::new();
             if bool_arg(args, "merge", true) {
-                let mut merged = Mesh::default();
-                for m in &transforms {
-                    crate::modeling::join(&mut merged, &crate::modeling::transformed(&template.mesh, *m * base));
-                }
-                merged.recalculate_normals();
-                merged.bump_version();
+                let placed: Vec<Mat4> = transforms.iter().map(|m| *m * base).collect();
+                let merged = crate::modeling::join_copies(&template.mesh, &placed);
                 let mut obj = template.clone();
                 obj.id = scene.alloc_id();
                 obj.name = name.clone();
@@ -1226,7 +1233,16 @@ pub fn dispatch(
 
         // ----------------------------------------------------------------- captures
         "capture_views" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/rust_modeler_views.png");
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(crate::project::expand_home)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("rust_modeler_views.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let names: Vec<String> = match args.get("views").and_then(|v| v.as_array()) {
                 Some(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect(),
                 None => ["iso", "front", "right", "top"].iter().map(|s| s.to_string()).collect(),
@@ -1292,7 +1308,7 @@ pub fn dispatch(
                     sheet.put_pixel(x, r * cell_h, image::Rgba([60, 72, 90, 255]));
                 }
             }
-            tri!(save_rgba_image(&sheet, Path::new(path)));
+            tri!(save_rgba_image(&sheet, Path::new(&path)));
             IpcResponse::success(
                 format!("Rendered {} view(s) into {path}", names.len()),
                 json!({
@@ -1380,7 +1396,8 @@ pub fn dispatch(
 
             // What it shows: a PNG file, or text drawn to fit the rectangle.
             let image = if let Some(path) = args["image_path"].as_str() {
-                tri!(TextureImage::load(Path::new(path)))
+                let expanded = crate::project::expand_home(path);
+                tri!(TextureImage::load(Path::new(&expanded)))
             } else if let Some(text) = args["text"].as_str() {
                 let resolution = usize_arg(args, "resolution", 512).clamp(32, crate::texture::MAX_IMAGE_SIDE as usize) as f32;
                 let (px_w, px_h) = if width >= height {

@@ -235,15 +235,24 @@ pub fn weld(mesh: &mut Mesh, tolerance: f32) -> usize {
     let mut map: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut remap = vec![0usize; before];
     let mut positions = Vec::new();
-    let mut colors = Vec::new();
+    let mut color_sums: Vec<Vec3> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
     for (i, &p) in mesh.positions.iter().enumerate() {
         let id = *map.entry(key(p)).or_insert_with(|| {
             positions.push(p);
-            colors.push(mesh.colors[i]);
+            color_sums.push(Vec3::ZERO);
+            counts.push(0);
             positions.len() - 1
         });
+        color_sums[id] += Vec3::from_array(mesh.colors[i]);
+        counts[id] += 1;
         remap[i] = id;
     }
+    let colors: Vec<[f32; 3]> = color_sums
+        .into_iter()
+        .zip(counts)
+        .map(|(sum, n)| (sum / n as f32).to_array())
+        .collect();
     let mut selected = HashSet::new();
     let mut faces = Vec::with_capacity(mesh.faces.len());
     for (fi, face) in mesh.faces.iter().enumerate() {
@@ -277,6 +286,20 @@ pub fn weld(mesh: &mut Mesh, tolerance: f32) -> usize {
 
 /// Close open boundaries with new faces. Returns how many holes were filled.
 pub fn fill_holes(mesh: &mut Mesh) -> usize {
+    // Skip welding (which merges painted split corners) when the mesh already has no open edges.
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let mut pos_edges: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
+    for face in &mesh.faces {
+        for i in 0..face.len() {
+            let (a, b) = (grid.place(mesh.positions[face[i]]), grid.place(mesh.positions[face[(i + 1) % face.len()]]));
+            if a != b {
+                *pos_edges.entry(if a <= b { (a, b) } else { (b, a) }).or_default() += 1;
+            }
+        }
+    }
+    if !pos_edges.values().any(|&c| c == 1) {
+        return 0;
+    }
     weld(mesh, 1e-5);
     let mut directed: HashSet<(usize, usize)> = HashSet::new();
     for face in &mesh.faces {
@@ -347,14 +370,25 @@ pub fn bridge_selected(mesh: &mut Mesh) -> Result<usize, String> {
             sel.len()
         ));
     }
+    if sel[0] >= mesh.faces.len() || sel[1] >= mesh.faces.len() {
+        return Err("selected face index is out of range".into());
+    }
     let a = mesh.faces[sel[0]].clone();
     let b = mesh.faces[sel[1]].clone();
+    if a.len() < 3 || b.len() < 3 {
+        return Err("bridge needs two faces with at least 3 corners".into());
+    }
     if a.len() != b.len() {
         return Err(format!(
             "bridge needs two faces with the same number of corners ({} vs {})",
             a.len(),
             b.len()
         ));
+    }
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let a_pts: HashSet<_> = a.iter().map(|&vi| grid.place(mesh.positions[vi])).collect();
+    if b.iter().any(|&vi| a_pts.contains(&grid.place(mesh.positions[vi]))) {
+        return Err("cannot bridge faces that share a corner; select two separate faces".into());
     }
     let n = a.len();
     let b_rev: Vec<usize> = b.iter().rev().copied().collect();
@@ -382,11 +416,11 @@ pub fn bridge_selected(mesh: &mut Mesh) -> Result<usize, String> {
 
 /// One or more rounds of Catmull-Clark subdivision: quads everywhere, rounded form.
 pub fn subdivide_smooth(mesh: &mut Mesh, levels: usize) -> Result<(), String> {
+    weld(mesh, 1e-5);
     for _ in 0..levels.clamp(1, 4) {
         if mesh.faces.len() > 400_000 {
             return Err("mesh is too dense to subdivide again".into());
         }
-        weld(mesh, 1e-5);
         catmull_clark_once(mesh);
     }
     mesh.selected_faces.clear();
@@ -500,18 +534,23 @@ pub fn decimate(mesh: &mut Mesh, target: usize) -> crate::bake::Simplified {
 
 /// Relax the selected faces' vertices toward their neighbours (whole mesh when nothing is selected).
 pub fn smooth_vertices(mesh: &mut Mesh, strength: f32, iterations: usize) {
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let key = |p: Vec3| grid.place(p);
     let targets: HashSet<usize> = if mesh.selected_faces.is_empty() {
         (0..mesh.positions.len()).collect()
     } else {
-        mesh.selected_faces
+        // Move split vertices that share a corner with the selection so hard/painted edges stay closed.
+        let selected_keys: HashSet<(i32, i32, i32)> = mesh
+            .selected_faces
             .iter()
             .filter_map(|&f| mesh.faces.get(f))
             .flatten()
-            .copied()
+            .map(|&v| key(mesh.positions[v]))
+            .collect();
+        (0..mesh.positions.len())
+            .filter(|&v| selected_keys.contains(&key(mesh.positions[v])))
             .collect()
     };
-    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
-    let key = |p: Vec3| grid.place(p);
     for _ in 0..iterations.clamp(1, 50) {
         // Neighbours by welded position, so split vertices move together.
         let mut neighbours: HashMap<(i32, i32, i32), (Vec3, f32)> = HashMap::new();
@@ -559,16 +598,18 @@ pub fn deform(mesh: &mut Mesh, axis: usize, kind: Deform) -> Result<usize, Strin
     let targets: Vec<usize> = if mesh.selected_faces.is_empty() {
         (0..mesh.positions.len()).collect()
     } else {
-        let set: HashSet<usize> = mesh
+        // Include coincident split corners so deforming part of a cube or painted mesh stays watertight.
+        let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+        let selected_keys: HashSet<(i32, i32, i32)> = mesh
             .selected_faces
             .iter()
             .filter_map(|&f| mesh.faces.get(f))
             .flatten()
-            .copied()
+            .map(|&v| grid.place(mesh.positions[v]))
             .collect();
-        let mut v: Vec<usize> = set.into_iter().collect();
-        v.sort_unstable();
-        v
+        (0..mesh.positions.len())
+            .filter(|&v| selected_keys.contains(&grid.place(mesh.positions[v])))
+            .collect()
     };
     if targets.is_empty() {
         return Err("nothing to deform".into());
@@ -1101,5 +1142,39 @@ mod decimate_tests {
         assert!(worst < 0.06, "{worst}");
         // One vertex per place: a gradient is not split into facets.
         assert_eq!(weld(&mut ball.clone(), 1e-5), 0);
+    }
+
+    #[test]
+    fn fill_holes_weld_smooth_and_deform_preserve_paint_and_stay_closed() {
+        let mut cube = Mesh::cube(1.0);
+        let red = [1.0, 0.0, 0.0];
+        let blue = [0.0, 0.0, 1.0];
+        paint_faces(&mut cube, &HashSet::from([0]), red, 1.0);
+        paint_faces(&mut cube, &HashSet::from([1]), blue, 1.0);
+
+        // Already-closed painted mesh: fill_holes does nothing and keeps split vertex colors intact.
+        let colors_before = cube.colors.clone();
+        assert_eq!(fill_holes(&mut cube), 0);
+        assert_eq!(cube.colors, colors_before);
+
+        // Partial-selection smooth and deform keep a split-vertex cube watertight.
+        let mut subdivided = dense_box();
+        let top: HashSet<usize> = (0..subdivided.faces.len())
+            .filter(|&f| subdivided.face_center(f).y > 0.2)
+            .collect();
+        subdivided.selected_faces = top;
+        smooth_vertices(&mut subdivided, 0.5, 2);
+        let r = check_mesh(&subdivided);
+        assert!(r.watertight && r.boundary_edges == 0, "smooth cracked mesh: {r:?}");
+        deform(&mut subdivided, 1, Deform::Taper { factor: 0.6 }).unwrap();
+        let r = check_mesh(&subdivided);
+        assert!(r.watertight && r.boundary_edges == 0, "deform cracked mesh: {r:?}");
+
+        // Weld averages merged colors instead of arbitrarily dropping all but the first.
+        let mut two_colors = Mesh::cube(1.0);
+        paint_faces(&mut two_colors, &HashSet::from([0, 1, 2]), [1.0, 0.0, 0.0], 1.0);
+        paint_faces(&mut two_colors, &HashSet::from([3, 4, 5]), [0.0, 0.0, 1.0], 1.0);
+        weld(&mut two_colors, 1e-4);
+        assert!(two_colors.colors.iter().any(|c| c[0] > 0.1 && c[2] > 0.1), "expected blended corner colors");
     }
 }

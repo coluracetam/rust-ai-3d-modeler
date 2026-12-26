@@ -1,0 +1,985 @@
+<!doctype html>
+<html lang="en">
+<!-- Written by src/guide.rs from the app's tool list. To change it, change the tool and run: UPDATE_GUIDE=1 cargo test --locked guide -->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Every agent tool · Spatial Studio</title>
+<meta name="description" content="All 71 tools that Spatial Studio gives an AI agent, with everything each one accepts.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="guide/icon.svg" type="image/svg+xml">
+<link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="guide/site.css">
+<script src="guide/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to the text</a>
+<header class="top">
+  <a class="brand" href="./"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
+  <nav aria-label="Pages">
+    <a href="./">Guide</a>
+    <a href="controls.html">Every control</a>
+    <a href="tools.html" aria-current="page">Agent tools</a>
+    <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+  </nav>
+</header>
+<div class="page">
+<details class="toc" open>
+  <summary>Contents</summary>
+  <nav aria-label="Contents">
+    <p>Comments</p>
+    <ul>
+      <li><a href="#wait_for_feedback">wait_for_feedback</a></li>
+      <li><a href="#get_comments">get_comments</a></li>
+      <li><a href="#select_comment_region">select_comment_region</a></li>
+      <li><a href="#report_progress">report_progress</a></li>
+      <li><a href="#update_comment">update_comment</a></li>
+      <li><a href="#resolve_comment">resolve_comment</a></li>
+      <li><a href="#reattach_comment">reattach_comment</a></li>
+      <li><a href="#send_comments">send_comments</a></li>
+      <li><a href="#delete_comment">delete_comment</a></li>
+    </ul>
+    <p>Revisions</p>
+    <ul>
+      <li><a href="#begin_revision">begin_revision</a></li>
+      <li><a href="#finish_revision">finish_revision</a></li>
+      <li><a href="#get_revisions">get_revisions</a></li>
+      <li><a href="#preview_revision">preview_revision</a></li>
+      <li><a href="#accept_revision">accept_revision</a></li>
+      <li><a href="#request_changes">request_changes</a></li>
+      <li><a href="#revert_revision">revert_revision</a></li>
+      <li><a href="#cancel_revision">cancel_revision</a></li>
+    </ul>
+    <p>Look and check</p>
+    <ul>
+      <li><a href="#get_scene_info">get_scene_info</a></li>
+      <li><a href="#capture_views">capture_views</a></li>
+      <li><a href="#capture_viewport">capture_viewport</a></li>
+      <li><a href="#capture_studio">capture_studio</a></li>
+      <li><a href="#set_camera_and_viewport">set_camera_and_viewport</a></li>
+      <li><a href="#query_geometry">query_geometry</a></li>
+      <li><a href="#measure">measure</a></li>
+      <li><a href="#check_mesh">check_mesh</a></li>
+    </ul>
+    <p>Make parts</p>
+    <ul>
+      <li><a href="#add_primitive">add_primitive</a></li>
+      <li><a href="#add_extrude">add_extrude</a></li>
+      <li><a href="#add_lathe">add_lathe</a></li>
+      <li><a href="#add_sweep">add_sweep</a></li>
+      <li><a href="#add_loft">add_loft</a></li>
+      <li><a href="#add_mesh">add_mesh</a></li>
+    </ul>
+    <p>Place and copy parts</p>
+    <ul>
+      <li><a href="#transform_object">transform_object</a></li>
+      <li><a href="#align_object">align_object</a></li>
+      <li><a href="#duplicate_object">duplicate_object</a></li>
+      <li><a href="#mirror_object">mirror_object</a></li>
+      <li><a href="#array_object">array_object</a></li>
+      <li><a href="#scatter_object">scatter_object</a></li>
+      <li><a href="#delete_object">delete_object</a></li>
+      <li><a href="#clear_scene">clear_scene</a></li>
+    </ul>
+    <p>Change a shape</p>
+    <ul>
+      <li><a href="#edit_mesh">edit_mesh</a></li>
+      <li><a href="#boolean">boolean</a></li>
+      <li><a href="#deform_object">deform_object</a></li>
+      <li><a href="#sculpt_stroke">sculpt_stroke</a></li>
+      <li><a href="#voxel_brush">voxel_brush</a></li>
+      <li><a href="#voxel_remesh">voxel_remesh</a></li>
+    </ul>
+    <p>Colour and texture</p>
+    <ul>
+      <li><a href="#set_material">set_material</a></li>
+      <li><a href="#paint_faces">paint_faces</a></li>
+      <li><a href="#set_texture">set_texture</a></li>
+    </ul>
+    <p>Select</p>
+    <ul>
+      <li><a href="#select_object">select_object</a></li>
+      <li><a href="#select_faces">select_faces</a></li>
+      <li><a href="#clear_selection">clear_selection</a></li>
+    </ul>
+    <p>Projects and files</p>
+    <ul>
+      <li><a href="#new_project">new_project</a></li>
+      <li><a href="#open_project">open_project</a></li>
+      <li><a href="#save_project">save_project</a></li>
+      <li><a href="#list_projects">list_projects</a></li>
+      <li><a href="#import_model">import_model</a></li>
+      <li><a href="#export_model">export_model</a></li>
+    </ul>
+    <p>Asset library</p>
+    <ul>
+      <li><a href="#library_list">library_list</a></li>
+      <li><a href="#library_show">library_show</a></li>
+      <li><a href="#library_save_asset">library_save_asset</a></li>
+      <li><a href="#library_insert_asset">library_insert_asset</a></li>
+      <li><a href="#library_export">library_export</a></li>
+      <li><a href="#library_create_section">library_create_section</a></li>
+      <li><a href="#library_move_asset">library_move_asset</a></li>
+      <li><a href="#library_delete_asset">library_delete_asset</a></li>
+      <li><a href="#library_delete_section">library_delete_section</a></li>
+    </ul>
+    <p>The app itself</p>
+    <ul>
+      <li><a href="#launch_gui_window">launch_gui_window</a></li>
+      <li><a href="#batch">batch</a></li>
+      <li><a href="#undo">undo</a></li>
+      <li><a href="#redo">redo</a></li>
+      <li><a href="#cancel_operation">cancel_operation</a></li>
+    </ul>
+  </nav>
+</details>
+
+<main id="content">
+<h1>Every agent tool</h1>
+<p>These are the 71 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
+<ul>
+  <li><b>Lengths</b> are in metres, and Y points up. Angles are in degrees.</li>
+  <li><b>Colours</b> are red, green and blue, each from 0 to 1.</li>
+  <li><b>To pick a part,</b> tools take its number (<code>object_id</code>) or its <code>name</code>. Most use the selected part when neither is given.</li>
+  <li><b>To try one yourself,</b> run it from a terminal in the project folder:</li>
+</ul>
+<pre><code>./target/debug/rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'</code></pre>
+
+<section id="comments">
+<h2>Comments</h2>
+<p>How an agent gets your comments and answers them.</p>
+<h3 id="wait_for_feedback"><code>wait_for_feedback</code></h3>
+<p>Block until the user sends comments, replies in a thread, reopens a comment, or accepts, reverts or asks for changes on a revision, then return the open comments with <code>feedback_batch</code>. <code>last_review</code> tells what they decided about your newest revision; a revision reverted without a <code>change_request</code> was not wanted, so ask before trying again. <code>awaits_agent</code> marks comments where the last word is the user's. Use it to work in a loop: wait, edit inside a revision, finish_revision, then wait again passing the last feedback_batch as since_batch. Without since_batch it returns immediately if open comments are already waiting. Keep the loop going until the user tells you to stop: woke=false only means that nothing came yet, so call again without telling the user. window_closed=true means that they closed the app and you can stop.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>since_batch</code></td><td>whole number</td><td>The feedback_batch you last handled; wait for a newer one.</td></tr>
+<tr><td><code>timeout_seconds</code></td><td>number</td><td>Maximum wait, at most 3600. Leave it out: the default is what your program allows.</td></tr>
+</tbody></table></div>
+<h3 id="get_comments"><code>get_comments</code></h3>
+<p>Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>include_drafts</code></td><td>true or false</td><td>Also include comments the user has not sent yet (default false; do not act on drafts).</td></tr>
+<tr><td><code>include_resolved</code></td><td>true or false</td><td>Whether to include resolved comments (default false).</td></tr>
+</tbody></table></div>
+<h3 id="select_comment_region"><code>select_comment_region</code></h3>
+<p>Select the target object and restore the exact highlighted face selection associated with a user comment so you can run edit_mesh (extrude, inset, translate_selected, scale_selected, delete_selected) or sculpt_stroke directly on that section.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code> <b>needed</b></td><td>whole number</td><td>ID of the comment whose selected section should be activated.</td></tr>
+<tr><td><code>focus_camera</code></td><td>true or false</td><td>Whether to center the viewport camera on the comment's 3D pin (default true).</td></tr>
+</tbody></table></div>
+<h3 id="report_progress"><code>report_progress</code></h3>
+<p>Tell the user in a few plain words what you are doing right now, e.g. 'Drawing the leather texture'. The window shows it on the comment, on its pin and at the top until the next one or until the revision is finished. Call it when you start on a comment and at each new step, above all before you think or write for a long time: without it the user only sees 'Thinking'. It changes nothing in the scene.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>text</code> <b>needed</b></td><td>text</td><td>What you are doing now, as the user would say it, in at most about 60 characters.</td></tr>
+<tr><td><code>comment_id</code></td><td>whole number</td><td>The comment this is for.</td></tr>
+<tr><td><code>step</code></td><td>whole number, at least 1</td><td>Which step this is, counting from 1.</td></tr>
+<tr><td><code>steps</code></td><td>whole number, at least 1</td><td>How many steps there are. Give it together with step.</td></tr>
+</tbody></table></div>
+<h3 id="update_comment"><code>update_comment</code></h3>
+<p>Update a comment lifecycle status or append a discussion reply, for example a question to the user when a comment is unclear. The user's answer wakes wait_for_feedback.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code> <b>needed</b></td><td>whole number</td><td>The number of the comment.</td></tr>
+<tr><td><code>author</code></td><td>text</td><td>Who writes, <code>Agent</code> if left out. <code>You</code> stands for the user.</td></tr>
+<tr><td><code>reply</code></td><td>text</td><td>What to write in the conversation.</td></tr>
+<tr><td><code>status</code></td><td><code>open</code>, <code>in_progress</code>, <code>ready_for_review</code>, <code>accepted</code></td><td>Where the comment stands. A comment in a revision that waits for you changes with the revision instead.</td></tr>
+</tbody></table></div>
+<h3 id="resolve_comment"><code>resolve_comment</code></h3>
+<p>Mark a user's spatial comment as resolved (or reopened) and attach an AI agent reply explaining the 3D changes made.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code> <b>needed</b></td><td>whole number</td><td>ID of the comment to resolve.</td></tr>
+<tr><td><code>reply</code></td><td>text</td><td>Summary of the 3D modifications performed by the AI agent.</td></tr>
+<tr><td><code>resolved</code></td><td>true or false</td><td>True to mark resolved (default true), false to reopen.</td></tr>
+</tbody></table></div>
+<h3 id="reattach_comment"><code>reattach_comment</code></h3>
+<p>Attach an existing comment to the user's current selected regions after topology changes.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code> <b>needed</b></td><td>whole number</td><td>The number of the comment.</td></tr>
+</tbody></table></div>
+<h3 id="send_comments"><code>send_comments</code></h3>
+<p>Send all draft comments to the agent as one feedback batch (what the GUI's 'Send to agent' button does).</p>
+<h3 id="delete_comment"><code>delete_comment</code></h3>
+<p>Delete a comment after its pending revision has been reviewed.</p>
+<p><b>Undo does not bring this back.</b></p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code> <b>needed</b></td><td>whole number</td><td>The number of the comment.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="revisions">
+<h2>Revisions</h2>
+<p>Work that you compare and decide about in one go.</p>
+<h3 id="begin_revision"><code>begin_revision</code></h3>
+<p>Start one named, cancellable geometry revision, linked to the user comments it answers. When several open comments belong together or are small, answer them in one revision: the user reviews them in one go. Finish it for user review.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>label</code> <b>needed</b></td><td>text</td><td>The title you see in the window.</td></tr>
+<tr><td><code>comment_id</code></td><td>whole number</td><td>The number of the comment.</td></tr>
+<tr><td><code>comment_ids</code></td><td>list of whole numbers</td><td>Every comment this revision answers.</td></tr>
+</tbody></table></div>
+<h3 id="finish_revision"><code>finish_revision</code></h3>
+<p>Submit grouped changes for review with a summary and optional screenshot paths. The user can compare, accept or revert.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>revision_id</code> <b>needed</b></td><td>whole number</td><td>The number of the revision.</td></tr>
+<tr><td><code>summary</code> <b>needed</b></td><td>text</td><td>What changed, in words for you.</td></tr>
+<tr><td><code>replies</code></td><td>list of items</td><td>What you did for each comment, shown in its own thread (without one, a linked comment gets the summary). Naming a comment here also links it to the revision.</td></tr>
+<tr><td><code>screenshots</code></td><td>list of texts</td><td>Paths of pictures that show the result.</td></tr>
+</tbody></table></div>
+<h3 id="get_revisions"><code>get_revisions</code></h3>
+<p>List revision status, changed object IDs, summaries and screenshot paths.</p>
+<h3 id="preview_revision"><code>preview_revision</code></h3>
+<p>Compare a revision before or after without changing live geometry; live=true exits comparison.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>before</code></td><td>true or false</td><td>Show the model before the revision (the default) or after it.</td></tr>
+<tr><td><code>live</code></td><td>true or false</td><td>Go back to the scene as it is.</td></tr>
+<tr><td><code>revision_id</code></td><td>whole number</td><td>The number of the revision.</td></tr>
+</tbody></table></div>
+<h3 id="accept_revision"><code>accept_revision</code></h3>
+<p>Accept a ready revision and the comments it answers.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>revision_id</code> <b>needed</b></td><td>whole number</td><td>The number of the revision.</td></tr>
+</tbody></table></div>
+<h3 id="request_changes"><code>request_changes</code></h3>
+<p>Revert a revision that is ready for review and reopen its comments with the user's notes as a reply (what the GUI's 'Request changes' button does).</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>revision_id</code> <b>needed</b></td><td>whole number</td><td>The number of the revision.</td></tr>
+<tr><td><code>notes</code></td><td>text</td><td>What should be different next time.</td></tr>
+</tbody></table></div>
+<h3 id="revert_revision"><code>revert_revision</code></h3>
+<p>Revert a pending revision without deleting comments; rejects conflicts with newer geometry edits.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>revision_id</code> <b>needed</b></td><td>whole number</td><td>The number of the revision.</td></tr>
+<tr><td><code>author</code></td><td>text</td><td>Set to You when the user decided this; it is then noted in the linked threads.</td></tr>
+</tbody></table></div>
+<h3 id="cancel_revision"><code>cancel_revision</code></h3>
+<p>Cancel an in-progress revision and restore its starting geometry between tool calls.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>revision_id</code> <b>needed</b></td><td>whole number</td><td>The number of the revision.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="look-and-check">
+<h2>Look and check</h2>
+<p>None of these change the model.</p>
+<h3 id="get_scene_info"><code>get_scene_info</code></h3>
+<p>Inspect the current 3D scene: all objects (IDs, names, transforms, materials, vertex/face counts, bounding boxes), active selection, interaction mode, and camera/viewport state.</p>
+<h3 id="capture_views"><code>capture_views</code></h3>
+<p>Render several camera angles into one contact-sheet PNG in a single call (default: iso, front, right, top), framed on the whole scene, the selection, one part or a comment's region. Faster and more reliable for verifying proportions than repeated capture_viewport calls. Views: front, back, left, right, top, bottom, iso, iso_front_left, iso_back_right, iso_back_left. The result lists which view is in which cell. Read-only. The result contains the picture, no need to open the file.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>cell_height</code></td><td>whole number</td><td>Size of one picture in pixels. Usually 640 by 480.</td></tr>
+<tr><td><code>cell_width</code></td><td>whole number</td><td>Size of one picture in pixels. Usually 640 by 480.</td></tr>
+<tr><td><code>comment_id</code></td><td>whole number</td><td>The number of the comment.</td></tr>
+<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim the camera so this fills the image: the whole scene, the current selection, one part (object_id/name) or a comment's region (comment_id).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>orthographic</code></td><td>true or false</td><td>Without perspective. Off by default.</td></tr>
+<tr><td><code>padding</code></td><td>number</td><td>Zoom margin, default 1.15 (1.0 = tight).</td></tr>
+<tr><td><code>path</code></td><td>text</td><td>The PNG file to write. A temporary file if left out.</td></tr>
+<tr><td><code>show_grid</code></td><td>true or false</td><td>With the floor grid. As in the window if left out.</td></tr>
+<tr><td><code>views</code></td><td>list of texts</td><td>Up to nine views.</td></tr>
+</tbody></table></div>
+<h3 id="capture_viewport"><code>capture_viewport</code></h3>
+<p>Render the 3D scene from the current or specified camera angle to a PNG image file so the AI agent can visually inspect its 3D modeling, composition, proportions, lighting, and textures. The result contains the picture, no need to open the file.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>comment_id</code></td><td>whole number</td><td>The number of the comment.</td></tr>
+<tr><td><code>distance</code></td><td>number</td><td>Optional camera orbit distance override.</td></tr>
+<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim and zoom the camera so this fills the image (keeps the current viewing direction; yaw_deg/pitch_deg still apply): the whole scene, the current selection, one part (object_id/name) or a comment's region (comment_id). Use frame=comment for a close-up of what the user asked about.</td></tr>
+<tr><td><code>height</code></td><td>whole number from 16 to 4096</td><td>Image height in pixels (default 640).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>padding</code></td><td>number</td><td>Zoom margin for <code>frame</code>, default 1.25 (1.0 = tight).</td></tr>
+<tr><td><code>path</code></td><td>text</td><td>Destination PNG file path (defaults to 'rust_modeler_viewport.png' in the system temp folder).</td></tr>
+<tr><td><code>pitch_deg</code></td><td>number</td><td>Optional camera vertical orbit angle in degrees.</td></tr>
+<tr><td><code>shading</code></td><td><code>lit</code>, <code>clay</code>, <code>wireframe</code></td><td>Optional shading mode override.</td></tr>
+<tr><td><code>show_grid</code></td><td>true or false</td><td>Optional ground reference grid toggle.</td></tr>
+<tr><td><code>target</code></td><td>3 numbers</td><td>Optional camera look-at target [x, y, z] override for the screenshot.</td></tr>
+<tr><td><code>width</code></td><td>whole number from 16 to 4096</td><td>Image width in pixels (default 960).</td></tr>
+<tr><td><code>wireframe_overlay</code></td><td>true or false</td><td>Optional wireframe overlay toggle.</td></tr>
+<tr><td><code>yaw_deg</code></td><td>number</td><td>Optional camera horizontal orbit angle in degrees.</td></tr>
+</tbody></table></div>
+<h3 id="capture_studio"><code>capture_studio</code></h3>
+<p>Capture the full studio UI and viewport as a PNG for visual review. With compare_revision, the viewport shows a before/after wipe of that revision (before on the left of <code>split</code>, after on the right) - useful as a finish_revision screenshot. The result contains the picture, no need to open the file.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>compare_revision</code></td><td>whole number</td><td>The number of a revision to show before and after.</td></tr>
+<tr><td><code>height</code></td><td>whole number</td><td>In pixels, from 700 to 1600. Usually 960.</td></tr>
+<tr><td><code>path</code></td><td>text</td><td>The PNG file to write. A temporary file if left out.</td></tr>
+<tr><td><code>split</code></td><td>number</td><td>Divider position 0..1 (default 0.5).</td></tr>
+<tr><td><code>tab</code></td><td><code>0</code>, <code>1</code></td><td>0 shows the comments, 1 the revisions.</td></tr>
+<tr><td><code>width</code></td><td>whole number</td><td>In pixels, from 1100 to 2560. Usually 1440.</td></tr>
+</tbody></table></div>
+<h3 id="set_camera_and_viewport"><code>set_camera_and_viewport</code></h3>
+<p>Control the 3D viewport camera (orbit angles, target, zoom distance, first-person eye/look_at placement, view presets, ortho/persp), viewport shading mode (lit, clay, wireframe), and interaction mode.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>distance</code></td><td>number</td><td>Camera orbit distance.</td></tr>
+<tr><td><code>eye</code></td><td>3 numbers</td><td>First-person camera position [x, y, z] (like the GUI fly mode). Applied after target/distance/yaw/pitch.</td></tr>
+<tr><td><code>look_at</code></td><td>3 numbers</td><td>Point [x, y, z] to look at from <code>eye</code> (or from the current eye if <code>eye</code> is omitted). Without it, <code>eye</code> keeps the current view direction.</td></tr>
+<tr><td><code>mode</code></td><td><code>object</code>, <code>edit_mesh</code>, <code>sculpt</code>, <code>voxel</code></td><td>Switch active editor mode.</td></tr>
+<tr><td><code>orthographic</code></td><td>true or false</td><td>True for orthographic projection, false for perspective.</td></tr>
+<tr><td><code>pitch_deg</code></td><td>number</td><td>Vertical orbit angle in degrees (-85..85).</td></tr>
+<tr><td><code>preset</code></td><td><code>front</code>, <code>right</code>, <code>top</code></td><td>Snap camera to standard view.</td></tr>
+<tr><td><code>shading</code></td><td><code>lit</code>, <code>clay</code>, <code>wireframe</code></td><td>Viewport shading style.</td></tr>
+<tr><td><code>show_grid</code></td><td>true or false</td><td>Toggle ground reference grid.</td></tr>
+<tr><td><code>target</code></td><td>3 numbers</td><td>Camera look-at target [x, y, z].</td></tr>
+<tr><td><code>wireframe_overlay</code></td><td>true or false</td><td>Show wireframe edges on top of solid meshes.</td></tr>
+<tr><td><code>yaw_deg</code></td><td>number</td><td>Horizontal orbit angle in degrees.</td></tr>
+</tbody></table></div>
+<h3 id="query_geometry"><code>query_geometry</code></h3>
+<p>Read real geometry instead of guessing from screenshots. Returns a part's world bounds and size plus, for its selected faces (default when any are selected), listed faces or the whole part: each face's index, world centre, world normal, area and corner count, and the connected regions those faces form with their bounds. Use it after select_comment_region to learn exactly where and how big the commented region is, and to find face indices for select_faces/edit_mesh. Read-only.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>faces</code></td><td>list of whole numbers</td><td>Explicit face indices (scope=faces).</td></tr>
+<tr><td><code>include_vertices</code></td><td>true or false</td><td>Also return each listed face's corner positions and vertex indices.</td></tr>
+<tr><td><code>max_faces</code></td><td>whole number</td><td>Faces to list, default 60 (max 2000).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>offset</code></td><td>whole number</td><td>Skip this many faces first, for paging.</td></tr>
+<tr><td><code>scope</code></td><td><code>object</code>, <code>selection</code>, <code>faces</code></td><td>What to list. The selected faces if there are any, else the whole part.</td></tr>
+</tbody></table></div>
+<h3 id="measure"><code>measure</code></h3>
+<p>Measure between two parts (bounding boxes: per-axis gap where negative means overlap depth, centre distance and delta) or along a list of world points. Use it to check clearances, alignment and whether parts touch. Read-only.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>other_object_id</code></td><td>whole number</td><td>The part to measure to, by its number.</td></tr>
+<tr><td><code>points</code></td><td>list of points</td><td>[[x,y,z], ...] measures the polyline length instead.</td></tr>
+</tbody></table></div>
+<h3 id="check_mesh"><code>check_mesh</code></h3>
+<p>Health check before finishing a revision. Per part: watertight, inside-out winding, open boundary edges (holes), non-manifold edges, zero-area faces, number of connected pieces and volume, with the edit_mesh operation that fixes each issue. For the whole scene (no object given) also lists parts whose bounding boxes overlap and isolated parts that touch nothing (possibly floating), plus <code>weight</code>: total triangles against a game budget, the heaviest parts and warnings when the model or a part is denser than a game asset should be. Read-only.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>triangle_budget</code></td><td>whole number</td><td>Triangle budget for the whole model (default 100000; a prop is usually under 20000).</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="make-parts">
+<h2>Make parts</h2>
+<h3 id="add_primitive"><code>add_primitive</code></h3>
+<p>Create and add a new 3D primitive mesh or volumetric SDF voxel object to the scene.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>shape</code> <b>needed</b></td><td><code>cube</code>, <code>sphere</code>, <code>cylinder</code>, <code>plane</code>, <code>torus</code>, <code>voxel_sphere</code></td><td>Primitive type to add.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>RGB base color in [0..1], e.g. [0.85, 0.45, 0.30].</td></tr>
+<tr><td><code>height</code></td><td>number above 0</td><td>Height for cylinder (default 2.0).</td></tr>
+<tr><td><code>minor_radius</code></td><td>number above 0</td><td>Tube radius for torus.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>Optional object name in the Scene Outliner.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>World position [x, y, z].</td></tr>
+<tr><td><code>radius</code></td><td>number above 0</td><td>Radius for sphere, cylinder, torus, or voxel_sphere.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Euler rotation in degrees [rx, ry, rz].</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Scale [sx, sy, sz].</td></tr>
+<tr><td><code>size</code></td><td>number above 0</td><td>Overall size/extent (default 1.8).</td></tr>
+<tr><td><code>subdivisions</code></td><td>whole number, at most 512</td><td>Segment/ring count or voxel grid resolution (default 16; 12..64 for voxel_sphere).</td></tr>
+</tbody></table></div>
+<h3 id="add_extrude"><code>add_extrude</code></h3>
+<p>Extrude a 2D outline into a solid: floor plans, walls, brackets, gears, letters, plates, any prism. <code>profile</code> is [[x,z], ...] on the ground plane (convex or concave, either winding, do not repeat the first point); the solid rises along +Y by <code>height</code>. top_scale tapers the top (0.5 = half size, 0.01 = a point), twist_deg rotates it.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>height</code> <b>needed</b></td><td>number</td><td>How tall it is, 1 by default.</td></tr>
+<tr><td><code>profile</code> <b>needed</b></td><td>list of points</td><td>The outline seen from above, as pairs of X and Z.</td></tr>
+<tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Stretch along X, Y and Z, 1 by default.</td></tr>
+<tr><td><code>segments</code></td><td>whole number</td><td>Steps along the height (default 1, or 16 when twisting).</td></tr>
+<tr><td><code>top_scale</code></td><td>number</td><td>Size of the top compared with the bottom, 1 by default.</td></tr>
+<tr><td><code>twist_deg</code></td><td>number</td><td>How far the top is turned against the bottom.</td></tr>
+</tbody></table></div>
+<h3 id="add_lathe"><code>add_lathe</code></h3>
+<p>Create a solid of revolution (vase, column, bowl, wheel, finial) by revolving a profile of [radius, height] points around the local Y axis. Points with radius 0 close the ends.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>profile</code> <b>needed</b></td><td>list of points</td><td>[[radius, height], ...]. End with the first point again for a ring, such as a tyre or a frame.</td></tr>
+<tr><td><code>angle_deg</code></td><td>number</td><td>How far to turn, default 360. Negative turns the other way.</td></tr>
+<tr><td><code>cap</code></td><td>true or false</td><td>Make it solid up to the axis: flat caps on open ends, and cut faces when angle_deg is less than 360 (default true). Use false for a thin curved wall.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>segments</code></td><td>whole number</td><td>Steps around the axis, 32 by default. More is rounder.</td></tr>
+</tbody></table></div>
+<h3 id="add_sweep"><code>add_sweep</code></h3>
+<p>Create a tube, rail, branch, cable, handle or molding by sweeping a cross-section along a 3D path. Use <code>radius</code>+<code>sides</code> for a round tube or <code>profile</code> ([[x, y], ...], counter-clockwise) for a custom section. Supports closed loops, twist and tapering via end_scale.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>path</code> <b>needed</b></td><td>list of points</td><td>[[x, y, z], ...]. Corners are mitred, so straight pieces keep their full width.</td></tr>
+<tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
+<tr><td><code>closed</code></td><td>true or false</td><td>Join the end to the start, for a ring.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>end_scale</code></td><td>number</td><td>Size at the end compared with the start, 1 by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>profile</code></td><td>list of points</td><td>The cross-section, as pairs of numbers. For a round one, use <code>radius</code>.</td></tr>
+<tr><td><code>radius</code></td><td>number above 0</td><td>Half the thickness, 0.1 by default.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>sides</code></td><td>whole number</td><td>Corners of the round cross-section, 12 by default.</td></tr>
+<tr><td><code>twist_deg</code></td><td>number</td><td>How far it turns around itself on the way.</td></tr>
+</tbody></table></div>
+<h3 id="add_loft"><code>add_loft</code></h3>
+<p>Skin a surface through cross-sections: hulls, bottles, fuselages, limbs, transitions between shapes. <code>sections</code> is a list of rings, each [[x,y,z], ...] with the same number of points in the same winding order, listed from one end to the other. cap closes the ends; closed joins the last section back to the first.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>sections</code> <b>needed</b></td><td>list of points</td><td>The rings from one end to the other.</td></tr>
+<tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
+<tr><td><code>closed</code></td><td>true or false</td><td>Join the last ring to the first.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Stretch along X, Y and Z, 1 by default.</td></tr>
+</tbody></table></div>
+<h3 id="add_mesh"><code>add_mesh</code></h3>
+<p>Create a part directly from vertices and polygon faces - use this instead of writing an .obj file and importing it. Faces are lists of 0-based vertex indices (triangles, quads or n-gons, counter-clockwise seen from outside). Inside-out closed meshes are flipped automatically. The result reports whether the mesh is watertight.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>faces</code> <b>needed</b></td><td>list of points</td><td>[[i0,i1,i2,...], ...]</td></tr>
+<tr><td><code>vertices</code> <b>needed</b></td><td>list of points</td><td>[[x,y,z], ...] in the part's local space.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>fix_winding</code></td><td>true or false</td><td>Turn a closed shape that is inside out. On by default.</td></tr>
+<tr><td><code>flat_shading</code></td><td>true or false</td><td>Show every face flat instead of rounding the light over them. On by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Stretch along X, Y and Z, 1 by default.</td></tr>
+<tr><td><code>vertex_colors</code></td><td>list of points</td><td>Optional [r,g,b] per vertex (multiplies <code>color</code>).</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="place-and-copy-parts">
+<h2>Place and copy parts</h2>
+<h3 id="transform_object"><code>transform_object</code></h3>
+<p>Move, rotate, scale, rename, or toggle visibility of a scene object (by object_id, name, or currently selected object).</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>Target object name (optional).</td></tr>
+<tr><td><code>new_name</code></td><td>text</td><td>Rename the object.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>Target object ID (optional, defaults to selected object).</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Absolute position [x, y, z].</td></tr>
+<tr><td><code>rotate_delta_deg</code></td><td>3 numbers</td><td>Relative Euler rotation offset in degrees.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Absolute Euler rotation [rx, ry, rz] in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Scale [sx, sy, sz].</td></tr>
+<tr><td><code>translate_delta</code></td><td>3 numbers</td><td>Relative translation offset [dx, dy, dz].</td></tr>
+<tr><td><code>visible</code></td><td>true or false</td><td>Show or hide object.</td></tr>
+</tbody></table></div>
+<h3 id="align_object"><code>align_object</code></h3>
+<p>Move a part so its bounding box lines up with another part's (world axes). Per axis give one of: min, center, max (align that side), after / before (place it just outside the target's far / near side, e.g. y=after stacks it on top), or ground (rest on 0, no target needed). <code>gap</code> adds clearance.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>gap</code></td><td>number</td><td>Space to leave, 0 by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>target_object_id</code></td><td>whole number</td><td>The part to line up with, by its number. Not needed for <code>ground</code>.</td></tr>
+<tr><td><code>x</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
+<tr><td><code>y</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
+<tr><td><code>z</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
+</tbody></table></div>
+<h3 id="duplicate_object"><code>duplicate_object</code></h3>
+<p>Duplicate the selected or specified object.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+</tbody></table></div>
+<h3 id="mirror_object"><code>mirror_object</code></h3>
+<p>Mirror a part across the plane through its local origin normal to <code>axis</code>. merge=true (default) adds the reflected half to the same mesh (build half a symmetric part, then mirror); merge=false creates a separate mirrored part.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>axis</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>The direction to reflect in, X by default.</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Add the other half to the same part. On by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+</tbody></table></div>
+<h3 id="array_object"><code>array_object</code></h3>
+<p>Repeat a part <code>count</code> times. Each copy applies the step (rotate by rotation_deg about the part's local origin, scale, then move by <code>offset</code>, all in the part's local frame) to the previous one, so offset [1,0,0] makes a row and rotation_deg [0,30,0] with offset [0,0,0] makes a radial ring around the origin. merge=false (default) creates separate parts; merge=true combines them into one mesh.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>count</code> <b>needed</b></td><td>whole number from 2 to 128</td><td>How many there are in the end, with the first one.</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Make one part of them all. Off by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>offset</code></td><td>3 numbers</td><td>The step from one copy to the next, 1 along X by default.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>How much bigger each copy is than the one before, 1 by default.</td></tr>
+</tbody></table></div>
+<h3 id="scatter_object"><code>scatter_object</code></h3>
+<p>Spread copies of a part over another part's surface: leaves, rocks, rivets, grass, roof tiles, studs. Copies are placed at random, area-weighted points on the target (only its selected faces when it has a selection), stood along the surface normal with a random spin. The same seed always gives the same layout. merge=true (default) makes one new part; the source part is kept.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>target_object_id</code> <b>needed</b></td><td>whole number</td><td>The part to spread them on, by its number.</td></tr>
+<tr><td><code>align_to_normal</code></td><td>true or false</td><td>Stand them up on the surface. On by default.</td></tr>
+<tr><td><code>count</code></td><td>whole number</td><td>How many, 20 by default and at most 5000.</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Make one part of them all. On by default.</td></tr>
+<tr><td><code>min_normal_y</code></td><td>number</td><td>Only faces whose world normal Y is at least this (0.5 = upward-facing surfaces).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the copies.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>offset</code></td><td>number</td><td>Lift along the surface normal.</td></tr>
+<tr><td><code>random_yaw</code></td><td>true or false</td><td>Turn each one by chance. On by default.</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>Size of the copies compared with the original.</td></tr>
+<tr><td><code>scale_max</code></td><td>number</td><td>Give both for copies of different sizes.</td></tr>
+<tr><td><code>scale_min</code></td><td>number</td><td>Give both for copies of different sizes.</td></tr>
+<tr><td><code>seed</code></td><td>whole number</td><td>Another number gives another arrangement.</td></tr>
+<tr><td><code>selected_only</code></td><td>true or false</td><td>Only on the selected faces. On when some are selected.</td></tr>
+</tbody></table></div>
+<h3 id="delete_object"><code>delete_object</code></h3>
+<p>Delete the selected or specified object from the scene. Pass object_ids or group to delete several parts (for example a whole inserted library asset) as one undo step.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>group</code></td><td>text</td><td>Delete every part named 'Group/…'.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Delete these parts, by id.</td></tr>
+</tbody></table></div>
+<h3 id="clear_scene"><code>clear_scene</code></h3>
+<p>Remove all objects from the 3D scene (undoable).</p>
+</section>
+
+<section id="change-a-shape">
+<h2>Change a shape</h2>
+<h3 id="edit_mesh"><code>edit_mesh</code></h3>
+<p>Perform polygonal mesh modeling operations: select faces by index or normal direction, extrude faces (each connected region along its own normal), inset faces, bevel (chamfer) the border of the selected region by <code>width</code>, loop-cut/subdivide, or translate/rotate/scale/delete selected faces. Also: bridge (join exactly two selected faces of equal corner count with a tube of quads), fill_holes (cap open boundaries), weld (merge duplicate vertices within <code>tolerance</code>), flip_normals (selected faces, or all), smooth (relax selected vertices: <code>strength</code>, <code>iterations</code>), subdivide_smooth (Catmull-Clark rounding, <code>levels</code> 1-4), decimate (thin the part to <code>ratio</code> of its triangles or to a number of <code>triangles</code>, keeping corners, silhouette and painted borders), and invert_selection / grow_selection / shrink_selection (<code>steps</code>).</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>operation</code> <b>needed</b></td><td><code>select_by_normal</code>, <code>select_all</code>, <code>clear_selection</code>, <code>extrude</code>, <code>inset</code>, <code>bevel</code>, <code>subdivide</code>, <code>translate_selected</code>, <code>scale_selected</code>, <code>rotate_selected</code>, <code>delete_selected</code>, <code>bridge</code>, <code>fill_holes</code>, <code>weld</code>, <code>flip_normals</code>, <code>smooth</code>, <code>subdivide_smooth</code>, <code>decimate</code>, <code>invert_selection</code>, <code>grow_selection</code>, <code>shrink_selection</code></td><td>Mesh editing operation to perform. Lengths are in meters at the size the part has in the scene, also when its scale stretched it; directions follow the part's own axes.</td></tr>
+<tr><td><code>delta</code></td><td>3 numbers</td><td>Translation vector [dx, dy, dz] in meters along the part's own axes, for 'translate_selected'.</td></tr>
+<tr><td><code>depth</code></td><td>number</td><td>Inset depth offset along normal in meters (for 'inset', default 0.0).</td></tr>
+<tr><td><code>distance</code></td><td>number</td><td>Extrusion distance along normal in meters (for 'extrude', default 0.45).</td></tr>
+<tr><td><code>inset_factor</code></td><td>number</td><td>Inset proportion in 0.05..0.90 (for 'inset', default 0.28).</td></tr>
+<tr><td><code>iterations</code></td><td>whole number</td><td>Passes for 'smooth' (default 2).</td></tr>
+<tr><td><code>levels</code></td><td>whole number</td><td>Rounds of 'subdivide_smooth' (default 1, max 4).</td></tr>
+<tr><td><code>min_dot</code></td><td>number</td><td>Minimum dot product threshold for select_faces_by_normal (default 0.65).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>ratio</code></td><td>number</td><td>Fraction of the triangles to keep for 'decimate' (default 0.5).</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Euler angles [rx, ry, rz] in degrees for 'rotate_selected'.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Scale factor [sx, sy, sz] for 'scale_selected'.</td></tr>
+<tr><td><code>select_faces</code></td><td>list of whole numbers</td><td>Optional list of face indices to select prior to executing the operation.</td></tr>
+<tr><td><code>select_faces_by_normal</code></td><td>3 numbers</td><td>Optional direction vector [nx, ny, nz] to select faces pointing in that direction (e.g. [0, 1, 0] for top faces).</td></tr>
+<tr><td><code>steps</code></td><td>whole number</td><td>Rings for grow_selection / shrink_selection (default 1).</td></tr>
+<tr><td><code>strength</code></td><td>number</td><td>0..1 for 'smooth' (default 0.5).</td></tr>
+<tr><td><code>tolerance</code></td><td>number</td><td>Merge distance for 'weld' (default 0.0001).</td></tr>
+<tr><td><code>triangles</code></td><td>whole number</td><td>Number of triangles to reduce to for 'decimate', instead of <code>ratio</code>. The result says how few the shape needs.</td></tr>
+<tr><td><code>width</code></td><td>number</td><td>Chamfer width in meters (for 'bevel', default 0.05).</td></tr>
+</tbody></table></div>
+<h3 id="boolean"><code>boolean</code></h3>
+<p>Constructive solid geometry between two closed parts: union, subtract (cut tool_object out of the target, e.g. windows, holes, grooves) or intersect. The target (object_id/name) receives the result in its own local space; the tool part is removed unless keep_tool=true. Works best on closed, watertight meshes of moderate size.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>operation</code> <b>needed</b></td><td><code>union</code>, <code>subtract</code>, <code>intersect</code></td><td>Join them, cut the second out of the first (the default), or keep only what they share.</td></tr>
+<tr><td><code>tool_object_id</code> <b>needed</b></td><td>whole number</td><td>The second part, by its number.</td></tr>
+<tr><td><code>keep_tool</code></td><td>true or false</td><td>Keep the second part too. Off by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+</tbody></table></div>
+<h3 id="deform_object"><code>deform_object</code></h3>
+<p>Bend, twist or taper a part (or only its selected faces) along its own axes, at the size it has in the scene. bend curves it along <code>axis</code> by angle_deg, curling toward the <code>toward</code> axis; twist rotates progressively around <code>axis</code>; taper scales the cross-section from 1 at the start of <code>axis</code> to <code>factor</code> at the end. Needs enough segments along the axis to deform smoothly - subdivide first if it looks faceted.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>mode</code> <b>needed</b></td><td><code>bend</code>, <code>twist</code>, <code>taper</code></td><td>What to do with it.</td></tr>
+<tr><td><code>angle_deg</code></td><td>number</td><td>For bend and twist, 45 by default.</td></tr>
+<tr><td><code>axis</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>Axis the deformation runs along (default y).</td></tr>
+<tr><td><code>factor</code></td><td>number</td><td>For taper: the size at the end, 0.5 by default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>selected_only</code></td><td>true or false</td><td>Only move the selected faces (default true when faces are selected).</td></tr>
+<tr><td><code>toward</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>For bend: the direction it leans.</td></tr>
+</tbody></table></div>
+<h3 id="sculpt_stroke"><code>sculpt_stroke</code></h3>
+<p>Apply a 3D sculpting brush dab or multi-point stroke (draw, inflate, smooth, flatten, grab, pinch, crease) with optional symmetry and Dyntopo auto-tessellation.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>brush</code> <b>needed</b></td><td><code>draw</code>, <code>inflate</code>, <code>smooth</code>, <code>flatten</code>, <code>grab</code>, <code>pinch</code>, <code>crease</code></td><td>Sculpt brush type.</td></tr>
+<tr><td><code>detail_size</code></td><td>number</td><td>Dyntopo maximum edge length (default 0.3 x radius, at least 0.05 x radius).</td></tr>
+<tr><td><code>dyntopo</code></td><td>true or false</td><td>Enable Dynamic Topology local subdivision under brush.</td></tr>
+<tr><td><code>grab_delta</code></td><td>3 numbers</td><td>Displacement vector [dx, dy, dz] when using the 'grab' brush.</td></tr>
+<tr><td><code>invert</code></td><td>true or false</td><td>Invert brush to carve/push inward.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>normal</code></td><td>3 numbers</td><td>Brush normal direction [nx, ny, nz] for every point (defaults to the direction the surface faces at each point).</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>point</code></td><td>3 numbers</td><td>Local 3D point [x, y, z] on the mesh surface.</td></tr>
+<tr><td><code>points</code></td><td>list of points</td><td>Optional array of 3D points [[x,y,z], ...] for a continuous stroke.</td></tr>
+<tr><td><code>radius</code></td><td>number</td><td>Brush radius (default 0.5).</td></tr>
+<tr><td><code>strength</code></td><td>number</td><td>Brush strength in 0.05..1.0 (default 0.45).</td></tr>
+<tr><td><code>symmetry_x</code></td><td>true or false</td><td>Mirror stroke across X axis.</td></tr>
+<tr><td><code>symmetry_y</code></td><td>true or false</td><td>Mirror stroke across Y axis.</td></tr>
+<tr><td><code>symmetry_z</code></td><td>true or false</td><td>Mirror stroke across Z axis.</td></tr>
+</tbody></table></div>
+<h3 id="voxel_brush"><code>voxel_brush</code></h3>
+<p>Apply volumetric SDF Voxel CSG operations (add_sphere, subtract_sphere, add_box, subtract_box, smooth_field, paint_color) and extract either Smooth Surface Nets or Blocky Voxel geometry. A mesh part is converted into voxels first, keeping its shape and colours; the grid grows when an added shape reaches past it. Check <code>warnings</code> in the result for detail that was too thin.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>operation</code> <b>needed</b></td><td><code>add_sphere</code>, <code>subtract_sphere</code>, <code>add_box</code>, <code>subtract_box</code>, <code>smooth_field</code>, <code>paint_color</code></td><td>What the brush does.</td></tr>
+<tr><td><code>center</code></td><td>3 numbers</td><td>Local 3D center [x, y, z] for the voxel operation. Pass this or centers.</td></tr>
+<tr><td><code>centers</code></td><td>list of points</td><td>Optional list of 3D centers [[x,y,z], ...] to apply in batch.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Voxel RGB color [r, g, b].</td></tr>
+<tr><td><code>meshing_mode</code></td><td><code>smooth</code>, <code>blocky</code></td><td>Surface extraction mode: 'smooth' (Dual Surface Nets) or 'blocky' (Minecraft/MagicaVoxel cubes).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>radius</code></td><td>number</td><td>Brush radius (default 0.5).</td></tr>
+<tr><td><code>resolution</code></td><td>whole number</td><td>Voxels along the longest side when a mesh part is converted, 12..128 (default 48). Ignored for parts that already are voxels.</td></tr>
+<tr><td><code>symmetry_x</code></td><td>true or false</td><td>Mirror across X axis.</td></tr>
+</tbody></table></div>
+<h3 id="voxel_remesh"><code>voxel_remesh</code></h3>
+<p>Remesh an object into one closed, uniform quad mesh at a given voxel grid resolution using Dual Surface Nets. Overlapping pieces are merged, small holes are closed and vertex colours are kept. Features thinner than a voxel are lost: check <code>warnings</code> in the result.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>resolution</code></td><td>whole number</td><td>Grid resolution in 12..128 (default 32).</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="colour-and-texture">
+<h2>Colour and texture</h2>
+<h3 id="set_material"><code>set_material</code></h3>
+<p>Update an object's PBR material, tri-planar procedural 3D shader pattern, emissive glow, or bake mesh Ambient Occlusion (AO), curvature edge wear, height gradients, and upward-facing moss/snow/weathering coats.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>ao_strength</code></td><td>number</td><td>Ambient occlusion darkening strength in 0.0..1.0 (default 0.55).</td></tr>
+<tr><td><code>bake_ao</code></td><td>true or false</td><td>Bake 3D mesh concavity Ambient Occlusion and convex ridge edge wear into vertex colors. Edge wear needs points inside the faces: subdivide a plain box first.</td></tr>
+<tr><td><code>bottom_color</code></td><td>3 numbers</td><td>Final RGB color at the bottom of a vertical gradient. Leave it out to keep the part's own color there.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Primary RGB color [r, g, b] in 0.0..1.0.</td></tr>
+<tr><td><code>crevice_color</code></td><td>3 numbers</td><td>RGB tint in deep crevices/concavities, multiplied by the part's color (default [0.16, 0.16, 0.20]).</td></tr>
+<tr><td><code>emission_color</code></td><td>3 numbers</td><td>Emissive glow RGB color [r, g, b] in 0.0..1.0.</td></tr>
+<tr><td><code>emission_strength</code></td><td>number</td><td>Emissive glow intensity in 0.0..5.0 (0 = no glow).</td></tr>
+<tr><td><code>flat_shading</code></td><td>true or false</td><td>True for faceted low-poly shading, false for smooth normals with sharp edges (see sharp_angle_deg).</td></tr>
+<tr><td><code>gradient_blend</code></td><td>number</td><td>Vertical gradient blend factor in 0.0..1.0 (default 0.35).</td></tr>
+<tr><td><code>metallic</code></td><td>number</td><td>Metallic factor in 0.0..1.0.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>pattern</code></td><td><code>none</code>, <code>checker</code>, <code>bricks</code>, <code>stone_blocks</code>, <code>wood_grain</code>, <code>marble</code>, <code>hex_grid</code>, <code>rune_circuit</code></td><td>Tri-planar 3D procedural texture shader pattern.</td></tr>
+<tr><td><code>reset_vertex_colors</code></td><td>true or false</td><td>Reset per-vertex colors to pure white before baking/painting.</td></tr>
+<tr><td><code>roughness</code></td><td>number</td><td>Surface roughness in 0.05..1.0.</td></tr>
+<tr><td><code>secondary_color</code></td><td>3 numbers</td><td>Secondary RGB color [r, g, b] for procedural patterns (mortar, veins, runes, wood rings).</td></tr>
+<tr><td><code>sharp_angle_deg</code></td><td>number</td><td>Edges where the surface turns by more than this many degrees are shaded sharp, gentler ones smooth (default 40). 180 smooths everything; lower it to keep the facets of coarse round parts.</td></tr>
+<tr><td><code>texture_scale</code></td><td>number</td><td>Procedural pattern spatial frequency scale in 0.1..30.0 (default 3.0).</td></tr>
+<tr><td><code>top_coat_color</code></td><td>3 numbers</td><td>Final RGB color of a coat on the surfaces that face up in the scene (e.g. moss, snow, dust, gold leaf). Place the part first.</td></tr>
+<tr><td><code>top_coat_strength</code></td><td>number</td><td>Top coat blend opacity in 0.0..1.0 (default 0.65).</td></tr>
+<tr><td><code>top_coat_threshold</code></td><td>number</td><td>Normal Y threshold for upward-facing top coat in -1.0..1.0 (default 0.45).</td></tr>
+<tr><td><code>top_color</code></td><td>3 numbers</td><td>Final RGB color at the top of a vertical gradient. Leave it out to keep the part's own color there.</td></tr>
+<tr><td><code>wear_color</code></td><td>3 numbers</td><td>RGB tint on sharp convex edges, multiplied by the part's color; above 1 is lighter (default [1.32, 1.28, 1.22]).</td></tr>
+<tr><td><code>wear_strength</code></td><td>number</td><td>Convex edge wear highlight strength in 0.0..1.0 (default 0.45).</td></tr>
+</tbody></table></div>
+<h3 id="paint_faces"><code>paint_faces</code></h3>
+<p>Give specific faces their own colour (the selected faces, or <code>faces</code>) without splitting the part: 'make these panels darker', trim, stripes, a coloured band. The boundary stays crisp. color is the final RGB (0..1); blend &lt; 1 mixes with the existing colour. Note set_material bake_ao/reset_vertex_colors repaint vertex colours, so bake first and paint after.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>color</code> <b>needed</b></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>blend</code></td><td>number</td><td>How much of the new colour, 1 for all of it.</td></tr>
+<tr><td><code>exact</code></td><td>true or false</td><td>Default true: <code>color</code> is the final colour. False multiplies the part's base colour instead.</td></tr>
+<tr><td><code>faces</code></td><td>list of whole numbers</td><td>Numbers of the faces. The selected ones if left out.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+</tbody></table></div>
+<h3 id="set_texture"><code>set_texture</code></h3>
+<p>Put an image or a line of text on a part WITHOUT adding geometry: book titles, labels, signs, posters, dials, logos. The image is projected onto one side of the part, so the mesh can stay a plain box. Give text (drawn to fit; \n for a new line) or image_path (a PNG). Place it with side (of the part's bounding box, seen from outside), or on the selected faces (no side), optionally narrowed with region, or with an explicit origin/u/v rectangle in the part's local space. Up to 4 layers per part; reusing a layer name replaces it; clear: true removes layers. Use this instead of subdividing a part to paint detail.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>background</code></td><td>3 numbers</td><td>RGB 0..1 behind the text. Omit for a transparent background so the part's own colour shows.</td></tr>
+<tr><td><code>bold</code></td><td>true or false</td><td>Bold letters. On by default.</td></tr>
+<tr><td><code>clear</code></td><td>true or false</td><td>Remove all layers, or only <code>layer</code>.</td></tr>
+<tr><td><code>depth</code></td><td>number</td><td>How far behind and in front of the image plane it reaches. Raise it for a curved surface.</td></tr>
+<tr><td><code>fit</code></td><td><code>stretch</code>, <code>contain</code></td><td>contain keeps an image's proportions, centred (default stretch).</td></tr>
+<tr><td><code>image_path</code></td><td>text</td><td>PNG file to use instead of text.</td></tr>
+<tr><td><code>layer</code></td><td>text</td><td>Layer name (default: the text). Reuse it to replace that layer.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>opacity</code></td><td>number</td><td>From 0, not visible, to 1.</td></tr>
+<tr><td><code>origin</code></td><td>3 numbers</td><td>Explicit rectangle: top-left corner in local space (with u and v).</td></tr>
+<tr><td><code>padding</code></td><td>number</td><td>Empty border as a fraction of the shorter side (default 0.12).</td></tr>
+<tr><td><code>region</code></td><td>4 numbers</td><td>[left, top, right, bottom] as fractions of the side or selection rectangle, e.g. [0.1, 0.2, 0.9, 0.5].</td></tr>
+<tr><td><code>resolution</code></td><td>whole number</td><td>Pixels along the longer side of a text image (default 512).</td></tr>
+<tr><td><code>rotate_deg</code></td><td><code>0</code>, <code>90</code>, <code>180</code>, <code>270</code></td><td>Clockwise quarter turns, e.g. 90 for a title running down a book spine.</td></tr>
+<tr><td><code>side</code></td><td><code>front</code>, <code>back</code>, <code>left</code>, <code>right</code>, <code>top</code>, <code>bottom</code></td><td>Side of the part's local bounding box: front = +Z, right = +X, top = +Y.</td></tr>
+<tr><td><code>text</code></td><td>text</td><td>Text to draw, as large as fits.</td></tr>
+<tr><td><code>text_color</code></td><td>3 numbers</td><td>Text RGB 0..1 (default off-white).</td></tr>
+<tr><td><code>u</code></td><td>3 numbers</td><td>Top edge vector (direction and length).</td></tr>
+<tr><td><code>v</code></td><td>3 numbers</td><td>Left edge vector, pointing down the image.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="select">
+<h2>Select</h2>
+<h3 id="select_object"><code>select_object</code></h3>
+<p>Select an object in the scene by object_id or name.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+</tbody></table></div>
+<h3 id="select_faces"><code>select_faces</code></h3>
+<p>Select faces the way a user would, without knowing indices in advance. Modes: indices (faces), all, none, box (min/max; with no object it selects across every visible part in world space), sphere (center, radius), connected (the whole connected piece containing seed_face), surface (flood fill from seed_face up to crease_deg), normal (faces pointing along <code>normal</code>, min_dot), similar (faces like the current selection by normal, area or color), path (from_face to to_face), invert, grow, shrink (steps). op = replace (default), add or subtract. Coordinates are world space unless space=local. The selection then drives edit_mesh, paint_faces, deform_object and scatter_object.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>mode</code> <b>needed</b></td><td><code>indices</code>, <code>all</code>, <code>none</code>, <code>box</code>, <code>sphere</code>, <code>connected</code>, <code>surface</code>, <code>normal</code>, <code>similar</code>, <code>path</code>, <code>invert</code>, <code>grow</code>, <code>shrink</code></td><td>How to find the faces.</td></tr>
+<tr><td><code>by</code></td><td><code>normal</code>, <code>area</code>, <code>color</code></td><td>For similar: what to compare. The direction by default.</td></tr>
+<tr><td><code>center</code></td><td>3 numbers</td><td>For sphere: its middle and size.</td></tr>
+<tr><td><code>crease_deg</code></td><td>number</td><td>For surface: the angle where it stops, 32 by default.</td></tr>
+<tr><td><code>faces</code></td><td>list of whole numbers</td><td>For indices: the numbers of the faces.</td></tr>
+<tr><td><code>from_face</code></td><td>whole number</td><td>For path: the first and the last face.</td></tr>
+<tr><td><code>max</code></td><td>3 numbers</td><td>For box: two opposite corners.</td></tr>
+<tr><td><code>min</code></td><td>3 numbers</td><td>For box: two opposite corners.</td></tr>
+<tr><td><code>min_dot</code></td><td>number</td><td>For normal: how close to that direction. 1 is exact, 0.65 the default.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>normal</code></td><td>3 numbers</td><td>For normal: the direction, up by default.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>op</code></td><td><code>replace</code>, <code>add</code>, <code>subtract</code></td><td>Start over (the default), add to the selection, or take away from it.</td></tr>
+<tr><td><code>radius</code></td><td>number</td><td>For sphere: its middle and size.</td></tr>
+<tr><td><code>seed_face</code></td><td>whole number</td><td>For connected and surface: the face to start from.</td></tr>
+<tr><td><code>show_box</code></td><td>true or false</td><td>mode=box without an object: also show the box in the user's viewport.</td></tr>
+<tr><td><code>space</code></td><td><code>world</code>, <code>local</code></td><td>Whether positions count in the scene (the default) or in the part.</td></tr>
+<tr><td><code>steps</code></td><td>whole number</td><td>For grow and shrink: how many rings, 1 by default.</td></tr>
+<tr><td><code>to_face</code></td><td>whole number</td><td>For path: the first and the last face.</td></tr>
+<tr><td><code>tolerance</code></td><td>number</td><td>similar: degrees for normal (default 8), fraction for area (0.15), RGB distance for color (0.08).</td></tr>
+</tbody></table></div>
+<h3 id="clear_selection"><code>clear_selection</code></h3>
+<p>Clear every face selection, the selected part and the focused comment. Selected parts glow and selected faces are tinted in the viewport and in capture_viewport/capture_studio images, so clear the selection before taking review screenshots. Does not change geometry.</p>
+</section>
+
+<section id="projects-and-files">
+<h2>Projects and files</h2>
+<h3 id="new_project"><code>new_project</code></h3>
+<p>Start a new project, empty by default or populated from a library asset. Undo restores the previous project. Pass save: true to create its file in the projects folder at once (the response gives project_path), and save_current: true to save the project being left first.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>asset</code></td><td>text</td><td>Library asset reference (Section/Subsection/Name) to copy into the new project.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>Optional project title (defaults to the asset name or 'Untitled project').</td></tr>
+<tr><td><code>save</code></td><td>true or false</td><td>Create the project file in the projects folder now.</td></tr>
+<tr><td><code>save_current</code></td><td>true or false</td><td>Save the current project before leaving it (a never-saved project with content goes to the projects folder).</td></tr>
+</tbody></table></div>
+<h3 id="open_project"><code>open_project</code></h3>
+<p>Open a project, or recover its autosave. Existing work remains undoable. Use list_projects to find project files.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>path</code> <b>needed</b></td><td>text</td><td>The project file.</td></tr>
+<tr><td><code>recover</code></td><td>true or false</td><td>Load the automatic copy beside that file.</td></tr>
+<tr><td><code>save_current</code></td><td>true or false</td><td>Save the current project before leaving it.</td></tr>
+</tbody></table></div>
+<h3 id="save_project"><code>save_project</code></h3>
+<p>Save the full project, camera, comments, selections and revisions atomically with a backup.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>path</code></td><td>text</td><td>The file to write. The one it already has if left out.</td></tr>
+</tbody></table></div>
+<h3 id="list_projects"><code>list_projects</code></h3>
+<p>List the projects in the projects folder and other project files recently opened or saved, most recently changed first, with the path of the project that is open now.</p>
+<h3 id="import_model"><code>import_model</code></h3>
+<p>Import a 3D file (.glb, .obj or .stl) into the scene. A file with several objects becomes a group of parts, 'Name/Part', with their own names, places, colours, roughness, metalness and glow; the response lists them. Images are not read, and warnings say what was left out.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>path</code> <b>needed</b></td><td>text</td><td>Source file path (.glb, .obj or .stl).</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Join everything into one part, with its colours painted on. Default false.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>Name of the part, or of the group when there are several (default: the file name).</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>Uniform scale (default 1). The app works in metres: use 0.001 for a file in millimetres, as most .stl files are.</td></tr>
+</tbody></table></div>
+<h3 id="export_model"><code>export_model</code></h3>
+<p>Export the scene, or the parts chosen with object_ids, names, group or selection, to a file (.glb, .obj or .stl). .glb is the game-ready format for Godot and Blender: named nodes ('Group/Part' names become parent nodes), PBR materials, vertex colours and flat or smooth normals. For Godot, write it inside the project folder (the response then includes its res:// path) and consider merge and collision. .obj keeps part names and colours (written after each vertex), .stl only the shape, for 3D printing; both take scale and origin, while merge, collision, max_triangles and bake_texture need a .glb.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>path</code> <b>needed</b></td><td>text</td><td>Destination file path ending in .obj, .stl, or .glb.</td></tr>
+<tr><td><code>all</code></td><td>true or false</td><td>Export every visible part (the default when no parts are chosen).</td></tr>
+<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake the colours into one texture embedded in the .glb: parts are simplified by edge collapse to max_triangles (without a budget, only as far as the shape allows), faces that cannot be seen are dropped (between parts only with merge), and the result is written with UVs and a base colour texture instead of vertex colours. Use it for painted or detailed models: detail then survives a small triangle budget (e.g. max_triangles 20000). Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre.</td></tr>
+<tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Add collision nodes that Godot's importer turns into a StaticBody3D: one box, one convex hull, a box per part, or the exact triangles (static geometry only). Default none.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Export only the parts named 'Group/…'.</td></tr>
+<tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget for the whole model. Dense parts are simplified to fit (the scene itself is not changed). The response reports triangles and source_triangles.</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Join parts that share a material into one mesh (far fewer draw calls in a game). Default false: every part stays its own node.</td></tr>
+<tr><td><code>names</code></td><td>list of texts</td><td>Export only these parts, by name.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Export only these parts, by id.</td></tr>
+<tr><td><code>origin</code></td><td><code>keep</code>, <code>base</code></td><td>'base' moves the model so the centre of its base is at the origin (a good pivot for placing props). Default keep.</td></tr>
+<tr><td><code>root_name</code></td><td>text</td><td>Name of the root node (default: the file name).</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>Uniform scale (default 1; the app and Godot both work in metres).</td></tr>
+<tr><td><code>selection</code></td><td>true or false</td><td>Export only the current selection.</td></tr>
+<tr><td><code>target</code></td><td><code>godot</code>, <code>blender</code></td><td>Which importer to write for. Default: godot when the path is inside a Godot project, otherwise plain glTF (right for Blender).</td></tr>
+<tr><td><code>texture_size</code></td><td>whole number</td><td>Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller texture is written when it holds all the painted detail.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="asset-library">
+<h2>Asset library</h2>
+<h3 id="library_list"><code>library_list</code></h3>
+<p>List the asset library: reusable models shared by every project, organised as sections &gt; subsections &gt; assets. Each asset reports its 'asset' reference (Section/Subsection/Name), part and face counts, size and thumbnail path.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>search</code></td><td>text</td><td>Only list assets whose name, description or tags contain this text.</td></tr>
+<tr><td><code>section</code></td><td>text</td><td>Only list this section.</td></tr>
+</tbody></table></div>
+<h3 id="library_show"><code>library_show</code></h3>
+<p>Open the full asset library view in the GUI so the user can browse the previews.</p>
+<h3 id="library_save_asset"><code>library_save_asset</code></h3>
+<p>Save scene parts to the asset library as one reusable asset. Pass all: true to save the whole model (every visible part) as a single asset, or choose parts with object_ids, names or group; with none of those, the current selection is saved. The asset's base centre becomes its origin. The scene is not changed.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>name</code> <b>needed</b></td><td>text</td><td>Asset name, e.g. 'Oak chair'.</td></tr>
+<tr><td><code>section</code> <b>needed</b></td><td>text</td><td>Library section, e.g. 'Furniture'. Created if missing.</td></tr>
+<tr><td><code>all</code></td><td>true or false</td><td>Save the whole model: every visible part, as one asset.</td></tr>
+<tr><td><code>description</code></td><td>text</td><td>Optional note shown in the library.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Save every part named 'Group/…', e.g. 'Chair'.</td></tr>
+<tr><td><code>names</code></td><td>list of texts</td><td>Parts to save, by name.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Parts to save, by id.</td></tr>
+<tr><td><code>overwrite</code></td><td>true or false</td><td>Replace an asset with the same name (default false).</td></tr>
+<tr><td><code>subsection</code></td><td>text</td><td>Subsection inside the section, e.g. 'Chairs' (default 'General'). Created if missing.</td></tr>
+<tr><td><code>tags</code></td><td>list of texts</td><td>Optional search tags.</td></tr>
+<tr><td><code>thumbnail</code></td><td>true or false</td><td>Render a thumbnail (default true).</td></tr>
+</tbody></table></div>
+<h3 id="library_insert_asset"><code>library_insert_asset</code></h3>
+<p>Add a copy of a library asset to the scene. Its parts are named 'AssetName/Part' (a number is added when that group already exists) and one undo step removes them.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>asset</code> <b>needed</b></td><td>text</td><td>'Section/Subsection/Name' from library_list, or just the name when it is unique.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>World [x, y, z] where the centre of the asset's base goes (default origin).</td></tr>
+<tr><td><code>rotation_y_deg</code></td><td>number</td><td>Turn around the vertical axis in degrees (default 0).</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>Uniform scale factor (default 1).</td></tr>
+</tbody></table></div>
+<h3 id="library_export"><code>library_export</code></h3>
+<p>Export library assets as .glb files for Godot or Blender into 'directory', one file per asset under section/subsection folders. For Godot, point it inside the project (e.g. &lt;project&gt;/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given section / subsection) is exported.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>directory</code> <b>needed</b></td><td>text</td><td>Folder to export into (created if missing).</td></tr>
+<tr><td><code>asset</code></td><td>text</td><td>Export only this asset: 'Section/Subsection/Name', or a unique name.</td></tr>
+<tr><td><code>assets</code></td><td>list of texts</td><td>Exact asset references to export in one request. Use instead of asset, section or subsection.</td></tr>
+<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake each asset's colours into one texture embedded in its .glb (UVs and a base colour texture instead of vertex colours), so painted detail survives a small max_triangles. Hidden faces are dropped.</td></tr>
+<tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Godot only: collision nodes the importer turns into a StaticBody3D. Default none.</td></tr>
+<tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed.</td></tr>
+<tr><td><code>merge</code></td><td>true or false</td><td>Join parts that share a material (default true for godot, false for blender).</td></tr>
+<tr><td><code>scale</code></td><td>number</td><td>Uniform scale (default 1).</td></tr>
+<tr><td><code>section</code></td><td>text</td><td>Export only this section.</td></tr>
+<tr><td><code>subsection</code></td><td>text</td><td>Export only this subsection.</td></tr>
+<tr><td><code>target</code></td><td><code>godot</code>, <code>blender</code></td><td>godot (default): snake_case files, merged parts, optional collision. blender: original names, every part its own object.</td></tr>
+<tr><td><code>texture_size</code></td><td>whole number</td><td>Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller one is written when it holds all the detail.</td></tr>
+</tbody></table></div>
+<h3 id="library_create_section"><code>library_create_section</code></h3>
+<p>Create a library section, or a subsection inside it.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>section</code> <b>needed</b></td><td>text</td><td>Section name.</td></tr>
+<tr><td><code>subsection</code></td><td>text</td><td>Subsection to create inside the section.</td></tr>
+</tbody></table></div>
+<h3 id="library_move_asset"><code>library_move_asset</code></h3>
+<p>Move a library asset to another section/subsection and/or rename it. Omitted fields keep their current value.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>asset</code> <b>needed</b></td><td>text</td><td>'Section/Subsection/Name', or just the name when it is unique.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>New asset name.</td></tr>
+<tr><td><code>section</code></td><td>text</td><td>Destination section (created if missing).</td></tr>
+<tr><td><code>subsection</code></td><td>text</td><td>Destination subsection (created if missing).</td></tr>
+</tbody></table></div>
+<h3 id="library_delete_asset"><code>library_delete_asset</code></h3>
+<p>Remove an asset from the library. Its files move to the library's .trash folder, so the user can recover them. Only do this when the user asks.</p>
+<p><b>Undo does not bring this back.</b></p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>asset</code> <b>needed</b></td><td>text</td><td>'Section/Subsection/Name', or just the name when it is unique.</td></tr>
+</tbody></table></div>
+<h3 id="library_delete_section"><code>library_delete_section</code></h3>
+<p>Delete an empty library subsection, or a section that holds no assets.</p>
+<p><b>Undo does not bring this back.</b></p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>section</code> <b>needed</b></td><td>text</td><td>Section name.</td></tr>
+<tr><td><code>subsection</code></td><td>text</td><td>Delete only this subsection.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="the-app-itself">
+<h2>The app itself</h2>
+<h3 id="launch_gui_window"><code>launch_gui_window</code></h3>
+<p>Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen.</p>
+<h3 id="batch"><code>batch</code></h3>
+<p>Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>commands</code> <b>needed</b></td><td>list of items</td><td>The calls, each with a <code>tool</code> and its <code>args</code>. At most 200.</td></tr>
+<tr><td><code>stop_on_error</code></td><td>true or false</td><td>Take everything back when one fails. On by default.</td></tr>
+</tbody></table></div>
+<h3 id="undo"><code>undo</code></h3>
+<p>Undo the last modeling/sculpting action.</p>
+<h3 id="redo"><code>redo</code></h3>
+<p>Redo the previously undone action.</p>
+<h3 id="cancel_operation"><code>cancel_operation</code></h3>
+<p>Cancel a running GUI operation and discard its result without changing live geometry.</p>
+</section>
+</main>
+</div>
+<footer>
+  <p>Something missing or wrong? <a href="https://github.com/coluracetam/rust-ai-3d-modeler/issues">Tell us on GitHub</a>.</p>
+</footer>
+</body>
+</html>
