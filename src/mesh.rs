@@ -1799,7 +1799,7 @@ impl Mesh {
     }
 
     /// Drops vertices no face refers to anymore so bounds and queries reflect remaining faces.
-    fn compact_unused_vertices(&mut self) {
+    pub(crate) fn compact_unused_vertices(&mut self) {
         let mut used = vec![false; self.positions.len()];
         for face in self.faces.iter() {
             for &vi in face {

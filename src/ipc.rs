@@ -1020,9 +1020,18 @@ fn dispatch(
             let id = if merge {
                 let obj = &mut scene.objects[idx];
                 warnings.extend(missing_labels(obj.add_layers(labels)));
-                let selected = std::mem::take(&mut obj.mesh.selected_faces);
-                obj.mesh = crate::modeling::join_copies(&obj.mesh, &[glam::Mat4::IDENTITY, reflection]);
-                obj.mesh.selected_faces = selected;
+                let half = crate::modeling::add_mirrored_half(&mut obj.mesh, axis);
+                let plane = ["X", "Y", "Z"][axis];
+                if half.added == 0 {
+                    warnings.push(format!(
+                        "The part is already symmetric across local {plane} = 0, so no faces were added; use merge=false for a separate copy"
+                    ));
+                } else if half.crossing + half.crowded > 0 {
+                    warnings.push(format!(
+                        "The two halves do not join cleanly: {} faces reach across local {plane} = 0, and {} edges have more than two faces now. Undo and cut the part there first (boolean subtract), or make one surface of the result with voxel_remesh",
+                        half.crossing, half.crowded
+                    ));
+                }
                 obj.voxel_grid = None;
                 obj.id
             } else {

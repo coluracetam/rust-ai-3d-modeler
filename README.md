@@ -250,7 +250,7 @@ Included out-of-the-box in [`assets/scenes/clockwork_astral_cathedral_scene.json
   - Operations (`edit_mesh`): `extrude`, `inset`, `bevel` (chamfer the border of the selected region), `subdivide` (Catmull-Clark style quad/tri subdivision), `translate_selected`, `scale_selected`, `rotate_selected`, `delete_selected`, `select_by_normal`, `select_all`, `clear_selection`. Widths and distances are metres at the size the part has in the scene, so a cube stretched into a board gets even bevels.
 - **Higher-level modeling (`src/modeling.rs`)**:
   - `boolean`: BSP-tree CSG union / subtract / intersect between two parts (windows, holes, grooves, joins). Only the overlap region is clipped, pieces of the same face are joined again, and non-overlapping parts are joined directly, so results stay light. Closed parts give a closed result, at any size.
-  - `mirror_object`: reflect a part across a local axis, merged into the same mesh or as a new part.
+  - `mirror_object`: reflect a part across a local axis, merged into the same mesh (without a wall between the halves, or doubled faces where the part is symmetric already) or as a new part.
   - `array_object`: linear, radial or spiral repeats (offset in metres along the part's own axes + rotation + scale per step), as separate parts or one mesh.
   - `add_lathe`: revolve a `[radius, height]` profile into vases, columns, bowls, finials.
   - `add_sweep`: sweep a round or custom cross-section along a 3D path for rails, pipes, branches, handles, mouldings (twist and taper supported).
