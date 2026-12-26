@@ -495,7 +495,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "import_model",
-            "description": "Import a 3D file (.glb, .obj or .stl) into the scene. A file with several objects becomes a group of parts, 'Name/Part', with their own names, places, colours, roughness, metalness and glow; the response lists them. Images are not read, and warnings say what was left out.",
+            "description": "Import a 3D file (.glb, .obj or .stl) into the scene. A file with several objects becomes a group of parts, 'Name/Part', with their own names, places, colours, roughness, metalness and glow; the response lists them. PNG images inside a .glb give each corner its colour, so fine detail on large faces is lost; other images are not read. Warnings say what was left out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

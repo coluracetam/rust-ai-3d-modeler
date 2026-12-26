@@ -717,7 +717,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </ul>
 <p>Save inside a Godot project and Godot picks the file up by itself.</p>
 <h3>Import</h3>
-<p>Ask your agent: "Import ~/models/chair.glb". It reads GLB, OBJ and STL. A file with several objects becomes a group of parts that keep their names, places and colours. Pictures inside the file are not read. For a file made in millimetres, say so, and the agent scales it.</p>
+<p>Ask your agent: "Import ~/models/chair.glb". It reads GLB, OBJ and STL. A file with several objects becomes a group of parts that keep their names, places and colours. PNG pictures inside a GLB give each corner of the model its colour, so fine detail on large flat faces is lost. Other pictures, such as JPEG, are not read. The agent gets a warning when something was left out. For a file made in millimetres, say so, and the agent scales it.</p>
 </section>
 
 <section id="ask">

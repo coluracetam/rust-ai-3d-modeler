@@ -1,8 +1,8 @@
 use crate::gltf::GltfOptions;
 use crate::mesh::Mesh;
 use crate::scene::{ProceduralPattern, SceneObject, Transform};
-use glam::{EulerRot, Mat4, Vec3};
-use std::collections::HashMap;
+use glam::{Affine2, EulerRot, Mat4, Vec2, Vec3};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -235,14 +235,18 @@ struct Material {
     finish: Finish,
     /// Its colour comes from an image that could not be sampled.
     image: bool,
-    /// Embedded PNG base-colour texture (`image` + `texCoord` + `wrapS`/`wrapT`), when available.
+    /// The PNG inside the file that gives its colour.
     base_texture: Option<GlbTexture>,
 }
 
+/// A PNG inside a `.glb` that gives a material its colour. A part has one colour per corner, so the
+/// picture is only read there; `loses_detail` tells when that is not enough.
 #[derive(Clone)]
 struct GlbTexture {
     image: std::sync::Arc<image::RgbaImage>,
     tex_coord: usize,
+    /// Moves, turns and scales the texture coordinates (`KHR_texture_transform`).
+    place: Affine2,
     wrap_s: u64,
     wrap_t: u64,
 }
@@ -260,14 +264,17 @@ impl GlbTexture {
         }
     }
 
-    /// Bilinear sRGB-to-linear RGB sample at `(u, v)`.
-    fn sample_linear(&self, u: f32, v: f32) -> [f32; 3] {
-        let (w, h) = (self.image.width(), self.image.height());
+    /// The linear colour at a texture coordinate of the file, blended between texels.
+    fn sample(&self, coord: Vec2) -> [f32; 3] {
+        static LINEAR: std::sync::LazyLock<[f32; 256]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|i| crate::texture::srgb_to_linear(i as u8)));
+        let (w, h) = self.image.dimensions();
         if w == 0 || h == 0 {
             return [1.0; 3];
         }
-        let u = Self::wrap(u, self.wrap_s);
-        let v = Self::wrap(v, self.wrap_t);
+        let coord = self.place.transform_point2(coord);
+        let u = Self::wrap(coord.x, self.wrap_s);
+        let v = Self::wrap(coord.y, self.wrap_t);
         let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
         let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
         let (x0, y0) = (x.floor() as u32, y.floor() as u32);
@@ -275,12 +282,48 @@ impl GlbTexture {
         let (fx, fy) = (x - x0 as f32, y - y0 as f32);
         let texel = |px: u32, py: u32| {
             let p = self.image.get_pixel(px, py).0;
-            [0, 1, 2].map(|k| crate::texture::srgb_to_linear(p[k]))
+            [0, 1, 2].map(|k| LINEAR[p[k] as usize])
         };
         let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
         [0, 1, 2].map(|k| {
             (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
         })
+    }
+
+    /// Whether the picture shows something inside these triangles that the colours at their
+    /// corners do not: more than 0.5% of the surface would look clearly different.
+    fn loses_detail(&self, triangles: &[[usize; 3]], positions: &[Vec3], coords: &[Vec2]) -> bool {
+        let size = Vec2::new(self.image.width() as f32, self.image.height() as f32);
+        let (mut lost, mut total) = (0.0, 0.0);
+        for t in triangles {
+            let [a, b, c] = t.map(|i| positions[i]);
+            let area = (b - a).cross(c - a).length() as f64;
+            total += area;
+            let uv = t.map(|i| coords[i]);
+            let [ta, tb, tc] = uv.map(|c| self.place.transform_point2(c) * size);
+            let texels = (tb - ta).perp_dot(tc - ta).abs() * 0.5;
+            let longest = ta.distance(tb).max(tb.distance(tc)).max(tc.distance(ta));
+            if longest <= 2.0 {
+                continue;
+            }
+            let corners = uv.map(|c| self.sample(c));
+            // Points spread evenly but never in step with a picture that repeats.
+            let points = (texels / 4.0).max(longest / 4.0).clamp(4.0, 64.0) as usize;
+            let different = (1..=points).filter(|&i| {
+                let (mut x, mut y) = ((i as f32 * 0.754_877_7).fract(), (i as f32 * 0.569_840_3).fract());
+                if x + y > 1.0 {
+                    (x, y) = (1.0 - x, 1.0 - y);
+                }
+                let weights = [1.0 - x - y, x, y];
+                let seen = self.sample(uv[0] * weights[0] + uv[1] * weights[1] + uv[2] * weights[2]);
+                (0..3).any(|k| {
+                    let kept: f32 = (0..3).map(|c| corners[c][k] * weights[c]).sum();
+                    (crate::bake::linear_to_srgb(seen[k]) - crate::bake::linear_to_srgb(kept)).abs() > 0.1
+                })
+            }).count();
+            lost += area * different as f64 / points as f64;
+        }
+        lost > total * 0.005
     }
 }
 
@@ -300,6 +343,9 @@ struct Draft {
     name: String,
     transform: Transform,
     faces: Vec<Face>,
+    /// Its picture could not be read, or shows more than the corners can.
+    unread_image: bool,
+    lost_detail: bool,
 }
 
 impl Draft {
@@ -375,9 +421,13 @@ fn mesh_of(faces: &[Vec<Corner>]) -> (Mesh, [f32; 3], bool) {
 
 fn finish_import(drafts: Vec<Draft>, materials: &[Material], mut warnings: Vec<String>) -> Result<Import, String> {
     let used = |draft: &Draft| draft.faces.iter().any(|(m, _)| m.is_some_and(|m| materials.get(m).is_some_and(|m| m.image)));
-    let images = drafts.iter().filter(|d| used(d)).count();
+    let images = drafts.iter().filter(|d| d.unread_image || used(d)).count();
     if images > 0 {
         warnings.push(format!("{images} part(s) get their colour from an image, which is not imported."));
+    }
+    let detailed = drafts.iter().filter(|d| d.lost_detail).count();
+    if detailed > 0 {
+        warnings.push(format!("{detailed} part(s) have an image with more detail than their corners can hold; only the colour at each corner was kept."));
     }
     let parts: Vec<SceneObject> = drafts.into_iter().flat_map(|draft| draft.build(materials)).collect();
     if parts.is_empty() {
@@ -542,18 +592,20 @@ fn import_stl(bytes: &[u8]) -> Result<Import, String> {
         .trim_ascii_start()
         .get(..5)
         .is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
-    let text = starts_with_solid && size != Some(bytes.len());
-    let triangles = if text {
-        stl_text(&String::from_utf8_lossy(bytes))?
-    } else {
+    let mut triangles = Vec::new();
+    if starts_with_solid && size != Some(bytes.len()) {
+        triangles = stl_text(&String::from_utf8_lossy(bytes))?;
+    }
+    // No corner in the text: it can still be a binary file with more data after its triangles.
+    if triangles.is_empty() && (!starts_with_solid || size.is_some_and(|size| size <= bytes.len())) {
         // Some programs add data after the triangles.
         let data = size.and_then(|size| bytes.get(84..size)).ok_or("the file is cut off or not an STL file")?;
-        data.chunks_exact(50).map(|t| {
+        triangles = data.chunks_exact(50).map(|t| {
             let number = |i: usize| f32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap());
             // Three numbers of normal come first.
             [3, 6, 9].map(|i| Vec3::new(number(i), number(i + 1), number(i + 2)))
-        }).collect()
-    };
+        }).collect();
+    }
     if triangles.iter().flatten().any(|p| !p.is_finite()) {
         return Err("it has corners that are not at a finite place".into());
     }
@@ -624,14 +676,12 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             .ok_or("the file is cut off")?;
         let bin_len = u32::from_le_bytes(data[json_end..json_end + 4].try_into().unwrap()) as usize;
         let bin_type = u32::from_le_bytes(data[json_end + 4..bin_header_end].try_into().unwrap());
-        if bin_type != 0x004E_4942 {
-            return Err("Invalid GLB binary chunk header".into());
-        }
         let bin_end = bin_header_end
             .checked_add(bin_len)
             .filter(|&end| end <= data.len())
             .ok_or("the file is cut off")?;
-        &data[bin_header_end..bin_end]
+        // glTF asks readers to pass over chunks of a kind they do not know.
+        if bin_type == 0x004E_4942 { &data[bin_header_end..bin_end] } else { &[] }
     };
     let empty = Vec::new();
     let list = |key: &str| doc[key].as_array().unwrap_or(&empty);
@@ -654,9 +704,19 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
     }
 
     let read_size = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+    let base_image = |m: &Value| {
+        let texture = textures.get(read_size(&m["pbrMetallicRoughness"]["baseColorTexture"]["index"])?)?;
+        read_size(&texture["source"])
+    };
+    // Only these: the others (bumps, roughness) can be large and are not used.
+    let color_images: HashSet<usize> = materials_json.iter().filter_map(base_image).collect();
     let decoded_images: Vec<Option<std::sync::Arc<image::RgbaImage>>> = images
         .iter()
-        .map(|img| {
+        .enumerate()
+        .map(|(i, img)| {
+            if !color_images.contains(&i) {
+                return None;
+            }
             let owned_bytes;
             let bytes: &[u8] = if let Some(view_idx) = read_size(&img["bufferView"]) {
                 let view = views.get(view_idx)?;
@@ -678,7 +738,7 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         })
         .collect();
 
-    let mut materials: Vec<Material> = materials_json.iter().map(|m| {
+    let materials: Vec<Material> = materials_json.iter().map(|m| {
         let pbr = &m["pbrMetallicRoughness"];
         let number = |value: &Value, default: f64| value.as_f64().unwrap_or(default).clamp(0.0, 1.0) as f32;
         // An image that sets these is not read, and its factor alone would mean full metal.
@@ -690,12 +750,20 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         let base_texture = has_base_tex.then(|| {
             let tex_idx = read_size(&tex_info["index"])?;
             let tex = textures.get(tex_idx)?;
-            let img_idx = read_size(&tex["source"])?;
-            let image = decoded_images.get(img_idx)?.clone()?;
+            let image = decoded_images.get(base_image(m)?)?.clone()?;
+            let moved = &tex_info["extensions"]["KHR_texture_transform"];
+            let number = |value: &Value, default: f32| value.as_f64().map_or(default, |v| v as f32);
+            let pair = |key: &str, default| Vec2::new(number(&moved[key][0], default), number(&moved[key][1], default));
             let sampler = read_size(&tex["sampler"]).and_then(|s| samplers.get(s));
             Some(GlbTexture {
                 image,
-                tex_coord: read_size(&tex_info["texCoord"]).unwrap_or(0),
+                tex_coord: read_size(&moved["texCoord"]).or(read_size(&tex_info["texCoord"])).unwrap_or(0),
+                // The file's angle turns the other way, because its V axis points down.
+                place: Affine2::from_scale_angle_translation(
+                    pair("scale", 1.0),
+                    -number(&moved["rotation"], 0.0),
+                    pair("offset", 0.0),
+                ),
                 wrap_s: sampler.and_then(|s| s["wrapS"].as_u64()).unwrap_or(10497),
                 wrap_t: sampler.and_then(|s| s["wrapT"].as_u64()).unwrap_or(10497),
             })
@@ -783,8 +851,8 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         Ok(out)
     };
 
-    let mut read_mesh = |mesh: &Value| -> Result<Vec<Face>, String> {
-        let mut faces = Vec::new();
+    let read_mesh = |mesh: &Value| -> Result<Draft, String> {
+        let mut draft = Draft::default();
         for primitive in mesh["primitives"].as_array().unwrap_or(&empty) {
             let mode = primitive["mode"].as_u64().unwrap_or(4);
             if !matches!(mode, 4..=6) {
@@ -803,18 +871,8 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             if positions.iter().any(|p| !p.is_finite()) {
                 return Err("GLB contains non-finite vertex positions".into());
             }
-            let normals = if attributes["NORMAL"].is_null() {
-                Vec::new()
-            } else {
-                let n = vectors(&attributes["NORMAL"])?;
-                if n.len() != count {
-                    return Err("GLB vertex normal count differs from the position count".into());
-                }
-                if n.iter().any(|v| !v.is_finite()) {
-                    return Err("GLB contains non-finite vertex normals".into());
-                }
-                n
-            };
+            // They only tell whether a face is flat, so a broken one is no reason to stop.
+            let normals = if attributes["NORMAL"].is_null() { Vec::new() } else { vectors(&attributes["NORMAL"])? };
             let material = primitive["material"].as_u64().map(|i| i as usize);
             let factor = material.and_then(|i| materials.get(i)).and_then(|m| m.color);
             let color_accessor = &attributes["COLOR_0"];
@@ -837,28 +895,22 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                     [0, 1, 2].map(|i| (c[i] as f32 * factor[i]).clamp(0.0, 1.0))
                 }).collect()
             };
-            // Sample embedded PNG baseColorTexture at each corner's UV when available.
-            if let Some(mat_idx) = material
-                && let Some(tex) = materials.get(mat_idx).and_then(|m| m.base_texture.clone())
-            {
-                let uv_attr = &attributes[format!("TEXCOORD_{}", tex.tex_coord)];
-                if uv_attr.is_null() {
-                    if let Some(m) = materials.get_mut(mat_idx) {
-                        m.image = true;
-                    }
-                } else {
-                    let uvs = read(uv_attr, 2)?;
-                    if uvs.len() / 2 != count {
-                        return Err("GLB texture coordinate count differs from the position count".into());
-                    }
-                    if uvs.iter().any(|value| !value.is_finite()) {
-                        return Err("GLB contains non-finite texture coordinates".into());
-                    }
-                    for (color, uv) in colors.iter_mut().zip(uvs.chunks_exact(2)) {
-                        let sample = tex.sample_linear(uv[0] as f32, uv[1] as f32);
+            // The picture's colour at each corner. Without usable coordinates the part keeps its
+            // plain colour, and a warning says so.
+            let mut picture = None;
+            if let Some(texture) = material.and_then(|i| materials.get(i)).and_then(|m| m.base_texture.as_ref()) {
+                let coords: Option<Vec<Vec2>> = read(&attributes[format!("TEXCOORD_{}", texture.tex_coord)], 2)
+                    .ok()
+                    .map(|c| c.chunks_exact(2).map(|c| Vec2::new(c[0] as f32, c[1] as f32)).collect())
+                    .filter(|c: &Vec<Vec2>| c.len() == count && c.iter().all(|c| c.is_finite()));
+                if let Some(coords) = &coords {
+                    for (color, &coord) in colors.iter_mut().zip(coords) {
+                        let sample = texture.sample(coord);
                         *color = [0, 1, 2].map(|k| (color[k] * sample[k]).clamp(0.0, 1.0));
                     }
                 }
+                draft.unread_image |= coords.is_none();
+                picture = coords.map(|coords| (texture, coords));
             }
             let indices: Vec<usize> = if primitive["indices"].is_null() {
                 (0..count).collect()
@@ -879,43 +931,29 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 color: colors[i],
                 normal: normals.get(i).copied(),
             };
-            let push_tri = |faces: &mut Vec<Face>, t: [usize; 3]| {
-                if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
-                    faces.push((material, t.into_iter().map(corner).collect()));
-                }
+            let whole = |t: &[usize; 3]| t[0] != t[1] && t[1] != t[2] && t[2] != t[0];
+            let triangles: Vec<[usize; 3]> = match mode {
+                // In a strip every second triangle runs the other way round.
+                5 => indices.windows(3).enumerate()
+                    .map(|(i, t)| if i % 2 == 0 { [t[0], t[1], t[2]] } else { [t[1], t[0], t[2]] })
+                    .filter(whole)
+                    .collect(),
+                6 => indices.windows(2).skip(1).map(|t| [indices[0], t[0], t[1]]).filter(whole).collect(),
+                _ => indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
             };
-            match mode {
-                4 => {
-                    for t in indices.chunks_exact(3) {
-                        faces.push((material, t.iter().map(|&i| corner(i)).collect()));
-                    }
-                }
-                5 => {
-                    for i in 0..indices.len().saturating_sub(2) {
-                        let tri = if i % 2 == 0 {
-                            [indices[i], indices[i + 1], indices[i + 2]]
-                        } else {
-                            [indices[i + 1], indices[i], indices[i + 2]]
-                        };
-                        push_tri(&mut faces, tri);
-                    }
-                }
-                6 => {
-                    for i in 1..indices.len().saturating_sub(1) {
-                        push_tri(&mut faces, [indices[0], indices[i], indices[i + 1]]);
-                    }
-                }
-                _ => {}
+            if let Some((texture, coords)) = &picture {
+                draft.lost_detail |= texture.loses_detail(&triangles, &positions, coords);
             }
+            draft.faces.extend(triangles.iter().map(|t| (material, t.iter().map(|&i| corner(i)).collect())));
         }
-        Ok(faces)
+        Ok(draft)
     };
 
     let mut drafts = Vec::new();
     if nodes.is_empty() {
         for mesh in meshes {
             let name = mesh["name"].as_str().unwrap_or("").into();
-            drafts.push(Draft { name, faces: read_mesh(mesh)?, ..Default::default() });
+            drafts.push(Draft { name, ..read_mesh(mesh)? });
         }
     } else {
         let numbers = |v: &Value, n: usize| -> Option<Vec<f32>> {
@@ -936,7 +974,7 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         let mut stack: Vec<(usize, Mat4)> = match doc["scenes"][scene]["nodes"].as_array() {
             Some(roots) => roots.iter().rev().filter_map(|r| Some((r.as_u64()? as usize, Mat4::IDENTITY))).collect(),
             None => {
-                let children: std::collections::HashSet<u64> = nodes
+                let children: HashSet<u64> = nodes
                     .iter()
                     .flat_map(|n| n["children"].as_array().into_iter().flatten())
                     .filter_map(|c| c.as_u64())
@@ -955,7 +993,7 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             let hint = ["-colonly", "-convcolonly"].iter().any(|s| name.ends_with(s));
             if let (false, Some(mesh)) = (hint, node["mesh"].as_u64().and_then(|m| meshes.get(m as usize))) {
                 let name = if name.is_empty() { mesh["name"].as_str().unwrap_or("") } else { name };
-                let mut draft = Draft { name: name.into(), faces: read_mesh(mesh)?, ..Default::default() };
+                let mut draft = Draft { name: name.into(), ..read_mesh(mesh)? };
                 match placement(matrix) {
                     Some(transform) => draft.transform = transform,
                     // Turned and stretched at once: only the corners themselves can show that.
@@ -1211,11 +1249,116 @@ mod tests {
         assert_eq!(import_stl(text.to_uppercase().as_bytes()).unwrap().parts[0].mesh.faces.len(), 1);
         let incomplete = "solid t\nvertex 0 0 0\nvertex 1 0 0\nendsolid t\n";
         assert!(import_stl(incomplete.as_bytes()).err().unwrap().contains("incomplete triangle"));
+        // A binary file whose header says "Solid", with more data after the triangles.
+        for header in [b"solid", b"Solid"] {
+            bytes[..5].copy_from_slice(header);
+            assert_eq!(import_stl(&[&bytes[..], b"more"].concat()).unwrap().parts[0].mesh.faces.len(), triangles);
+        }
         // Corrupt triangle count that would overflow unchecked size arithmetic.
         let mut huge = vec![0u8; 84];
         huge[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(import_stl(&huge).is_err());
         assert!(import_stl(text.replace("1 0 0", "1 0 x").as_bytes()).err().unwrap().contains("line 5"));
+    }
+
+    /// A square of two triangles with a picture on it.
+    fn square_with_picture(
+        coords: [[f32; 2]; 4],
+        normals: [[f32; 3]; 4],
+        picture: &image::RgbaImage,
+        texture: serde_json::Value,
+    ) -> Vec<u8> {
+        let floats = |f: &[f32]| f.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let chunks = [
+            floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]),
+            floats(normals.as_flattened()),
+            floats(coords.as_flattened()),
+            png.into_inner(),
+        ];
+        let (mut bin, mut views) = (Vec::new(), Vec::new());
+        for chunk in chunks {
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": chunk.len() }));
+            bin.extend(chunk);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let accessor = |view: usize, kind: &str| {
+            serde_json::json!({ "bufferView": view, "componentType": 5126, "count": 4, "type": kind })
+        };
+        let mut json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": views,
+            "accessors": [accessor(0, "VEC3"), accessor(1, "VEC3"), accessor(2, "VEC2")],
+            "images": [{ "bufferView": 3, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": texture } }],
+            "meshes": [{ "primitives": [{
+                "mode": 5, "material": 0, "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }
+            }] }],
+        })).unwrap();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = [b"glTF".to_vec(), 2u32.to_le_bytes().to_vec()].concat();
+        glb.extend((28 + json.len() as u32 + bin.len() as u32).to_le_bytes());
+        for (kind, chunk) in [(b"JSON", &json), (b"BIN\0", &bin)] {
+            glb.extend((chunk.len() as u32).to_le_bytes());
+            glb.extend(kind);
+            glb.extend(chunk);
+        }
+        glb
+    }
+
+    #[test]
+    fn glb_pictures_are_placed_right_and_say_what_is_lost() {
+        let up = [[0.0, 0.0, 1.0]; 4];
+        let all = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let plain = serde_json::json!({ "index": 0 });
+        let import = |glb: Vec<u8>| import_glb(&glb).unwrap();
+        let loses = |import: &Import| import.warnings.iter().any(|w| w.contains("more detail"));
+
+        // A frame around a red field: all four corners are white. Repeating it changes nothing.
+        let frame = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let inside = (8..56).contains(&x) && (8..56).contains(&y);
+            image::Rgba(if inside { [220, 30, 30, 255] } else { [255; 4] })
+        });
+        assert!(loses(&import(square_with_picture(all, up, &frame, plain.clone()))));
+        assert!(loses(&import(square_with_picture(all.map(|c| c.map(|v| v * 12.0)), up, &frame, plain.clone()))));
+        // One colour, and a change that runs evenly from corner to corner, are kept in full.
+        let even = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 90, 200, 255]));
+        assert!(import(square_with_picture(all, up, &even, plain.clone())).warnings.is_empty());
+        let mut scene = Scene::empty();
+        let mut ball = Mesh::sphere(1.0, 16, 32);
+        let colors: Vec<[f32; 3]> = ball.positions.iter().map(|p| (*p * 0.4 + 0.5).to_array()).collect();
+        ball.colors = colors.into();
+        scene.add_mesh_object("Ball", ball, [1.0; 3]);
+        let options = GltfOptions { bake_texture: Some(1024), ..Default::default() };
+        let baked = import(crate::gltf::build_glb(&parts(&scene), &options).unwrap().0);
+        assert!(baked.warnings.is_empty(), "{:?}", baked.warnings);
+
+        // Four fields: red and green above, blue and white below. The turned example is the one in
+        // the text of `KHR_texture_transform`: only the lower left quarter of the picture.
+        let fields = image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]][(x + 2 * y) as usize])
+        });
+        let color = |coord: [f32; 2], moved: serde_json::Value| {
+            let texture = serde_json::json!({ "index": 0, "extensions": { "KHR_texture_transform": moved } });
+            import(square_with_picture([coord; 4], up, &fields, texture)).parts[0].color
+        };
+        assert_eq!(color([0.25, 0.25], serde_json::json!({})), [1.0, 0.0, 0.0]);
+        assert_eq!(color([0.25, 0.25], serde_json::json!({ "offset": [0.5, 0.0] })), [0.0, 1.0, 0.0]);
+        let quarter = serde_json::json!({ "offset": [0.0, 1.0], "rotation": std::f32::consts::FRAC_PI_2, "scale": [0.5, 0.5] });
+        let [r, g, b] = color([0.5, 0.5], quarter);
+        assert!(r < 0.01 && g < 0.01 && b > 0.99, "{:?}", [r, g, b]);
+
+        // Broken extras cost the picture at most, never the model.
+        let mut broken = up;
+        broken[0][0] = f32::NAN;
+        assert!(import(square_with_picture(all, broken, &even, plain.clone())).warnings.is_empty());
+        let mut nowhere = all;
+        nowhere[0][0] = f32::NAN;
+        let unread = import(square_with_picture(nowhere, up, &even, plain));
+        assert!(unread.warnings[0].contains("not imported") && unread.parts[0].color == [1.0; 3]);
     }
 
     #[test]
