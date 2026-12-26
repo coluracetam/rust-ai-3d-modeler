@@ -350,6 +350,17 @@ pub fn create_project(
     unreachable!("project name suffixes exhausted")
 }
 
+/// The file offered for a project that has none: its title in the projects folder, with a number
+/// when another project has that name.
+pub fn suggested_path(title: &str) -> PathBuf {
+    let name = clean_project_name(title).unwrap_or_else(|_| "Untitled project".into());
+    (1u64..)
+        .map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") })
+        .map(|name| projects_dir().join(format!("{name}{PROJECT_EXT}")))
+        .find(|path| path.symlink_metadata().is_err())
+        .expect("a free number")
+}
+
 /// Where a project's preview picture is kept (one folder for all projects, so files saved
 /// elsewhere do not get pictures dropped next to them).
 pub fn thumbnail_path(project: &Path) -> PathBuf {

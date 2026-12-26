@@ -201,7 +201,13 @@ The single binary `rust_modeler` supports three execution modes:
 
 ### The guide for users
 
-`docs/index.html` is the user guide, served by GitHub Pages from `docs/` on `master`. It is plain HTML with `docs/guide/site.css` and `docs/guide/site.js`; there is no build step. When a change alters what the user sees or does (labels, keys, steps, folders), update the matching section there and in the README. Under a clip, each `<li data-t="…">` is a step and the second at which it starts. To look at it locally, use a web server that answers range requests, otherwise the step buttons cannot jump.
+GitHub Pages serves the manual from `docs/` on `master`, so merging a change there publishes it. It is plain HTML with `docs/guide/site.css` and `docs/guide/site.js`; there is no build step. It must describe every feature and flow, exactly as the app has them:
+
+- `docs/index.html` explains how to use the app, task by task. Under a clip, each `<li data-t="…">` is a step and the second at which it starts.
+- `docs/controls.html` lists every button, field and command. Text in `<b>` there is the label as the app shows it. The test `guide_names_buttons_and_commands_as_the_app_does` fails when a label is gone from the interface or a command is missing from the page. It cannot notice a new button, so add that by hand.
+- `docs/tools.html` lists every tool an agent can call. It is generated from the server's own tool list by `src/guide.rs`; do not edit it. After changing a tool, run `UPDATE_GUIDE=1 cargo test --locked guide`. A new tool needs a place in `GROUPS`, and an argument without a description needs its words in `meaning`; tests fail without them.
+
+When a change alters what the user sees or does (labels, keys, steps, folders), update the matching sections there and in the README. `guide_links_lead_somewhere` checks the links between the pages. The icons come from `docs/guide/fonts/Phosphor.woff2`, a subset of the app's icon font that holds only the glyphs in use. To look at the pages locally, use a web server that answers range requests, otherwise the step buttons cannot jump.
 
 ## 7. Repository Boundaries
 
