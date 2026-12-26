@@ -1016,13 +1016,41 @@ impl Mesh {
         verts
     }
 
+    /// Active vertices plus any coincident split vertices at the same position, so moving a
+    /// painted or imported face does not detach it from neighbouring faces.
+    fn welded_active_vertices(&self, mode: EditElementMode) -> HashSet<usize> {
+        let verts = self.active_vertex_indices(mode);
+        if verts.is_empty() {
+            return verts;
+        }
+        let grid = self.weld_grid(CHECK_WELD);
+        let keys: HashSet<QPt> = verts
+            .iter()
+            .filter_map(|&vi| self.positions.get(vi).map(|&p| grid.place(p)))
+            .collect();
+        (0..self.positions.len())
+            .filter(|&vi| keys.contains(&grid.place(self.positions[vi])))
+            .collect()
+    }
+
     pub fn selection_centroid(&self, mode: EditElementMode) -> Option<Vec3> {
         let verts = self.active_vertex_indices(mode);
         if verts.is_empty() {
             return None;
         }
-        let sum: Vec3 = verts.iter().map(|&vi| self.positions[vi]).sum();
-        Some(sum / (verts.len() as f32))
+        let grid = self.weld_grid(CHECK_WELD);
+        let mut seen = HashSet::new();
+        let mut sum = Vec3::ZERO;
+        let mut count = 0usize;
+        for vi in verts {
+            if let Some(&p) = self.positions.get(vi)
+                && seen.insert(grid.place(p))
+            {
+                sum += p;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| sum / (count as f32))
     }
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
@@ -1384,7 +1412,7 @@ impl Mesh {
     }
 
     pub fn translate_selected(&mut self, delta: Vec3, mode: EditElementMode) {
-        let verts = self.active_vertex_indices(mode);
+        let verts = self.welded_active_vertices(mode);
         for vi in verts {
             if let Some(p) = self.positions.get_mut(vi) {
                 *p += delta;
@@ -1397,7 +1425,7 @@ impl Mesh {
         let Some(center) = self.selection_centroid(mode) else {
             return;
         };
-        let verts = self.active_vertex_indices(mode);
+        let verts = self.welded_active_vertices(mode);
         for vi in verts {
             if let Some(p) = self.positions.get_mut(vi) {
                 *p = center + (*p - center) * scale;
@@ -1410,7 +1438,7 @@ impl Mesh {
         let Some(center) = self.selection_centroid(mode) else {
             return;
         };
-        let verts = self.active_vertex_indices(mode);
+        let verts = self.welded_active_vertices(mode);
         for vi in verts {
             if let Some(p) = self.positions.get_mut(vi) {
                 *p = center + rotation * (*p - center);
@@ -1540,7 +1568,8 @@ impl Mesh {
             return false;
         }
         let factor = inset_factor.clamp(0.05, 0.95);
-        let selected: Vec<usize> = self.selected_faces.iter().copied().collect();
+        let mut selected: Vec<usize> = self.selected_faces.iter().copied().collect();
+        selected.sort_unstable();
 
         for fi in selected {
             if fi >= self.faces.len() {
@@ -1761,8 +1790,65 @@ impl Mesh {
                 self.selected_vertices.clear();
             }
         }
+        let changed = self.faces.len() != before;
+        if changed {
+            self.compact_unused_vertices();
+        }
         self.recalculate_normals();
-        self.faces.len() != before
+        changed
+    }
+
+    /// Drops vertices no face refers to anymore so bounds and queries reflect remaining faces.
+    fn compact_unused_vertices(&mut self) {
+        let mut used = vec![false; self.positions.len()];
+        for face in self.faces.iter() {
+            for &vi in face {
+                if let Some(slot) = used.get_mut(vi) {
+                    *slot = true;
+                }
+            }
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        let mut remap = vec![usize::MAX; self.positions.len()];
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut colors = Vec::new();
+        for (old, keep) in used.into_iter().enumerate() {
+            if keep {
+                remap[old] = positions.len();
+                positions.push(self.positions[old]);
+                normals.push(self.normals.get(old).copied().unwrap_or(Vec3::Y));
+                colors.push(self.colors.get(old).copied().unwrap_or([1.0; 3]));
+            }
+        }
+        for face in self.faces.iter_mut() {
+            for vi in face.iter_mut() {
+                if let Some(&new_vi) = remap.get(*vi)
+                    && new_vi != usize::MAX
+                {
+                    *vi = new_vi;
+                }
+            }
+        }
+        self.selected_vertices = self
+            .selected_vertices
+            .iter()
+            .filter_map(|&vi| remap.get(vi).copied().filter(|&n| n != usize::MAX))
+            .collect();
+        self.selected_edges = self
+            .selected_edges
+            .iter()
+            .filter_map(|&(a, b)| {
+                let na = remap.get(a).copied().filter(|&n| n != usize::MAX)?;
+                let nb = remap.get(b).copied().filter(|&n| n != usize::MAX)?;
+                Some(Self::canonical_edge(na, nb))
+            })
+            .collect();
+        self.positions = positions.into();
+        self.normals = normals.into();
+        self.colors = colors.into();
     }
 
     // =========================================================================
@@ -2499,6 +2585,57 @@ mod face_edit_tests {
             assert!(!mesh.extrude_selected_faces(0.5));
             assert_eq!(mesh.positions[..], cube.positions[..]);
         }
+    }
+
+    #[test]
+    fn moving_scaling_and_rotating_selected_faces_keeps_split_meshes_closed() {
+        let mut painted = Mesh::cube(1.0);
+        crate::modeling_ops::paint_faces(&mut painted, &HashSet::from([4]), [1.0, 0.0, 0.0], 1.0);
+        assert!(painted.positions.len() > 8);
+
+        for base in [Mesh::cube(1.0), split(&Mesh::cube(1.0)), painted] {
+            let mut translated = select(base.clone(), [4]);
+            translated.translate_selected(Vec3::new(0.0, 0.5, 0.0), EditElementMode::Face);
+            assert_eq!(open_edges(&translated), 0);
+            assert!((signed_volume(&translated) - 1.5).abs() < 1e-5, "{}", signed_volume(&translated));
+
+            let mut scaled = select(base.clone(), [4]);
+            scaled.scale_selected(Vec3::new(0.5, 1.0, 0.5), EditElementMode::Face);
+            assert_eq!(open_edges(&scaled), 0);
+            // Frustum of height 1 with base area 1 and top area 0.25: V = (1 + 0.25 + 0.5) / 3.
+            let expected_vol = (1.0 + 0.25 + 0.5) / 3.0;
+            assert!((signed_volume(&scaled) - expected_vol).abs() < 1e-5, "{}", signed_volume(&scaled));
+
+            let mut rotated = select(base.clone(), [4]);
+            rotated.rotate_selected(Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), EditElementMode::Face);
+            assert_eq!(open_edges(&rotated), 0);
+
+            // Centroid of two adjacent split faces matches the welded cube's geometric centroid.
+            let welded_c = select(Mesh::cube(1.0), [0, 4]).selection_centroid(EditElementMode::Face).unwrap();
+            let split_c = select(base.clone(), [0, 4]).selection_centroid(EditElementMode::Face).unwrap();
+            assert!(welded_c.distance(split_c) < 1e-5, "{welded_c} vs {split_c}");
+        }
+    }
+
+    #[test]
+    fn deleting_selected_faces_compacts_unused_vertices_and_shrinks_bounds() {
+        // Two stacked cubes: deleting the top cube's faces drops its orphaned vertices and bounds.
+        let mut mesh = Mesh::cube(1.0);
+        let top = crate::modeling::transformed(&Mesh::cube(1.0), glam::Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)));
+        crate::modeling::append(&mut mesh, &top);
+        assert!((mesh.bounds().1.y - 2.5).abs() < 1e-5);
+
+        mesh.selected_faces = (6..12).collect();
+        assert!(mesh.delete_selected(EditElementMode::Face));
+        assert_eq!(mesh.faces.len(), 6);
+        assert_eq!(mesh.positions.len(), 8);
+        assert!((mesh.bounds().1.y - 0.5).abs() < 1e-5, "{:?}", mesh.bounds());
+
+        mesh.selected_faces = (0..6).collect();
+        assert!(mesh.delete_selected(EditElementMode::Face));
+        assert!(mesh.faces.is_empty());
+        assert!(mesh.positions.is_empty());
+        assert_eq!(mesh.bounds(), (Vec3::ZERO, Vec3::ZERO));
     }
 }
 

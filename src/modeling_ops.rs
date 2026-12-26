@@ -370,14 +370,25 @@ pub fn bridge_selected(mesh: &mut Mesh) -> Result<usize, String> {
             sel.len()
         ));
     }
+    if sel[0] >= mesh.faces.len() || sel[1] >= mesh.faces.len() {
+        return Err("selected face index is out of range".into());
+    }
     let a = mesh.faces[sel[0]].clone();
     let b = mesh.faces[sel[1]].clone();
+    if a.len() < 3 || b.len() < 3 {
+        return Err("bridge needs two faces with at least 3 corners".into());
+    }
     if a.len() != b.len() {
         return Err(format!(
             "bridge needs two faces with the same number of corners ({} vs {})",
             a.len(),
             b.len()
         ));
+    }
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let a_pts: HashSet<_> = a.iter().map(|&vi| grid.place(mesh.positions[vi])).collect();
+    if b.iter().any(|&vi| a_pts.contains(&grid.place(mesh.positions[vi]))) {
+        return Err("cannot bridge faces that share a corner; select two separate faces".into());
     }
     let n = a.len();
     let b_rev: Vec<usize> = b.iter().rev().copied().collect();
