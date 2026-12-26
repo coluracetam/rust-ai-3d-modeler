@@ -225,8 +225,55 @@ struct Material {
     name: String,
     color: Option<[f32; 3]>,
     finish: Finish,
-    /// Its colour comes from an image, which is not read.
+    /// Its colour comes from an image that could not be sampled.
     image: bool,
+    /// Embedded PNG base-colour texture (`image` + `texCoord` + `wrapS`/`wrapT`), when available.
+    base_texture: Option<GlbTexture>,
+}
+
+#[derive(Clone)]
+struct GlbTexture {
+    image: std::sync::Arc<image::RgbaImage>,
+    tex_coord: usize,
+    wrap_s: u64,
+    wrap_t: u64,
+}
+
+impl GlbTexture {
+    fn wrap(coord: f32, mode: u64) -> f32 {
+        match mode {
+            33071 => coord.clamp(0.0, 1.0), // CLAMP_TO_EDGE
+            33648 => {
+                // MIRRORED_REPEAT
+                let m = coord.rem_euclid(2.0);
+                if m > 1.0 { 2.0 - m } else { m }
+            }
+            _ => coord.rem_euclid(1.0), // REPEAT
+        }
+    }
+
+    /// Bilinear sRGB-to-linear RGB sample at `(u, v)`.
+    fn sample_linear(&self, u: f32, v: f32) -> [f32; 3] {
+        let (w, h) = (self.image.width(), self.image.height());
+        if w == 0 || h == 0 {
+            return [1.0; 3];
+        }
+        let u = Self::wrap(u, self.wrap_s);
+        let v = Self::wrap(v, self.wrap_t);
+        let x = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let y = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let texel = |px: u32, py: u32| {
+            let p = self.image.get_pixel(px, py).0;
+            [0, 1, 2].map(|k| crate::texture::srgb_to_linear(p[k]))
+        };
+        let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+        [0, 1, 2].map(|k| {
+            (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -482,8 +529,12 @@ fn glow(light: [f32; 3]) -> Option<([f32; 3], f32)> {
 fn import_stl(bytes: &[u8]) -> Result<Import, String> {
     // Text files start with `solid`, but so do the headers of many binary ones.
     let count = bytes.get(80..84).map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
-    let size = count.map(|count| 84 + count * 50);
-    let text = bytes.trim_ascii_start().starts_with(b"solid") && size != Some(bytes.len());
+    let size = count.and_then(|count| count.checked_mul(50)?.checked_add(84));
+    let starts_with_solid = bytes
+        .trim_ascii_start()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"solid"));
+    let text = starts_with_solid && size != Some(bytes.len());
     let triangles = if text {
         stl_text(&String::from_utf8_lossy(bytes))?
     } else {
@@ -514,13 +565,20 @@ fn import_stl(bytes: &[u8]) -> Result<Import, String> {
 fn stl_text(text: &str) -> Result<Vec<[Vec3; 3]>, String> {
     let mut corners = Vec::new();
     for (number, line) in text.lines().enumerate() {
-        if let Some(rest) = line.trim().strip_prefix("vertex") {
+        let trimmed = line.trim();
+        let Some((keyword, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("vertex") {
             let numbers: Option<Vec<f32>> = rest.split_whitespace().map(|n| n.parse().ok()).collect();
             match numbers.as_deref() {
                 Some(&[x, y, z]) => corners.push(Vec3::new(x, y, z)),
-                _ => return Err(format!("line {} is not a corner: {}", number + 1, line.trim())),
+                _ => return Err(format!("line {} is not a corner: {}", number + 1, trimmed)),
             }
         }
+    }
+    if !corners.len().is_multiple_of(3) {
+        return Err(format!("it has an incomplete triangle ({} vertices)", corners.len()));
     }
     Ok(corners.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
 }
@@ -532,32 +590,52 @@ fn stl_text(text: &str) -> Result<Vec<[Vec3; 3]>, String> {
 /// Every node with a mesh becomes a part with the node's name and placement. Godot
 /// collision-hint nodes (`-colonly`, `-convcolonly`) are skipped.
 fn import_glb(data: &[u8]) -> Result<Import, String> {
+    use base64::Engine;
     use glam::Quat;
     use serde_json::Value;
     if !data.starts_with(b"glTF") || data.len() < 20 {
         return Err("it is not a binary glTF; export it as .glb".into());
     }
     let json_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-    let json_end = 20 + json_len;
-    if data.len() < json_end + 8 {
-        return Err("the file is cut off".into());
+    let json_type = u32::from_le_bytes(data[16..20].try_into().unwrap());
+    if json_type != 0x4E4F_534A {
+        return Err("Invalid GLB JSON chunk header".into());
     }
+    let json_end = 20usize
+        .checked_add(json_len)
+        .filter(|&end| end <= data.len())
+        .ok_or("the file is cut off")?;
     let doc: Value = serde_json::from_slice(&data[20..json_end])
         .map_err(|e| format!("Invalid GLB JSON chunk: {e}"))?;
-    let bin_len = u32::from_le_bytes(data[json_end..json_end + 4].try_into().unwrap()) as usize;
-    let bin_start = json_end + 8;
-    if data.len() < bin_start + bin_len {
-        return Err("the file is cut off".into());
-    }
-    let bin = &data[bin_start..bin_start + bin_len];
+    let bin: &[u8] = if json_end == data.len() {
+        &[]
+    } else {
+        let bin_header_end = json_end
+            .checked_add(8)
+            .filter(|&end| end <= data.len())
+            .ok_or("the file is cut off")?;
+        let bin_len = u32::from_le_bytes(data[json_end..json_end + 4].try_into().unwrap()) as usize;
+        let bin_type = u32::from_le_bytes(data[json_end + 4..bin_header_end].try_into().unwrap());
+        if bin_type != 0x004E_4942 {
+            return Err("Invalid GLB binary chunk header".into());
+        }
+        let bin_end = bin_header_end
+            .checked_add(bin_len)
+            .filter(|&end| end <= data.len())
+            .ok_or("the file is cut off")?;
+        &data[bin_header_end..bin_end]
+    };
     let empty = Vec::new();
     let list = |key: &str| doc[key].as_array().unwrap_or(&empty);
-    let (accessors, views, meshes, nodes, materials) = (
+    let (accessors, views, meshes, nodes, materials_json, textures, images, samplers) = (
         list("accessors"),
         list("bufferViews"),
         list("meshes"),
         list("nodes"),
         list("materials"),
+        list("textures"),
+        list("images"),
+        list("samplers"),
     );
     if meshes.is_empty() {
         return Err("it has no mesh".into());
@@ -566,13 +644,54 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
     if let Some(name) = required.into_iter().find(|n| n.contains("compression") || n.contains("quantization")) {
         return Err(format!("it is compressed ({name}); export it without compression"));
     }
-    let materials: Vec<Material> = materials.iter().map(|m| {
+
+    let read_size = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+    let decoded_images: Vec<Option<std::sync::Arc<image::RgbaImage>>> = images
+        .iter()
+        .map(|img| {
+            let owned_bytes;
+            let bytes: &[u8] = if let Some(view_idx) = read_size(&img["bufferView"]) {
+                let view = views.get(view_idx)?;
+                if view["buffer"].as_u64().unwrap_or(0) != 0 {
+                    return None;
+                }
+                let offset = read_size(&view["byteOffset"]).unwrap_or(0);
+                let len = read_size(&view["byteLength"])?;
+                bin.get(offset..offset.checked_add(len)?)?
+            } else if let Some(uri) = img["uri"].as_str() {
+                let encoded = uri.strip_prefix("data:image/png;base64,")?;
+                owned_bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                &owned_bytes
+            } else {
+                return None;
+            };
+            let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+            Some(std::sync::Arc::new(decoded.into_rgba8()))
+        })
+        .collect();
+
+    let mut materials: Vec<Material> = materials_json.iter().map(|m| {
         let pbr = &m["pbrMetallicRoughness"];
         let number = |value: &Value, default: f64| value.as_f64().unwrap_or(default).clamp(0.0, 1.0) as f32;
         // An image that sets these is not read, and its factor alone would mean full metal.
         let read = pbr["metallicRoughnessTexture"].is_null();
         let light = [0, 1, 2].map(|i| m["emissiveFactor"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let strength = m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].as_f64().unwrap_or(1.0);
+        let tex_info = &pbr["baseColorTexture"];
+        let has_base_tex = !tex_info.is_null();
+        let base_texture = has_base_tex.then(|| {
+            let tex_idx = read_size(&tex_info["index"])?;
+            let tex = textures.get(tex_idx)?;
+            let img_idx = read_size(&tex["source"])?;
+            let image = decoded_images.get(img_idx)?.clone()?;
+            let sampler = read_size(&tex["sampler"]).and_then(|s| samplers.get(s));
+            Some(GlbTexture {
+                image,
+                tex_coord: read_size(&tex_info["texCoord"]).unwrap_or(0),
+                wrap_s: sampler.and_then(|s| s["wrapS"].as_u64()).unwrap_or(10497),
+                wrap_t: sampler.and_then(|s| s["wrapT"].as_u64()).unwrap_or(10497),
+            })
+        }).flatten();
         Material {
             name: m["name"].as_str().unwrap_or("").into(),
             color: Some([0, 1, 2].map(|i| number(&pbr["baseColorFactor"][i], 1.0))),
@@ -581,7 +700,8 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 metallic: read.then(|| number(&pbr["metallicFactor"], 1.0)),
                 glow: glow(light.map(|c| c * strength as f32)).filter(|(_, s)| s.is_finite()),
             },
-            image: !pbr["baseColorTexture"].is_null(),
+            image: has_base_tex && base_texture.is_none(),
+            base_texture,
         }
     }).collect();
 
@@ -595,7 +715,18 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         if !accessor["sparse"].is_null() {
             return Err("Sparse GLB accessors are unsupported".into());
         }
-        let read_size = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+        if let Some(kind) = accessor["type"].as_str() {
+            let expected = match kind {
+                "SCALAR" => Some(1),
+                "VEC2" => Some(2),
+                "VEC3" => Some(3),
+                "VEC4" => Some(4),
+                _ => None,
+            };
+            if expected != Some(width) {
+                return Err(format!("GLB accessor type '{kind}' does not match expected width {width}"));
+            }
+        }
         let count = read_size(&accessor["count"]).filter(|&n| n > 0).ok_or("Invalid GLB accessor count")?;
         let component = accessor["componentType"].as_u64().unwrap_or(5126);
         let size = match component {
@@ -644,10 +775,11 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
         Ok(out)
     };
 
-    let read_mesh = |mesh: &Value| -> Result<Vec<Face>, String> {
+    let mut read_mesh = |mesh: &Value| -> Result<Vec<Face>, String> {
         let mut faces = Vec::new();
         for primitive in mesh["primitives"].as_array().unwrap_or(&empty) {
-            if primitive["mode"].as_u64().unwrap_or(4) != 4 {
+            let mode = primitive["mode"].as_u64().unwrap_or(4);
+            if !matches!(mode, 4..=6) {
                 continue;
             }
             let attributes = &primitive["attributes"];
@@ -663,11 +795,22 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
             if positions.iter().any(|p| !p.is_finite()) {
                 return Err("GLB contains non-finite vertex positions".into());
             }
-            let normals = if attributes["NORMAL"].is_null() { Vec::new() } else { vectors(&attributes["NORMAL"])? };
+            let normals = if attributes["NORMAL"].is_null() {
+                Vec::new()
+            } else {
+                let n = vectors(&attributes["NORMAL"])?;
+                if n.len() != count {
+                    return Err("GLB vertex normal count differs from the position count".into());
+                }
+                if n.iter().any(|v| !v.is_finite()) {
+                    return Err("GLB contains non-finite vertex normals".into());
+                }
+                n
+            };
             let material = primitive["material"].as_u64().map(|i| i as usize);
             let factor = material.and_then(|i| materials.get(i)).and_then(|m| m.color);
             let color_accessor = &attributes["COLOR_0"];
-            let colors = if color_accessor.is_null() {
+            let mut colors = if color_accessor.is_null() {
                 vec![factor.unwrap_or(PLAIN_COLOR); count]
             } else {
                 let width = color_accessor
@@ -686,6 +829,29 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                     [0, 1, 2].map(|i| (c[i] as f32 * factor[i]).clamp(0.0, 1.0))
                 }).collect()
             };
+            // Sample embedded PNG baseColorTexture at each corner's UV when available.
+            if let Some(mat_idx) = material
+                && let Some(tex) = materials.get(mat_idx).and_then(|m| m.base_texture.clone())
+            {
+                let uv_attr = &attributes[format!("TEXCOORD_{}", tex.tex_coord)];
+                if uv_attr.is_null() {
+                    if let Some(m) = materials.get_mut(mat_idx) {
+                        m.image = true;
+                    }
+                } else {
+                    let uvs = read(uv_attr, 2)?;
+                    if uvs.len() / 2 != count {
+                        return Err("GLB texture coordinate count differs from the position count".into());
+                    }
+                    if uvs.iter().any(|value| !value.is_finite()) {
+                        return Err("GLB contains non-finite texture coordinates".into());
+                    }
+                    for (color, uv) in colors.iter_mut().zip(uvs.chunks_exact(2)) {
+                        let sample = tex.sample_linear(uv[0] as f32, uv[1] as f32);
+                        *color = [0, 1, 2].map(|k| (color[k] * sample[k]).clamp(0.0, 1.0));
+                    }
+                }
+            }
             let indices: Vec<usize> = if primitive["indices"].is_null() {
                 (0..count).collect()
             } else {
@@ -705,7 +871,34 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 color: colors[i],
                 normal: normals.get(i).copied(),
             };
-            faces.extend(indices.chunks_exact(3).map(|t| (material, t.iter().map(|&i| corner(i)).collect())));
+            let push_tri = |faces: &mut Vec<Face>, t: [usize; 3]| {
+                if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
+                    faces.push((material, t.into_iter().map(corner).collect()));
+                }
+            };
+            match mode {
+                4 => {
+                    for t in indices.chunks_exact(3) {
+                        faces.push((material, t.iter().map(|&i| corner(i)).collect()));
+                    }
+                }
+                5 => {
+                    for i in 0..indices.len().saturating_sub(2) {
+                        let tri = if i % 2 == 0 {
+                            [indices[i], indices[i + 1], indices[i + 2]]
+                        } else {
+                            [indices[i + 1], indices[i], indices[i + 2]]
+                        };
+                        push_tri(&mut faces, tri);
+                    }
+                }
+                6 => {
+                    for i in 1..indices.len().saturating_sub(1) {
+                        push_tri(&mut faces, [indices[0], indices[i], indices[i + 1]]);
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(faces)
     };
@@ -1006,6 +1199,108 @@ mod tests {
         assert!(import_stl(&bytes[..500]).is_err());
         let text = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
         assert_eq!(import_stl(text.as_bytes()).unwrap().parts[0].mesh.faces.len(), 1);
+        // Uppercase keywords and incomplete facets.
+        assert_eq!(import_stl(text.to_uppercase().as_bytes()).unwrap().parts[0].mesh.faces.len(), 1);
+        let incomplete = "solid t\nvertex 0 0 0\nvertex 1 0 0\nendsolid t\n";
+        assert!(import_stl(incomplete.as_bytes()).err().unwrap().contains("incomplete triangle"));
+        // Corrupt triangle count that would overflow unchecked size arithmetic.
+        let mut huge = vec![0u8; 84];
+        huge[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(import_stl(&huge).is_err());
         assert!(import_stl(text.replace("1 0 0", "1 0 x").as_bytes()).err().unwrap().contains("line 5"));
+    }
+
+    #[test]
+    fn glb_baked_textures_strip_fan_and_header_validation() {
+        // 1. Export a multi-coloured model with bake_texture and re-import it: colours come back.
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("RedBox", Mesh::cube(1.0), [0.9, 0.1, 0.1]);
+        let idx = scene.add_mesh_object("BlueBox", Mesh::cube(1.0), [0.1, 0.2, 0.9]);
+        scene.objects[idx].transform.translation = Vec3::new(3.0, 0.0, 0.0);
+        let (glb, _) = crate::gltf::build_glb(
+            &parts(&scene),
+            &GltfOptions { bake_texture: Some(128), ..Default::default() },
+        )
+        .unwrap();
+        let imported = import_glb(&glb).unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        let red = imported.parts.iter().find(|p| p.name.contains("RedBox")).unwrap();
+        let blue = imported.parts.iter().find(|p| p.name.contains("BlueBox")).unwrap();
+        assert!(red.color[0] > 0.7 && red.color[2] < 0.2, "{:?}", red.color);
+        assert!(blue.color[2] > 0.7 && blue.color[0] < 0.2, "{:?}", blue.color);
+
+        // 2. Build minimal GLBs for TRIANGLE_STRIP (mode 5) and TRIANGLE_FAN (mode 6).
+        let build_raw_glb = |doc: serde_json::Value, bin: &[u8]| -> Vec<u8> {
+            let mut json = serde_json::to_vec(&doc).unwrap();
+            while !json.len().is_multiple_of(4) { json.push(b' '); }
+            let mut bin = bin.to_vec();
+            while !bin.len().is_multiple_of(4) { bin.push(0); }
+            let total = (12 + 8 + json.len() + 8 + bin.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            out.extend_from_slice(&json);
+            out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            out.extend_from_slice(&bin);
+            out
+        };
+        let quad: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let mut bin = Vec::new();
+        for p in quad {
+            for f in p { bin.extend_from_slice(&f.to_le_bytes()); }
+        }
+        let strip_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+            "meshes": [{ "name": "Strip", "primitives": [{ "mode": 5, "attributes": { "POSITION": 0 } }] }]
+        });
+        let strip = import_glb(&build_raw_glb(strip_doc, &bin)).unwrap();
+        assert_eq!(strip.parts[0].mesh.faces.len(), 2);
+        // Both triangles in the strip must face +Z after alternating winding.
+        for fi in 0..2 {
+            assert!(strip.parts[0].mesh.face_normal(fi).z > 0.99);
+        }
+
+        let fan_quad: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let mut fan_bin = Vec::new();
+        for p in fan_quad {
+            for f in p { fan_bin.extend_from_slice(&f.to_le_bytes()); }
+        }
+        let fan_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": fan_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": fan_bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" }],
+            "meshes": [{ "name": "Fan", "primitives": [{ "mode": 6, "attributes": { "POSITION": 0 } }] }]
+        });
+        let fan = import_glb(&build_raw_glb(fan_doc, &fan_bin)).unwrap();
+        assert_eq!(fan.parts[0].mesh.faces.len(), 2);
+        for fi in 0..2 {
+            assert!(fan.parts[0].mesh.face_normal(fi).z > 0.99);
+        }
+
+        // 3. Reject malformed GLB chunk headers and overflowing lengths cleanly.
+        let mut bad_chunk = build_raw_glb(serde_json::json!({"asset":{"version":"2.0"}}), &[]);
+        bad_chunk[16..20].copy_from_slice(b"XXXX");
+        assert!(import_glb(&bad_chunk).is_err());
+        bad_chunk[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        bad_chunk[16..20].copy_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        assert!(import_glb(&bad_chunk).is_err());
     }
 }
