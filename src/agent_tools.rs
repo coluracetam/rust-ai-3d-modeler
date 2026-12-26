@@ -187,7 +187,8 @@ pub fn frame_camera(camera: &mut OrbitCamera, bounds: (Vec3, Vec3), padding: f32
     let radius = ((bounds.1 - bounds.0).length() * 0.5).max(0.01);
     let half = (camera.fov_y_radians * 0.5)
         .min(((camera.fov_y_radians * 0.5).tan() * camera.aspect).atan());
-    camera.distance = (radius / half.sin().max(0.1) * padding).clamp(crate::camera::MIN_DISTANCE, 400.0);
+    camera.distance = (radius / half.sin().max(0.1) * padding.max(0.1))
+        .clamp(crate::camera::MIN_DISTANCE, crate::camera::MAX_DISTANCE);
 }
 
 fn view_direction(name: &str) -> Option<Vec3> {

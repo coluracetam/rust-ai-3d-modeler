@@ -1187,3 +1187,369 @@ fn imported_models_keep_their_parts() {
     assert_eq!(h.scene.objects.len(), count);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn revision_lifecycle_guards_pruning_reload_and_monotonic_batch() {
+    let mut e = Editor::new();
+    let base_id = e.scene.objects[0].id;
+    let draft = e.scene.add_general_comment("Private note").id;
+    e.scene.comments[0].draft = true;
+    let sent = e.scene.add_general_comment("Raise the roof").id;
+    e.scene.feedback_batch = 1;
+
+    // Drafts cannot be linked when starting or finishing a revision.
+    let bad = e.call("begin_revision", json!({"label": "Draft steal", "comment_id": draft}));
+    assert!(!bad.ok && bad.message.contains("draft"), "{}", bad.message);
+    assert_eq!(e.scene.comments[0].status, CommentStatus::Open);
+
+    let r = e.call("begin_revision", json!({"label": "Step 1", "comment_id": sent}));
+    assert!(r.ok);
+    let r1 = r.data["revision_id"].as_u64().unwrap();
+    // InProgress cannot be accepted, reverted or requested changes on; only cancelled or finished.
+    assert!(!e.call("accept_revision", json!({"revision_id": r1})).ok);
+    assert!(!e.call("revert_revision", json!({"revision_id": r1})).ok);
+    assert!(!e.call("request_changes", json!({"revision_id": r1, "notes": "Too early"})).ok);
+    let bad_reply = e.call("finish_revision", json!({"revision_id": r1, "summary": "Done", "replies": [{"comment_id": draft, "text": "Nope"}]}));
+    assert!(!bad_reply.ok && bad_reply.message.contains("draft"), "{}", bad_reply.message);
+
+    // Edit with signed-zero coordinates, add a part, finish, save and reload before accepting.
+    e.scene.objects[0].transform.translation = Vec3::new(-0.0, 2.5, 0.0);
+    let added = e.call("add_primitive", json!({"shape": "cube", "name": "Tower", "position": [4, 0, 0]}));
+    assert!(added.ok);
+    let tower_id = added.data["object_id"].as_u64().unwrap();
+    assert!(e.call("finish_revision", json!({"revision_id": r1, "summary": "Raised and added tower"})).ok);
+    // ReadyForReview cannot be cancelled (must revert so agent wakes).
+    assert!(!e.call("cancel_revision", json!({"revision_id": r1})).ok);
+
+    let dir = std::env::temp_dir().join(format!("rust_modeler_rev_deep_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rev.spatial.json");
+    project::save(&path, &e.scene, &e.camera).unwrap();
+    let loaded = project::load(&path).unwrap();
+    e.scene = loaded.scene;
+    e.camera = loaded.camera;
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // After reload, signed zero / normal recalculation still matches live, and bounds include changes.
+    let (bmin, bmax) = e.scene.changed_bounds(r1, None).expect("changed bounds");
+    assert!(bmax.x >= 4.0 && bmax.y >= 3.0 && bmin.y <= -1.0, "{bmin}..{bmax}");
+    let (tmin, tmax) = e.scene.changed_bounds(r1, Some(tower_id)).expect("tower bounds");
+    assert!(tmin.x > 2.5 && tmax.x > 4.5);
+
+    // Drifting the live scene blocks accepting with an accept-specific error.
+    e.scene.objects[0].transform.translation.x = 9.0;
+    let drift = e.call("accept_revision", json!({"revision_id": r1}));
+    assert!(!drift.ok && drift.message.contains("accepting"), "{}", drift.message);
+    e.scene.objects[0].transform.translation.x = 0.0;
+    assert!(e.call("accept_revision", json!({"revision_id": r1})).ok);
+    let batch_after_accept = e.scene.feedback_batch;
+
+    // Undo after accepting reopens the comment, keeps newer comments, and never rewinds feedback_batch.
+    assert!(e.scene.comments.iter().find(|c| c.id == draft).unwrap().draft);
+    let newer = e.scene.add_general_comment("Also paint it").id;
+    e.scene.comments.iter_mut().find(|c| c.id == newer).unwrap().draft = true;
+    assert_eq!(e.call("send_comments", json!({})).data["sent"], 2);
+    let batch_before_undo = e.scene.feedback_batch;
+    assert!(batch_before_undo > batch_after_accept);
+    assert!(e.call("undo", json!({})).ok);
+    assert!(e.scene.feedback_batch >= batch_before_undo, "undo must not rewind feedback_batch");
+    assert_eq!(e.scene.comments.iter().find(|c| c.id == sent).unwrap().status, CommentStatus::Open);
+    assert!(e.scene.comments.iter().any(|c| c.id == newer));
+    // Sending another comment still advances above batch_before_undo so wait_for_feedback wakes.
+    let later = e.scene.add_general_comment("One more").id;
+    e.scene.comments.iter_mut().find(|c| c.id == later).unwrap().draft = true;
+    assert_eq!(e.call("send_comments", json!({})).data["sent"], 1);
+    let woke = crate::listen::wait_for_feedback(
+        &json!({"since_batch": batch_before_undo, "timeout_seconds": 1}),
+        |req| e.call(&req.tool, req.args.clone()),
+    );
+    assert_eq!(woke.data["woke"], true);
+
+    // Redo restores the accepted revision and keeps feedback_batch monotonic.
+    let batch_before_redo = e.scene.feedback_batch;
+    assert!(e.call("redo", json!({})).ok);
+    assert!(e.scene.feedback_batch >= batch_before_redo);
+    assert_eq!(e.scene.comments.iter().find(|c| c.id == sent).unwrap().status, CommentStatus::Accepted);
+
+    // Accept two more revisions so r1's geometry is pruned; preview_revision must refuse r1 without locking edits.
+    let mut ids = vec![r1];
+    for i in 2..=3 {
+        let id = e.call("begin_revision", json!({"label": format!("Step {i}")})).data["revision_id"].as_u64().unwrap();
+        e.scene.objects.iter_mut().find(|o| o.id == base_id).unwrap().transform.translation.x = i as f32;
+        assert!(e.call("finish_revision", json!({"revision_id": id, "summary": "Moved"})).ok);
+        assert!(e.call("accept_revision", json!({"revision_id": id})).ok);
+        ids.push(id);
+    }
+    assert!(e.scene.revisions.iter().find(|r| r.id == ids[0]).unwrap().geometry_pruned);
+    let pruned_preview = e.call("preview_revision", json!({"revision_id": ids[0], "before": true}));
+    assert!(!pruned_preview.ok, "pruned revision must refuse preview");
+    assert!(e.scene.preview_revision.is_none(), "refused preview must not lock editing");
+    // The two newest reviewed revisions can still be compared before/after and exited cleanly.
+    for &rid in &ids[1..] {
+        assert!(e.call("preview_revision", json!({"revision_id": rid, "before": true})).ok);
+        assert!(!e.call("add_primitive", json!({"shape": "cube"})).ok, "edits blocked while comparing");
+        assert!(e.call("preview_revision", json!({"live": true})).ok);
+    }
+    assert!(e.call("add_primitive", json!({"shape": "cube", "name": "AfterPreview"})).ok);
+
+    // Retaining more than MAX_REVISIONS evicts the oldest reviewed revisions and caps history length.
+    for i in 0..crate::review::MAX_REVISIONS {
+        let id = e.call("begin_revision", json!({"label": format!("Bulk {i}")})).data["revision_id"].as_u64().unwrap();
+        assert!(e.call("finish_revision", json!({"revision_id": id, "summary": "Ok"})).ok);
+        assert!(e.call("accept_revision", json!({"revision_id": id})).ok);
+    }
+    assert_eq!(e.scene.revisions.len(), crate::review::MAX_REVISIONS);
+}
+
+#[test]
+fn camera_ipc_and_ui_framing_edge_cases() {
+    let mut e = Editor::new();
+    // Moving eye without look_at preserves distance and forward direction.
+    assert!(e.call("set_camera_and_viewport", json!({"target": [0, 0, 0], "distance": 12.0, "yaw_deg": 0, "pitch_deg": 0})).ok);
+    let fwd_before = e.camera.forward();
+    assert!(e.call("set_camera_and_viewport", json!({"eye": [5, 3, 12]})).ok);
+    assert!(e.camera.eye().distance(Vec3::new(5.0, 3.0, 12.0)) < 1e-3);
+    assert!((e.camera.distance - 12.0).abs() < 1e-3, "distance was {}", e.camera.distance);
+    assert!(e.camera.forward().dot(fwd_before) > 0.999);
+
+    // Identical eye and look_at is refused without mutating the camera.
+    let snapshot = e.camera.clone();
+    assert!(!e.call("set_camera_and_viewport", json!({"eye": [2, 2, 2], "look_at": [2, 2, 2]})).ok);
+    assert_eq!(e.camera, snapshot);
+
+    // Look_at alone keeps eye fixed and aims at the new target.
+    let eye_before = e.camera.eye();
+    assert!(e.call("set_camera_and_viewport", json!({"look_at": [0, 0, 0]})).ok);
+    assert!(e.camera.eye().distance(eye_before) < 1e-3);
+    assert!(e.camera.target.distance(Vec3::ZERO) < 1e-3);
+
+    // Invalid shading/preset/mode leaves camera untouched (atomic validation).
+    let before = e.camera.clone();
+    assert!(!e.call("set_camera_and_viewport", json!({"distance": 50.0, "preset": "underneath"})).ok);
+    assert!(!e.call("set_camera_and_viewport", json!({"distance": 50.0, "shading": "neon"})).ok);
+    assert!(!e.call("set_camera_and_viewport", json!({"distance": 50.0, "mode": "magic"})).ok);
+    assert_eq!(e.camera, before);
+
+    // Distances above 200 m up to MAX_DISTANCE are preserved.
+    assert!(e.call("set_camera_and_viewport", json!({"distance": 350.0})).ok);
+    assert!((e.camera.distance - 350.0).abs() < 1e-3);
+
+    // ui::frame_selection frames an empty 3D box instead of falling back to the whole scene.
+    e.scene.clear_all_selections();
+    e.scene.selected_object = None;
+    e.scene.selection_volume = Some(crate::scene::SelectionVolume::new(Vec3::new(15.0, 4.0, -8.0), Vec3::splat(0.5)));
+    crate::ui::frame_selection(&e.scene, &mut e.camera);
+    assert!(e.camera.target.distance(Vec3::new(15.0, 4.0, -8.0)) < 1e-4);
+    assert!(e.camera.distance < 5.0, "framed whole scene instead of box: {}", e.camera.distance);
+
+    // ui::frame_all fits a wide object inside a narrow portrait viewport.
+    e.scene.selection_volume = None;
+    e.scene.objects[0].transform.scale = Vec3::new(10.0, 1.0, 1.0);
+    e.camera.aspect = 0.5;
+    e.camera.set_view_front();
+    crate::ui::frame_all(&e.scene, &mut e.camera);
+    let view = glam::Vec2::new(400.0, 800.0);
+    for x in [-10.0, 10.0] {
+        let p = e.camera.world_to_screen(Vec3::new(x, 0.0, 0.0), view).expect("corner visible");
+        assert!((0.0..=view.x).contains(&p.x), "clipped horizontally at {}", p.x);
+    }
+}
+
+#[test]
+fn volume_comments_reattachment_focus_and_get_comments_stay_consistent() {
+    use crate::scene::SelectionVolume;
+    let mut e = Editor::new();
+    let first_id = e.scene.objects[0].id;
+
+    // 1. Empty 3D box comment -> later filled -> original moved out, second moved in -> hidden.
+    e.scene.clear_all_selections();
+    e.scene.selected_object = None;
+    let box_center = Vec3::new(10.0, 0.0, 0.0);
+    e.scene.selection_volume = Some(SelectionVolume::new(box_center, Vec3::splat(1.5)));
+    let vol_cid = e.scene.add_comment_for_selection("Put a vase here", 0.3).unwrap().id;
+    let list = e.call("get_comments", json!({})).data;
+    let c = &list["comments"][0];
+    assert_eq!(c["is_general"], false);
+    assert_eq!(c["volume"]["contains_geometry"], false);
+    assert_eq!(c["targets_count"], 0);
+    assert_eq!(c["targets"].as_array().unwrap().len(), 0);
+    assert_eq!(c["selected_faces_count"], 0);
+    assert_eq!(c["needs_reattachment"], false);
+
+    // Add a part inside the box: get_comments & select_comment_region immediately find it.
+    let vase_id = e.call("add_primitive", json!({"shape": "cube", "name": "Vase", "size": 1.0, "position": [10, 0, 0]})).data["object_id"].as_u64().unwrap();
+    let list = e.call("get_comments", json!({})).data;
+    let c = &list["comments"][0];
+    assert_eq!(c["volume"]["contains_geometry"], true);
+    assert_eq!(c["targets_count"], 1);
+    assert_eq!(c["object_id"], vase_id);
+    assert_eq!(c["object_name"], "Vase");
+    assert_eq!(c["selected_faces_count"], 6);
+    assert!(e.call("select_comment_region", json!({"comment_id": vol_cid})).ok);
+    let vase = e.scene.objects.iter().find(|o| o.id == vase_id).unwrap();
+    assert_eq!(vase.mesh.selected_faces.len(), 6);
+
+    // Move Vase outside the box and place Bowl inside: box tracks Bowl and stays anchored at box_center.
+    assert!(e.call("transform_object", json!({"object_id": vase_id, "position": [30, 0, 0]})).ok);
+    let bowl_id = e.call("add_primitive", json!({"shape": "cube", "name": "Bowl", "size": 1.0, "position": [10, 0, 0]})).data["object_id"].as_u64().unwrap();
+    let list = e.call("get_comments", json!({})).data;
+    let c = &list["comments"][0];
+    assert_eq!(c["object_id"], bowl_id);
+    assert_eq!(c["object_name"], "Bowl");
+    assert_eq!(c["world_anchor"], json!([10.0, 0.0, 0.0]));
+    assert!(e.call("select_comment_region", json!({"comment_id": vol_cid})).ok);
+    assert!(e.scene.objects.iter().find(|o| o.id == vase_id).unwrap().mesh.selected_faces.is_empty());
+    assert_eq!(e.scene.objects.iter().find(|o| o.id == bowl_id).unwrap().mesh.selected_faces.len(), 6);
+
+    // Resolving the focused volume comment clears selection_volume too.
+    assert!(e.call("resolve_comment", json!({"comment_id": vol_cid, "reply": "Added bowl"})).ok);
+    assert!(e.scene.selection_volume.is_none());
+
+    // 2. General comment focus clears prior face selection so edits cannot hit stale faces.
+    assert!(e.call("select_faces", json!({"object_id": first_id, "mode": "indices", "faces": [0, 1]})).ok);
+    let gen_cid = e.scene.add_general_comment("Warmer light").id;
+    assert!(e.call("select_comment_region", json!({"comment_id": gen_cid})).ok);
+    assert!(e.scene.objects.iter().all(|o| o.mesh.selected_faces.is_empty()));
+    assert!(e.scene.selected_object.is_none());
+
+    // 3. Rename & transform update top-level get_comments fields; broken empty target refuses focus.
+    assert!(e.call("select_faces", json!({"object_id": first_id, "mode": "indices", "faces": [0]})).ok);
+    let face_cid = e.scene.add_comment_for_selection("Bevel this", 0.3).unwrap().id;
+    assert!(e.call("transform_object", json!({"object_id": first_id, "new_name": "Pedestal", "position": [0, 5, 0]})).ok);
+    let list = e.call("get_comments", json!({})).data;
+    let fc = list["comments"].as_array().unwrap().iter().find(|c| c["id"] == face_cid).unwrap();
+    assert_eq!(fc["object_name"], "Pedestal");
+    assert_eq!(fc["targets_count"], 1);
+    assert_eq!(fc["selected_faces_count"], 1);
+    assert!(fc["world_anchor"][1].as_f64().unwrap() > 3.5);
+
+    // Reattach: missing comment error, multi-part aggregation, empty 3D box, and back to faces clears volume.
+    assert!(!e.call("reattach_comment", json!({"comment_id": 9999})).ok);
+    e.scene.clear_all_selections();
+    e.scene.selected_object = None;
+    e.scene.selection_volume = Some(SelectionVolume::new(Vec3::new(-10.0, 0.0, 0.0), Vec3::splat(0.5)));
+    assert!(e.call("reattach_comment", json!({"comment_id": face_cid})).ok);
+    assert!(e.scene.comments.iter().find(|c| c.id == face_cid).unwrap().volume.is_some());
+    assert!(!e.scene.comment_needs_reattachment(e.scene.comments.iter().find(|c| c.id == face_cid).unwrap()));
+
+    // Now reattach across two parts (without a volume): clears volume and summarizes both parts.
+    e.scene.selection_volume = None;
+    assert!(e.call("select_faces", json!({"object_id": first_id, "mode": "indices", "faces": [0]})).ok);
+    assert!(e.call("select_faces", json!({"object_id": bowl_id, "mode": "indices", "faces": [1], "op": "add"})).ok);
+    assert!(e.call("reattach_comment", json!({"comment_id": face_cid})).ok);
+    let updated = e.scene.comments.iter().find(|c| c.id == face_cid).unwrap();
+    assert!(updated.volume.is_none(), "reattaching to faces must clear old volume");
+    assert_eq!(updated.targets.len(), 2);
+    assert!(updated.object_name.starts_with("2 Parts ("), "{}", updated.object_name);
+
+    // A non-general, non-volume comment with empty targets needs reattachment and refuses focus.
+    let mut broken = e.scene.add_general_comment("Broken");
+    broken.is_general = false;
+    e.scene.comments.last_mut().unwrap().is_general = false;
+    assert!(e.scene.comment_needs_reattachment(e.scene.comments.last().unwrap()));
+    assert!(!e.call("select_comment_region", json!({"comment_id": broken.id})).ok);
+
+    // Setting status="open" on a private draft must not wake the agent.
+    let draft_id = e.scene.add_general_comment("Still writing").id;
+    e.scene.comments.iter_mut().find(|c| c.id == draft_id).unwrap().draft = true;
+    let batch_before = e.scene.feedback_batch;
+    assert!(e.call("update_comment", json!({"comment_id": draft_id, "status": "open", "author": "You"})).ok);
+    assert_eq!(e.scene.feedback_batch, batch_before);
+}
+
+/// A box comment once handed the agent everything inside the box: parts the user had taken out came
+/// back, and the names of the places were gone.
+#[test]
+fn a_box_comment_keeps_what_was_picked_and_takes_in_what_is_new() {
+    use crate::scene::SelectionVolume;
+    fn places(e: &mut Editor) -> Vec<(String, String, usize)> {
+        let list = e.call("get_comments", json!({})).data;
+        list["comments"][0]["targets"].as_array().unwrap().iter().map(|t| {
+            let text = |key: &str| t[key].as_str().unwrap().to_string();
+            (text("object_name"), text("label"), t["selected_faces"].as_array().unwrap().len())
+        }).collect()
+    }
+    let place = |name: &str, label: &str, faces: usize| (name.to_string(), label.to_string(), faces);
+    let selected = |e: &Editor| -> Vec<(String, usize)> {
+        let picked = e.scene.objects.iter().filter(|o| !o.mesh.selected_faces.is_empty());
+        picked.map(|o| (o.name.clone(), o.mesh.selected_faces.len())).collect()
+    };
+    // Roof and Door are in the box, Shed is hidden in it, and Wall is outside.
+    let start = || {
+        let mut e = Editor::new();
+        e.scene = Scene::empty();
+        for (name, x) in [("Roof", 0.0), ("Door", 3.0), ("Shed", 1.5), ("Wall", 20.0)] {
+            let i = e.scene.add_mesh_object(name, Mesh::cube(1.0), [0.7; 3]);
+            e.scene.objects[i].transform.translation.x = x;
+        }
+        e.scene.objects[2].visible = false;
+        e.scene.selection_volume = Some(SelectionVolume::new(Vec3::new(1.5, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)));
+        assert_eq!(e.scene.apply_volume_selection(), (12, 2));
+        // The user names the roof and takes the door out.
+        let roof = e.scene.objects[0].id;
+        e.scene.region_labels.insert((roof, 0), "left tower roof".into());
+        e.scene.objects[1].mesh.selected_faces.clear();
+        e
+    };
+    let mut e = start();
+    let id = e.scene.add_comment_for_selection("Make it red", 0.3).unwrap().id;
+    let ids: Vec<u64> = e.scene.objects.iter().map(|o| o.id).collect();
+    let roof = place("Roof", "left tower roof", 6);
+    assert_eq!(places(&mut e), [roof.clone()]);
+
+    // Locating it selects the same places, not the whole box, and saving keeps all of it.
+    e.scene.clear_all_selections();
+    assert!(e.call("select_comment_region", json!({"comment_id": id})).ok);
+    assert_eq!(selected(&e), [("Roof".to_string(), 6)]);
+    assert!(e.scene.selection_volume.is_some());
+    e.scene = serde_json::from_str(&serde_json::to_string(&e.scene).unwrap()).unwrap();
+    e.scene.objects[2].visible = true;
+    assert_eq!(places(&mut e), [roof.clone()], "a part that was hidden then is not new");
+
+    // Something built in the box since belongs to it. A picked part that is hidden still counts.
+    assert!(e.call("add_primitive", json!({"shape": "cube", "name": "Vase", "size": 0.5, "position": [1.5, 0.5, 0]})).ok);
+    assert_eq!(places(&mut e), [roof.clone(), place("Vase", "", 6)]);
+    e.scene.objects[0].visible = false;
+    assert_eq!(places(&mut e), [roof, place("Vase", "", 6)]);
+    e.scene.objects[0].visible = true;
+
+    // A rebuilt part keeps its name, and the door stays out.
+    e.scene.objects[0].mesh = Mesh::sphere(0.5, 8, 8).into();
+    let rebuilt = places(&mut e);
+    assert_eq!(rebuilt.iter().map(|p| (p.0.as_str(), p.1.as_str())).collect::<Vec<_>>(), [("Roof", "left tower roof"), ("Vase", "")]);
+
+    // A part that leaves the box leaves the comment.
+    assert!(e.call("transform_object", json!({"object_id": ids[0], "position": [40, 0, 0]})).ok);
+    assert_eq!(places(&mut e), [place("Vase", "", 6)]);
+
+    // Faces picked beyond the edge of the box stay picked.
+    let mut e = start();
+    e.scene.selection_volume = Some(SelectionVolume::new(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.8, 0.1, 0.8)));
+    assert_eq!(e.scene.apply_volume_selection(), (1, 1));
+    e.scene.objects[0].mesh.grow_selection();
+    let grown = e.scene.objects[0].mesh.selected_faces.len();
+    assert!(grown > 1);
+    e.scene.add_comment_for_selection("Round this off", 0.3).unwrap();
+    assert_eq!(places(&mut e), [place("Roof", "", grown)]);
+
+    // With every part taken out, the box is about the space alone.
+    let mut e = start();
+    e.scene.clear_all_selections();
+    let id = e.scene.add_comment_for_selection("Put a vase here", 0.3).unwrap().id;
+    assert!(places(&mut e).is_empty());
+    assert!(e.call("select_comment_region", json!({"comment_id": id})).ok);
+    assert!(selected(&e).is_empty());
+
+    // Attaching a comment to a box remembers the same.
+    let mut e = start();
+    let volume = e.scene.selection_volume.take();
+    let id = e.scene.add_general_comment("Make it red").id;
+    e.scene.selection_volume = volume;
+    assert!(e.call("reattach_comment", json!({"comment_id": id})).ok);
+    assert_eq!(places(&mut e), [place("Roof", "left tower roof", 6)]);
+
+    // A comment from before this was stored keeps its places as they are.
+    e.scene.comments[0].volume.as_mut().unwrap().left_out = None;
+    assert!(!serde_json::to_string(&e.scene.comments[0]).unwrap().contains("left_out"));
+    assert_eq!(places(&mut e), [place("Roof", "left tower roof", 6)]);
+}

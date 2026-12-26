@@ -62,6 +62,8 @@ pub struct OrbitCamera {
 
 /// Closest orbit distance: a part a few millimetres across still fills the view.
 pub const MIN_DISTANCE: f32 = 0.01;
+/// Furthest orbit distance: large scenes stay framable without snapping when zoomed.
+pub const MAX_DISTANCE: f32 = 400.0;
 /// The near plane never lies further out than this share of the orbit distance, so zooming in
 /// on a small part does not cut it open.
 const NEAR_SHARE: f32 = 0.05;
@@ -113,6 +115,11 @@ impl OrbitCamera {
         self.z_near.min(self.distance * NEAR_SHARE)
     }
 
+    /// Far plane distance for the current zoom: `z_far`, or further when framing a large scene.
+    fn far(&self) -> f32 {
+        self.z_far.max(self.distance * 4.0)
+    }
+
     pub fn view_matrix(&self) -> Mat4 {
         Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
     }
@@ -121,13 +128,13 @@ impl OrbitCamera {
         if self.orthographic {
             let half_h = self.distance * (self.fov_y_radians * 0.5).tan();
             let half_w = half_h * self.aspect.max(0.01);
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near(), self.z_far)
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near(), self.far())
         } else {
             Mat4::perspective_rh(
                 self.fov_y_radians,
                 self.aspect.max(0.01),
                 self.near(),
-                self.z_far,
+                self.far(),
             )
         }
     }
@@ -152,7 +159,7 @@ impl OrbitCamera {
 
     pub fn zoom(&mut self, scroll_delta: f32) {
         let zoom_factor = (1.0 - scroll_delta * 0.1).clamp(0.5, 2.0);
-        self.distance = (self.distance * zoom_factor).clamp(MIN_DISTANCE, 200.0);
+        self.distance = (self.distance * zoom_factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
     /// First-person mouse look: the eye stays put and the view direction turns.
@@ -175,7 +182,7 @@ impl OrbitCamera {
     pub fn refocus(&mut self, distance: f32) {
         let eye = self.eye();
         let forward = self.forward();
-        self.distance = distance.clamp(MIN_DISTANCE, 200.0);
+        self.distance = distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
         self.target = eye + forward * self.distance;
     }
 
@@ -187,7 +194,7 @@ impl OrbitCamera {
             return;
         }
         let max_pitch = std::f32::consts::FRAC_PI_2 - 0.02;
-        self.distance = len.clamp(MIN_DISTANCE, 200.0);
+        self.distance = len.clamp(MIN_DISTANCE, MAX_DISTANCE);
         self.pitch = (offset.y / len).clamp(-1.0, 1.0).asin().clamp(-max_pitch, max_pitch);
         self.yaw = offset.x.atan2(offset.z);
         self.target = eye - self.offset_dir() * self.distance;
@@ -195,7 +202,7 @@ impl OrbitCamera {
 
     /// Distance from the eye along the view axis for an NDC depth value.
     pub fn linear_depth(&self, ndc_z: f32) -> f32 {
-        let (n, f) = (self.near(), self.z_far);
+        let (n, f) = (self.near(), self.far());
         if self.orthographic {
             n + ndc_z * (f - n)
         } else {
@@ -279,5 +286,89 @@ mod tests {
         }
         assert_eq!(camera.distance, MIN_DISTANCE);
         assert!(camera.near() < camera.distance * 0.1);
+    }
+
+    #[test]
+    fn projection_round_trip_depth_and_large_scenes() {
+        let max_pitch = std::f32::consts::FRAC_PI_2 - 0.02;
+        for orthographic in [false, true] {
+            for (aspect, view) in [
+                (16.0 / 9.0, Vec2::new(1280.0, 720.0)),
+                (1.0, Vec2::new(600.0, 600.0)),
+                (0.5, Vec2::new(400.0, 800.0)),
+            ] {
+                for (yaw, pitch) in [
+                    (0.0, 0.0),
+                    (std::f32::consts::FRAC_PI_2, 0.0),
+                    (0.0, max_pitch),
+                    (1.2, -max_pitch),
+                    (-2.3, 0.6),
+                ] {
+                    let camera = OrbitCamera {
+                        target: Vec3::new(1.5, -0.5, 2.0),
+                        distance: 8.0,
+                        yaw,
+                        pitch,
+                        aspect,
+                        orthographic,
+                        ..OrbitCamera::default()
+                    };
+                    let eye = camera.eye();
+                    let fwd = camera.forward();
+                    let right = camera.right();
+                    let up = camera.up();
+                    assert!(fwd.is_finite() && right.is_finite() && up.is_finite());
+                    assert!((fwd.dot(right)).abs() < 1e-4 && (fwd.dot(up)).abs() < 1e-4);
+
+                    // Points inside the frustum survive world -> screen -> ray and linear_depth.
+                    for offset in [Vec3::ZERO, right * 0.8 + up * 0.5, -right * 0.6 + fwd * 1.2] {
+                        let p = camera.target + offset;
+                        let screen = camera.world_to_screen(p, view).expect("point in view");
+                        let ray = camera.screen_ray(screen, view);
+                        let along = (p - ray.origin).dot(ray.direction);
+                        let miss = ray.at(along).distance(p);
+                        assert!(along > 0.0 && miss < 1e-3, "{orthographic} {p}: miss={miss}");
+
+                        let clip = camera.view_proj_matrix() * p.extend(1.0);
+                        let ndc_z = clip.z / clip.w;
+                        let depth = camera.linear_depth(ndc_z);
+                        let expected = (p - eye).dot(fwd);
+                        assert!((depth - expected).abs() < 1e-3, "{orthographic}: {depth} vs {expected}");
+                    }
+                    // A point behind the eye is rejected.
+                    assert!(camera.world_to_screen(eye - fwd * 2.0, view).is_none());
+                }
+            }
+
+            // A 160 m scene fits wholly between near and far planes and zooms without snapping.
+            let half = 80.0;
+            let mut camera = OrbitCamera { orthographic, aspect: 0.75, ..OrbitCamera::default() };
+            crate::agent_tools::frame_camera(&mut camera, (Vec3::splat(-half), Vec3::splat(half)), 1.15);
+            assert!(camera.distance > 200.0 && camera.distance <= MAX_DISTANCE, "{}", camera.distance);
+            let before_zoom = camera.distance;
+            camera.zoom(0.5);
+            assert!(camera.distance > 200.0 && camera.distance < before_zoom, "{} -> {}", before_zoom, camera.distance);
+
+            let view = Vec2::new(600.0, 800.0);
+            for corner in 0..8 {
+                let s = |b: usize| if corner >> b & 1 == 0 { -half } else { half };
+                let p = Vec3::new(s(0), s(1), s(2));
+                assert!(camera.world_to_screen(p, view).is_some(), "corner {p} clipped in ortho={orthographic}");
+            }
+        }
+
+        // Orbit clamps pitch, pan stays perpendicular to view, look_from handles straight down,
+        // and non-positive padding cannot collapse the camera into the object.
+        let mut cam = OrbitCamera::default();
+        cam.orbit(100.0, 10_000.0);
+        assert!(cam.pitch.is_finite() && cam.pitch < std::f32::consts::FRAC_PI_2);
+        let (d0, fwd0, t0) = (cam.distance, cam.forward(), cam.target);
+        cam.pan(40.0, -25.0);
+        assert_eq!(cam.distance, d0);
+        assert!((cam.target - t0).dot(fwd0).abs() < 1e-4);
+        cam.look_from(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO);
+        assert!(cam.eye().is_finite() && cam.right().is_finite() && cam.target.is_finite());
+        crate::agent_tools::frame_camera(&mut cam, (Vec3::splat(-1.0), Vec3::splat(1.0)), -5.0);
+        assert!(cam.distance > MIN_DISTANCE);
     }
 }
