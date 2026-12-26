@@ -15,12 +15,30 @@ pub struct Project {
     pub camera: OrbitCamera,
 }
 
-/// `~/game` -> `/home/me/game` (`~user/game` is left alone).
+/// `~/game` -> `/home/me/game`, or `C:\Users\me\game` on Windows (`~user/game` is left alone).
 pub fn expand_home(path: &str) -> String {
     let path = path.trim();
-    match (path.strip_prefix('~'), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-        _ => path.to_string(),
+    let Some(rest) = path.strip_prefix('~') else {
+        return path.to_string();
+    };
+    let is_sep = rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+    if !rest.is_empty() && !is_sep {
+        return path.to_string();
+    }
+    match home_dir() {
+        Some(home) => {
+            let trimmed = if cfg!(windows) {
+                rest.trim_start_matches(['/', '\\'])
+            } else {
+                rest.trim_start_matches('/')
+            };
+            if trimmed.is_empty() {
+                home.to_string_lossy().into_owned()
+            } else {
+                home.join(trimmed).to_string_lossy().into_owned()
+            }
+        }
+        None => path.to_string(),
     }
 }
 
@@ -72,13 +90,18 @@ fn write_atomically(
             Err(e) => return Err(e),
         }
     };
-    let result = (|| {
+    let write_result = (|| {
         file.write_all(bytes)?;
-        file.sync_all()?;
-        publish(&temp)
+        file.sync_all()
     })();
+    // Close the temporary file before renaming or hard-linking it (required on Windows).
+    drop(file);
+    let result = write_result.and_then(|()| publish(&temp));
     let _ = fs::remove_file(&temp);
-    result.and_then(|()| fs::File::open(parent)?.sync_all())
+    result?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 pub fn save(path: &Path, scene: &Scene, camera: &OrbitCamera) -> Result<(), String> {
@@ -156,7 +179,31 @@ pub fn autosave_path(path: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------------------
 // The projects folder: where projects made in the app live, so nobody has to type a path.
 
-/// `$XDG_DATA_HOME/rust_modeler`, else `~/.local/share/rust_modeler`.
+/// The user's home directory (`$HOME` on Unix; `%USERPROFILE%`, `%HOMEDRIVE%%HOMEPATH%`,
+/// or `%HOME%` on Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    #[cfg(windows)]
+    {
+        env("USERPROFILE")
+            .or_else(|| match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+                (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
+                    let mut full = drive;
+                    full.push(path);
+                    Some(PathBuf::from(full))
+                }
+                _ => None,
+            })
+            .or_else(|| env("HOME"))
+    }
+    #[cfg(not(windows))]
+    {
+        env("HOME")
+    }
+}
+
+/// App data folder: `$XDG_DATA_HOME/rust_modeler`, else `%LOCALAPPDATA%\rust_modeler` on Windows
+/// or `~/.local/share/rust_modeler` on Unix.
 ///
 /// Tests get a folder of their own, so they never touch the projects, library or unsaved work
 /// of whoever runs them.
@@ -165,10 +212,15 @@ pub fn data_dir() -> PathBuf {
         return std::env::temp_dir().join("rust_modeler_test_data");
     }
     let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("XDG_DATA_HOME")
-        .or_else(|| env("HOME").map(|home| home.join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("rust_modeler")
+    #[cfg(windows)]
+    let base = env("XDG_DATA_HOME")
+        .or_else(|| env("LOCALAPPDATA"))
+        .or_else(|| env("APPDATA"))
+        .or_else(|| home_dir().map(|home| home.join("AppData").join("Local")));
+    #[cfg(not(windows))]
+    let base = env("XDG_DATA_HOME")
+        .or_else(|| home_dir().map(|home| home.join(".local").join("share")));
+    base.unwrap_or_else(|| PathBuf::from(".")).join("rust_modeler")
 }
 
 /// A folder set in the environment.
@@ -605,9 +657,9 @@ mod tests {
 
     #[test]
     fn expand_home_and_load_validate_attachments_and_camera() {
-        if let Ok(home) = std::env::var("HOME") {
-            assert_eq!(expand_home("~"), home);
-            assert_eq!(expand_home(" ~/models/chair.glb "), format!("{home}/models/chair.glb"));
+        if let Some(home) = home_dir() {
+            assert_eq!(Path::new(&expand_home("~")), home);
+            assert_eq!(Path::new(&expand_home(" ~/models/chair.glb ")), home.join("models/chair.glb"));
             assert_eq!(expand_home("~other/file"), "~other/file");
         }
         let dir = std::env::temp_dir().join(format!("rust_modeler_proj_edge_{}", std::process::id()));

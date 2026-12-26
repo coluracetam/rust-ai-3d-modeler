@@ -92,9 +92,9 @@
 <h2>Install and start</h2>
 <p>You build the app yourself, which takes a few commands. You need:</p>
 <ul>
-  <li><b>Linux or macOS.</b> It does not build on Windows, because the window and the agent talk over a Unix socket.</li>
+  <li><b>Linux, macOS, or Windows.</b></li>
   <li><b>A current Rust.</b> Get it from <a href="https://rustup.rs">rustup.rs</a>, or run <code>rustup update stable</code> if you have it.</li>
-  <li><b>A graphics driver</b> with Vulkan (Linux) or Metal (macOS).</li>
+  <li><b>A graphics driver</b> with Vulkan (Linux), Metal (macOS), or DirectX 12 / Vulkan (Windows).</li>
 </ul>
 <pre><code>git clone https://github.com/coluracetam/rust-ai-3d-modeler
 cd rust-ai-3d-modeler
@@ -111,10 +111,13 @@ cargo run</code></pre>
 <h3>Claude Code</h3>
 <p>If you start Claude Code inside the project folder, it finds the app by itself and asks whether you want to use it. To have it in every folder, run this once:</p>
 <pre><code>claude mcp add --scope user rust-modeler -- sh "/path/to/rust-ai-3d-modeler/scripts/mcp.sh"</code></pre>
+<p>On Windows (PowerShell or Command Prompt):</p>
+<pre><code>claude mcp add --scope user rust-modeler -- "C:\path\to\rust-ai-3d-modeler\scripts\mcp.cmd"</code></pre>
+<p>Inside the project folder, leave out <code>--scope user</code> there. The project's own setting needs <code>sh</code>, and this one then comes before it.</p>
 <p>Type <code>/mcp</code> in Claude Code to check that <b>rust-modeler</b> is connected.</p>
 
 <h3>Codex</h3>
-<p>Add this to <code>~/.codex/config.toml</code>. The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
+<p>Add this to <code>~/.codex/config.toml</code> (on Windows, point <code>command</code> to <code>C:\path\to\rust-ai-3d-modeler\target\debug\rust_modeler.exe</code>). The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
 <pre><code>[mcp_servers.rust-modeler]
 command = "/path/to/rust-ai-3d-modeler/target/debug/rust_modeler"
 args = ["--mcp"]
@@ -131,7 +134,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
     }
   }
 }</code></pre>
-<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself.</p>
+<p>On Windows, use <code>"command": "C:\\path\\to\\rust-ai-3d-modeler\\scripts\\mcp.cmd"</code> with <code>"args": []</code> (or point <code>command</code> directly to <code>rust_modeler.exe</code> with <code>"args": ["--mcp"]</code>).</p>
+<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself. On Windows, first set <code>command</code> in its <code>mcp_config.json</code> to the full path of <code>scripts\mcp.cmd</code>, and <code>args</code> to <code>[]</code>.</p>
 
 <h3>Check that it works</h3>
 <p>Ask your agent:</p>
@@ -799,7 +803,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="files">
 <h2>Files and options</h2>
-<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
+<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>, or <code>%LOCALAPPDATA%\rust_modeler</code> on Windows. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
 <div class="wide"><table>
 <thead><tr><th>File or folder</th><th>What it holds</th></tr></thead>
 <tbody>
@@ -828,7 +832,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><code>rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'</code></td><td>Runs one <a href="tools.html">tool</a> and prints the answer. It talks to the open window, or works on the stored scene when none is open</td></tr>
 <tr><td><code>rust_modeler --preview-studio picture.png</code></td><td>Draws the window into a picture without opening it. Add <code>--project file.spatial.json</code> for another project and <code>--review-tab</code> for the revisions</td></tr>
 </tbody></table></div>
-<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder.</p>
+<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder (<code>target\debug\rust_modeler.exe</code> on Windows).</p>
 </section>
 
 <section id="trouble">
@@ -852,7 +856,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <details><summary>I don't know where my export went</summary>
 <p>The status bar at the bottom names the file. A name without a folder goes to the folder you started the app from. Type a whole path, such as <code>~/models/chair.glb</code>, to choose the place.</p></details>
 <details><summary>The window doesn't open</summary>
-<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> and read the last lines. On Linux, check that a Vulkan driver is installed. <code>vulkaninfo --summary</code> should list your graphics card.</p></details>
+<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> (PowerShell: <code>$env:RUST_LOG="info"; cargo run</code>) and read the last lines. On Linux, check that a Vulkan driver is installed (<code>vulkaninfo --summary</code> should list your graphics card). On Windows, check that your graphics driver supports DirectX 12 or Vulkan.</p></details>
 <details><summary>Two windows are open</summary>
 <p>Close both and start one. The agent only talks to the window that opened last.</p></details>
 <details><summary>How do I update?</summary>

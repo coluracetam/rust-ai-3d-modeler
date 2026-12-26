@@ -2922,7 +2922,7 @@ fn library_export_form(
     });
 }
 
-/// `~/game` -> `/home/me/game`.
+/// `~/game` -> `/home/me/game` (or `C:\Users\me\game` on Windows).
 fn expand_home(path: &str) -> String {
     crate::project::expand_home(path)
 }
@@ -6446,6 +6446,23 @@ mod tests {
             current_target_sections(&scene, &mut state)[0].world_anchor,
             Vec3::X
         );
+    }
+
+    #[test]
+    fn expand_home_resolves_tilde_paths() {
+        assert_eq!(expand_home("~alice/project"), "~alice/project");
+        if let Some(home) = crate::project::home_dir() {
+            assert_eq!(std::path::PathBuf::from(expand_home("~")), home);
+            assert_eq!(
+                std::path::PathBuf::from(expand_home("~/game/assets")),
+                home.join("game/assets")
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                std::path::PathBuf::from(expand_home(r"~\game\assets")),
+                home.join(r"game\assets")
+            );
+        }
     }
 }
 

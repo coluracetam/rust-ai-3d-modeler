@@ -22,20 +22,30 @@ env:
 jobs:
   cargo:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Test
+          - name: Test (Linux)
+            os: ubuntu-latest
             command: cargo test --locked
-          - name: Build
+          - name: Build (Linux)
+            os: ubuntu-latest
+            command: cargo build --locked
+          - name: Test (Windows)
+            os: windows-latest
+            command: cargo test --locked
+          - name: Build (Windows)
+            os: windows-latest
             command: cargo build --locked
     steps:
       - uses: actions/checkout@v7
       - name: Update Rust
-        run: rustup update --no-self-update stable && rustup default stable
+        run: |
+          rustup update --no-self-update stable
+          rustup default stable
       - uses: actions/cache@v6
         with:
           path: |
@@ -48,3 +58,4 @@ jobs:
         env:
           # Tests must not depend on a developer's own projects and library.
           XDG_DATA_HOME: ${{ runner.temp }}/data
+          LOCALAPPDATA: ${{ runner.temp }}/data

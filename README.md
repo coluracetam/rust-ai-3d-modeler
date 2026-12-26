@@ -288,12 +288,17 @@ cargo run
 #### 1. Claude Code
 This repository includes a root [`.mcp.json`](.mcp.json) and [`CLAUDE.md`](CLAUDE.md). When you open this directory in **Claude Code**, it will automatically detect the `rust-modeler` MCP server, or you can register it explicitly:
 ```bash
+# macOS / Linux
 cargo build --manifest-path "/path/to/repo/Cargo.toml"
 claude mcp add rust-modeler -- sh "/path/to/repo/scripts/mcp.sh"
+
+# Windows (PowerShell / cmd)
+cargo build --manifest-path "C:\path\to\repo\Cargo.toml"
+claude mcp add rust-modeler -- "C:\path\to\repo\scripts\mcp.cmd"
 ```
 
 #### 2. OpenAI Codex / Cursor / Windsurf
-Read [`AGENTS.md`](AGENTS.md) (automatically loaded by Codex and compatible agents). You can invoke any MCP tool either over stdio (`sh scripts/mcp.sh`) or directly from the shell via `--cmd`:
+Read [`AGENTS.md`](AGENTS.md) (automatically loaded by Codex and compatible agents). You can invoke any MCP tool either over stdio (`sh scripts/mcp.sh` on macOS/Linux, `scripts\mcp.cmd` or `target\debug\rust_modeler.exe --mcp` on Windows) or directly from the shell via `--cmd`:
 ```bash
 ./target/debug/rust_modeler --cmd '{"tool":"get_comments","args":{}}'
 ./target/debug/rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'
@@ -350,7 +355,7 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 | `import_model` / `export_model` | Import or export `.obj`, `.stl`, or `.glb` (glTF 2.0) files. `.glb` export is game-ready for Godot and Blender: named nodes, materials, vertex colours, optional merging, collision shapes, a triangle budget and texture baking (`bake_texture`: low-poly mesh with UVs and one embedded colour texture, so painted detail survives the budget) | `path: string`; import: `name?: string`, `scale?: float` (0.001 for millimetres), `merge?: bool`; any export: `scale?: float`, `origin?: string` (`keep` \| `base`), `all?` / `object_ids?` / `names?` / `group?` / `selection?`; `.glb` export: `merge?: bool`, `collision?: string` (`none` \| `box` \| `convex` \| `part_boxes` \| `mesh`), `max_triangles?: int`, `bake_texture?: bool`, `texture_size?: int` (1024 \| 2048 \| 4096), `target?: string` (`godot` \| `blender`), `root_name?` |
 | `set_texture` | Put text or a PNG image on a part without adding geometry (titles, labels, signs): projected onto a side of the part, the selected faces or an explicit rectangle; up to 4 layers per part; exported through `bake_texture` | `object_id?: int`, `text?: string` or `image_path?: string`, `side?: string` (`front` \| `back` \| `left` \| `right` \| `top` \| `bottom`), `region?: [l,t,r,b]`, `rotate_deg?: 0\|90\|180\|270`, `text_color?`, `background?`, `fit?`, `depth?`, `opacity?`, `layer?: string`, `clear?: bool` |
 | `undo` / `redo` | Step backward or forward through the undo history | *(none)* |
-| `list_projects` / `new_project` / `open_project` / `save_project` | Projects live in the projects folder (`~/.local/share/rust_modeler/projects`). List them, start one by name (`save: true` creates its file at once), or switch (`save_current: true` saves the one being left first) | `name?: string`, `path?: string`, `save?: bool`, `save_current?: bool`, `recover?: bool` |
+| `list_projects` / `new_project` / `open_project` / `save_project` | Projects live in the projects folder (`~/.local/share/rust_modeler/projects` on Unix, `%LOCALAPPDATA%\rust_modeler\projects` on Windows). List them, start one by name (`save: true` creates its file at once), or switch (`save_current: true` saves the one being left first) | `name?: string`, `path?: string`, `save?: bool`, `save_current?: bool`, `recover?: bool` |
 | `delete_object` | Delete a part, or several as one undo step (for example a whole inserted asset) | `object_id?: int`, `name?: string`, `object_ids?: [int]`, `group?: string` |
 | `library_list` | List the asset library (sections > subsections > assets) shared by every project | `section?: string`, `search?: string` |
 | `library_show` | Open the full library view in the GUI | *(none)* |

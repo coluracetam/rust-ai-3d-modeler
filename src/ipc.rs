@@ -14,8 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub const IPC_SOCKET_PATH: &str = "/tmp/rust_modeler_ipc.sock";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub tool: String,
@@ -2161,11 +2159,16 @@ fn dispatch(
         }
 
         "capture_studio" => {
-            let path = crate::project::expand_home(
-                args.get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/spatial_studio.png"),
-            );
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(crate::project::expand_home)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("spatial_studio.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let width = args
                 .get("width")
                 .and_then(|v| v.as_u64())
@@ -2209,11 +2212,16 @@ fn dispatch(
             }
         }
         "capture_viewport" => {
-            let path_str = crate::project::expand_home(
-                args.get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/rust_modeler_viewport.png"),
-            );
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(crate::project::expand_home)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("rust_modeler_viewport.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
             let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
 

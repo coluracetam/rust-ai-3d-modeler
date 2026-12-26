@@ -1233,9 +1233,16 @@ pub fn dispatch(
 
         // ----------------------------------------------------------------- captures
         "capture_views" => {
-            let path = crate::project::expand_home(
-                args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/rust_modeler_views.png"),
-            );
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(crate::project::expand_home)
+                .unwrap_or_else(|| {
+                    std::env::temp_dir()
+                        .join("rust_modeler_views.png")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let names: Vec<String> = match args.get("views").and_then(|v| v.as_array()) {
                 Some(a) => a.iter().filter_map(|v| v.as_str()).map(|s| s.to_lowercase()).collect(),
                 None => ["iso", "front", "right", "top"].iter().map(|s| s.to_string()).collect(),
