@@ -232,7 +232,9 @@ pub fn summarize_scene(
         "unresolved_comments": unresolved_comments,
         "active_selection": active_selection,
         "project_name": scene.project_name,
-        "units": scene.units,
+        // Every size and place here is in metres, whatever the user reads in the window.
+        "units": "m",
+        "display_units": scene.units,
         "project_path": scene.project_path,
         "revision_count": scene.revisions.len(),
         "camera": {
@@ -344,6 +346,8 @@ pub fn execute_ipc_command(
     // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
     let before = (is_geometry_tool(&req.tool) || req.tool == "batch")
         .then(|| (scene.clone(), history.clone()));
+    let view_before = (req.tool == "batch")
+        .then(|| (camera.clone(), *shading, *show_wireframe, *show_grid));
     let mut response = match crate::tool_check::check(&req.tool, &req.args, scene) {
         Ok(()) => dispatch(
             req,
@@ -366,6 +370,12 @@ pub fn execute_ipc_command(
         if !response.ok {
             *scene = scene_before;
             *history = history_before;
+            if let Some((cam, sh, wf, gr)) = view_before {
+                *camera = cam;
+                *shading = sh;
+                *show_wireframe = wf;
+                *show_grid = gr;
+            }
         }
     }
     if !is_read_only(&req.tool) {

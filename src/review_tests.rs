@@ -33,6 +33,9 @@ struct Editor {
     camera: OrbitCamera,
     history: UndoHistory,
     ui: UiState,
+    shading: ViewportShading,
+    wireframe: bool,
+    grid: bool,
 }
 impl Editor {
     fn new() -> Self {
@@ -41,6 +44,9 @@ impl Editor {
             camera: OrbitCamera::default(),
             history: UndoHistory::default(),
             ui: UiState::default(),
+            shading: ViewportShading::StudioLit,
+            wireframe: false,
+            grid: true,
         }
     }
     fn call(&mut self, tool: &str, args: Value) -> crate::ipc::IpcResponse {
@@ -53,9 +59,9 @@ impl Editor {
             &mut self.camera,
             &mut self.history,
             &mut self.ui,
-            &mut ViewportShading::StudioLit,
-            &mut false,
-            &mut true,
+            &mut self.shading,
+            &mut self.wireframe,
+            &mut self.grid,
         )
     }
 }
@@ -75,6 +81,54 @@ fn undo_for_an_older_action_leaves_the_latest_edit_alone() {
     assert!(e.scene.objects.is_empty());
     assert!(e.call("undo", json!({ "history_id": deletion })).ok);
     assert_eq!(e.scene.objects[0].id, id);
+}
+
+#[test]
+fn measure_units_deform_selection_select_faces_and_batch_view_rollback() {
+    let mut e = Editor::new();
+    let id = e.scene.objects[0].id;
+
+    // measure(points) always reports metres even when display units are centimetres or millimetres.
+    e.scene.units = "cm".into();
+    let measured = e.call("measure", json!({"points": [[0, 0, 0], [1, 0, 0]]}));
+    assert!(measured.ok);
+    assert!(measured.message.contains("1.0000 m"), "{}", measured.message);
+    assert_eq!(measured.data["units"], "m");
+    // So do the other tools that name a unit: the part is 2 m wide, and once this said "cm".
+    let read = e.call("query_geometry", json!({"object_id": id, "scope": "object"})).data;
+    assert_eq!((&read["units"], &read["object_size"]), (&json!("m"), &json!([2.0, 2.0, 2.0])));
+    let info = e.call("get_scene_info", json!({})).data;
+    assert_eq!((&info["units"], &info["display_units"]), (&json!("m"), &json!("cm")));
+
+    // deform_object with selected_only=false preserves the user's face selection.
+    assert!(e.call("select_faces", json!({"object_id": id, "mode": "indices", "faces": [0, 2]})).ok);
+    assert!(e.call("deform_object", json!({"object_id": id, "mode": "taper", "axis": "y", "factor": 0.5, "selected_only": false})).ok);
+    let mut sel: Vec<usize> = e.scene.objects[0].mesh.selected_faces.iter().copied().collect();
+    sel.sort_unstable();
+    assert_eq!(sel, [0, 2]);
+
+    // select_faces rejects zero normals and out-of-range path endpoints with clear errors.
+    let bad_normal = e.call("select_faces", json!({"object_id": id, "mode": "normal", "normal": [0, 0, 0]}));
+    assert!(!bad_normal.ok && bad_normal.message.contains("non-zero"), "{}", bad_normal.message);
+    let bad_path = e.call("select_faces", json!({"object_id": id, "mode": "path", "from_face": 99, "to_face": 0}));
+    assert!(!bad_path.ok && bad_path.message.contains("below 6"), "{}", bad_path.message);
+
+    // Failed batch with stop_on_error rolls back camera and viewport flags along with geometry.
+    let cam_before = e.camera.clone();
+    let shading_before = e.shading;
+    let wf_before = e.wireframe;
+    let grid_before = e.grid;
+    let failed = e.call("batch", json!({"commands": [
+        {"tool": "add_primitive", "args": {"shape": "cube", "name": "Temp"}},
+        {"tool": "set_camera_and_viewport", "args": {"yaw_deg": 120, "shading": "clay", "wireframe_overlay": true, "show_grid": false}},
+        {"tool": "transform_object", "args": {"name": "DoesNotExist", "position": [1, 2, 3]}},
+    ]}));
+    assert!(!failed.ok);
+    assert_eq!(e.scene.objects.len(), 1);
+    assert_eq!(e.camera, cam_before);
+    assert_eq!(e.shading, shading_before);
+    assert_eq!(e.wireframe, wf_before);
+    assert_eq!(e.grid, grid_before);
 }
 
 #[test]
