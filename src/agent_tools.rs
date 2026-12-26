@@ -6,7 +6,7 @@ use crate::history::UndoHistory;
 use crate::ipc::{IpcRequest, IpcResponse, parse_color, parse_vec3, resolve_object_index};
 use crate::mesh::{Mesh, SimilarBy};
 use crate::modeling_ops as ops;
-use crate::renderer::{ViewportShading, render_scene_headless_to_png};
+use crate::renderer::{ViewportShading, render_views_headless, save_rgba_image};
 use crate::scene::{Scene, SceneObject, SelectionVolume};
 use crate::ui::UiState;
 use glam::{Mat4, Vec2, Vec3};
@@ -1250,7 +1250,8 @@ pub fn dispatch(
             } as u32;
             let rows = (names.len() as u32).div_ceil(cols);
             let mut sheet = image::RgbaImage::from_pixel(cols * cell_w, rows * cell_h, image::Rgba([18, 23, 32, 255]));
-            let mut cells = Vec::new();
+            let mut cameras = Vec::with_capacity(names.len());
+            let mut cells = Vec::with_capacity(names.len());
             let centre = (bounds.0 + bounds.1) * 0.5;
             for (i, name) in names.iter().enumerate() {
                 let Some(dir) = view_direction(name) else {
@@ -1263,23 +1264,22 @@ pub fn dispatch(
                 cam.orthographic = bool_arg(args, "orthographic", false);
                 cam.look_from(centre + dir.normalize() * 10.0, centre);
                 frame_camera(&mut cam, bounds, f32_arg(args, "padding", 1.15));
-                let tmp = format!("{path}.cell{i}.png");
-                let rendered = render_scene_headless_to_png(
-                    &cam,
-                    scene,
-                    *shading,
-                    *show_wireframe,
-                    bool_arg(args, "show_grid", *show_grid),
-                    cell_w,
-                    cell_h,
-                    Path::new(&tmp),
-                );
-                let img = rendered.and_then(|_| image::open(&tmp).map_err(|e| e.to_string()));
-                let _ = std::fs::remove_file(&tmp);
-                let img = tri!(img).to_rgba8();
+                cameras.push(cam);
                 let (col, row) = (i as u32 % cols, i as u32 / cols);
-                image::imageops::replace(&mut sheet, &img, (col * cell_w) as i64, (row * cell_h) as i64);
                 cells.push(json!({"view": name, "column": col, "row": row}));
+            }
+            let rendered = tri!(render_views_headless(
+                &cameras,
+                scene,
+                *shading,
+                *show_wireframe,
+                bool_arg(args, "show_grid", *show_grid),
+                cell_w,
+                cell_h,
+            ));
+            for (i, img) in rendered.iter().enumerate() {
+                let (col, row) = (i as u32 % cols, i as u32 / cols);
+                image::imageops::replace(&mut sheet, img, (col * cell_w) as i64, (row * cell_h) as i64);
             }
             // Thin separators between cells.
             for c in 1..cols {
@@ -1292,7 +1292,7 @@ pub fn dispatch(
                     sheet.put_pixel(x, r * cell_h, image::Rgba([60, 72, 90, 255]));
                 }
             }
-            tri!(sheet.save(path));
+            tri!(save_rgba_image(&sheet, Path::new(path)));
             IpcResponse::success(
                 format!("Rendered {} view(s) into {path}", names.len()),
                 json!({
