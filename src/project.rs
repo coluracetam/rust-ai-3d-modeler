@@ -74,13 +74,56 @@ pub fn backup_path(path: &Path) -> PathBuf {
 pub fn atomic_write(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
     write_atomically(path, bytes, |temp| {
         if backup && path.exists() {
-            let existing = fs::read(path)?;
-            let bak = backup_path(path);
-            write_atomically(&bak, &existing, |bak_temp| fs::rename(bak_temp, &bak))?;
+            back_up(path)?;
         }
         fs::rename(temp, path)
     })
     .map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// Makes the file at `path`, which is about to be replaced, its own backup.
+///
+/// A second name for it costs the same however large the project is, where a copy would write all
+/// of it again on every autosave. The backup is replaced in one step, so there is always a whole one.
+fn back_up(path: &Path) -> io::Result<()> {
+    // A link to a symlink would not hold the project itself.
+    let linked = match fs::symlink_metadata(path)?.is_file() {
+        true => create_temp(path, |temp| fs::hard_link(path, temp)).ok(),
+        false => None,
+    };
+    let (temp, ready) = match linked {
+        Some((temp, ())) => (temp, Ok(())),
+        // Some drives (exFAT, network shares) have no hard links.
+        None => {
+            let (temp, mut file) = create_temp(path, |temp| fs::File::create_new(temp))?;
+            let copied = fs::File::open(path)
+                .and_then(|mut from| io::copy(&mut from, &mut file))
+                .and_then(|_| file.sync_all());
+            (temp, copied)
+        }
+    };
+    let result = ready.and_then(|()| fs::rename(&temp, backup_path(path)));
+    // Still there after an error, or when the backup already was this file.
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Creates a file with an unused temporary name next to `path`.
+fn create_temp<T>(path: &Path, create: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = parent_of(path).join(format!(".rust-modeler-{}-{id}.tmp", std::process::id()));
+        match create(&temp) {
+            Ok(created) => return Ok((temp, created)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn write_atomically(
@@ -88,20 +131,7 @@ fn write_atomically(
     bytes: &[u8],
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let (temp, mut file) = loop {
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".rust-modeler-{}-{id}.tmp", std::process::id()));
-        match fs::File::create_new(&temp) {
-            Ok(file) => break (temp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
+    let (temp, mut file) = create_temp(path, |temp| fs::File::create_new(temp))?;
     let write_result = (|| {
         file.write_all(bytes)?;
         file.sync_all()
@@ -112,7 +142,7 @@ fn write_atomically(
     let _ = fs::remove_file(&temp);
     result?;
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    fs::File::open(parent_of(path))?.sync_all()?;
     Ok(())
 }
 
@@ -319,7 +349,7 @@ fn project_info(dir: &Path, path: &Path, managed: bool) -> Option<ProjectInfo> {
     let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
     let file = path.file_name()?.to_string_lossy();
     let name = file.strip_suffix(PROJECT_EXT).or(file.strip_suffix(".json")).unwrap_or(&file);
-    let thumbnail = thumbnail_path_in(dir, path);
+    let thumbnail = thumbnail_paths_in(dir, path).into_iter().find(|p| p.exists());
     Some(ProjectInfo {
         name: name.to_string(),
         path: path.to_string_lossy().into_owned(),
@@ -329,7 +359,7 @@ fn project_info(dir: &Path, path: &Path, managed: bool) -> Option<ProjectInfo> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs()),
         size: meta.len(),
-        thumbnail: thumbnail.exists().then(|| thumbnail.to_string_lossy().into_owned()),
+        thumbnail: thumbnail.map(|p| p.to_string_lossy().into_owned()),
         managed,
     })
 }
@@ -471,22 +501,29 @@ fn stable_path_hash(path: &Path) -> u64 {
     hash
 }
 
+/// Where a project's preview picture is kept (one folder for all projects, so files saved
+/// elsewhere do not get pictures dropped next to them).
 fn thumbnail_path_in(dir: &Path, project: &Path) -> PathBuf {
     dir.join(".thumbnails").join(format!("{:016x}.png", stable_path_hash(project)))
 }
 
-/// Where a project's preview picture is kept (one folder for all projects, so files saved
-/// elsewhere do not get pictures dropped next to them).
-pub fn thumbnail_path(project: &Path) -> PathBuf {
-    thumbnail_path_in(&projects_dir(), project)
+/// Where a project's preview can be: under its present name, or the one older versions gave it.
+/// Those stay in use until the next save draws a new picture.
+fn thumbnail_paths_in(dir: &Path, project: &Path) -> [PathBuf; 2] {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    project.hash(&mut hasher);
+    let old = dir.join(".thumbnails").join(format!("{:016x}.png", hasher.finish()));
+    [thumbnail_path_in(dir, project), old]
 }
 
 /// Renders the project's preview from the current camera. Needs a GPU adapter; callers
 /// treat failure as "no picture".
 pub fn render_thumbnail(scene: &Scene, camera: &OrbitCamera, project: &Path) -> Result<(), String> {
-    let path = thumbnail_path(project);
+    let [path, old] = thumbnail_paths_in(&projects_dir(), project);
     if scene.objects.iter().all(|o| !o.visible || o.mesh.faces.is_empty()) {
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&old);
         return Err("Nothing to draw".into());
     }
     if let Some(parent) = path.parent() {
@@ -504,7 +541,9 @@ pub fn render_thumbnail(scene: &Scene, camera: &OrbitCamera, project: &Path) -> 
         width,
         height,
         &path,
-    )
+    )?;
+    let _ = fs::remove_file(&old);
+    Ok(())
 }
 
 /// Removes a project from the Projects screen. A project in the projects folder moves to
@@ -524,6 +563,8 @@ pub fn delete_project(dir: &Path, info: &ProjectInfo) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let file = path.file_name().ok_or("Not a project file")?.to_string_lossy().into_owned();
+    // Named after the file, so looked up while it is still there.
+    let thumbnails = thumbnail_paths_in(dir, path);
     // The project file goes last so a failure part-way never hides a project that still exists.
     let autosave = autosave_path(path);
     for source in [backup_path(&autosave), autosave, backup_path(path), path.to_path_buf()] {
@@ -533,7 +574,9 @@ pub fn delete_project(dir: &Path, info: &ProjectInfo) -> Result<(), String> {
                 .map_err(|e| format!("Could not move {}: {e}", source.display()))?;
         }
     }
-    let _ = fs::remove_file(thumbnail_path_in(dir, path));
+    for thumbnail in thumbnails {
+        let _ = fs::remove_file(thumbnail);
+    }
     Ok(())
 }
 
@@ -781,7 +824,7 @@ mod tests {
         save(&path, &legacy, &OrbitCamera::default()).unwrap();
         assert!(load(&path).is_err());
 
-        // create_project rejects path traversal directly, and thumbnail_path normalizes `..`.
+        // create_project rejects path traversal directly, and thumbnail_path_in normalizes `..`.
         assert!(create_project(&dir, "../escape", &Scene::empty(), &OrbitCamera::default()).is_err());
         let dotted = dir.join("sub").join("..").join("shared.spatial.json");
         assert_eq!(thumbnail_path_in(&dir, &path), thumbnail_path_in(&dir, &dotted));
@@ -794,12 +837,76 @@ mod tests {
 
         // Rendering a thumbnail for an empty scene removes any stale thumbnail.
         crate::project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
-        let stale = thumbnail_path(&path);
+        let stale = thumbnail_path_in(&dir, &path);
         fs::create_dir_all(stale.parent().unwrap()).unwrap();
         fs::write(&stale, b"stale").unwrap();
         assert!(render_thumbnail(&Scene::empty(), &OrbitCamera::default(), &path).is_err());
         assert!(!stale.exists());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_is_the_file_before_the_save_without_copying_it() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_backup_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.spatial.json");
+        let bak = backup_path(&path);
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+        atomic_write(&path, b"one", true).unwrap();
+        assert!(!bak.exists());
+        for (now, before) in [("two", "one"), ("three", "two")] {
+            #[cfg(unix)]
+            let old = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+            atomic_write(&path, now.as_bytes(), true).unwrap();
+            assert_eq!((read(&path).as_str(), read(&bak).as_str()), (now, before));
+            // Copying a large project on every autosave would double what is written to the disk.
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&bak).unwrap()), old);
+        }
+
+        // Stopped between the two steps of a save, both names stand for the same file.
+        fs::remove_file(&bak).unwrap();
+        fs::hard_link(&path, &bak).unwrap();
+        atomic_write(&path, b"four", true).unwrap();
+        assert_eq!((read(&path).as_str(), read(&bak).as_str()), ("four", "three"));
+
+        // Where the file cannot be linked it is copied: here the backup must not be a symlink too.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.spatial.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            atomic_write(&link, b"five", true).unwrap();
+            assert!(fs::symlink_metadata(backup_path(&link)).unwrap().is_file());
+            assert_eq!((read(&link).as_str(), read(&backup_path(&link)).as_str()), ("five", "four"));
+            assert_eq!(read(&path), "four");
+        }
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(!left.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{left:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn previews_named_by_older_versions_are_still_shown() {
+        use std::hash::{Hash, Hasher};
+        let dir = std::env::temp_dir().join(format!("rust_modeler_old_previews_{}", std::process::id()));
+        fs::create_dir_all(dir.join(".thumbnails")).unwrap();
+        let path = dir.join("Desk.spatial.json");
+        save(&path, &Scene::empty(), &OrbitCamera::default()).unwrap();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hasher);
+        let old = dir.join(".thumbnails").join(format!("{:016x}.png", hasher.finish()));
+        let shown = || list_projects(&dir)[0].thumbnail.clone().map(PathBuf::from);
+        assert_eq!(shown(), None);
+        fs::write(&old, b"old").unwrap();
+        assert_eq!(shown(), Some(old.clone()));
+
+        // A new picture takes its place, and deleting the project leaves neither.
+        let new = thumbnail_path_in(&dir, &path);
+        fs::write(&new, b"new").unwrap();
+        assert_eq!(shown(), Some(new.clone()));
+        delete_project(&dir, &list_projects(&dir)[0]).unwrap();
+        assert!(!old.exists() && !new.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
