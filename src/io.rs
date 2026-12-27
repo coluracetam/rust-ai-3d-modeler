@@ -772,11 +772,10 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 return None;
             };
             const MAX_GLB_TEX_SIDE: u32 = 8192;
-            const MAX_GLB_TEX_PIXELS: u64 = 64_000_000;
             let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
                 .into_dimensions()
                 .ok()?;
-            if w == 0 || h == 0 || w > MAX_GLB_TEX_SIDE || h > MAX_GLB_TEX_SIDE || (w as u64) * (h as u64) > MAX_GLB_TEX_PIXELS {
+            if w == 0 || h == 0 || w > MAX_GLB_TEX_SIDE || h > MAX_GLB_TEX_SIDE {
                 return None;
             }
             let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
@@ -1649,5 +1648,16 @@ mod tests {
         binary.extend_from_slice(b"EXTRA_METADATA");
         let parsed = import_stl(&binary).unwrap();
         assert_eq!(parsed.parts[0].mesh.faces.len(), 1);
+    }
+
+    #[test]
+    fn glb_with_an_8k_picture_keeps_its_colour() {
+        let picture = image::RgbaImage::from_pixel(8192, 8192, image::Rgba([40, 90, 200, 255]));
+        let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let glb = square_with_picture(corners, [[0.0, 0.0, 1.0]; 4], &picture, serde_json::json!({ "index": 0 }));
+        let imported = import_glb(&glb).unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        let [r, g, b] = imported.parts[0].color;
+        assert!(b > 0.5 && r < 0.1 && g < 0.2, "{:?}", [r, g, b]);
     }
 }

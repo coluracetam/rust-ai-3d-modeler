@@ -40,10 +40,10 @@ impl TextureImage {
             .into_dimensions()
             .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
         const MAX_LOAD_SIDE: u32 = 16384;
-        const MAX_LOAD_PIXELS: u64 = 64_000_000;
+        const MAX_LOAD_PIXELS: u64 = 8192 * 8192;
         if w == 0 || h == 0 || w > MAX_LOAD_SIDE || h > MAX_LOAD_SIDE || (w as u64) * (h as u64) > MAX_LOAD_PIXELS {
             return Err(format!(
-                "Image {} ({w}x{h}) is too large to load (at most {MAX_LOAD_SIDE}px per side and 64 megapixels)",
+                "Image {} ({w}x{h}) is too large to load (at most {MAX_LOAD_SIDE}px per side and as many pixels as 8192x8192)",
                 path.display()
             ));
         }
@@ -460,5 +460,17 @@ mod tests {
         layer.validate().unwrap();
         let point = layer.origin + layer.u_axis * 0.75 + layer.v_axis * 0.75;
         assert_eq!(layer.uv(point, Vec3::Z), Some((0.75, 0.75)));
+    }
+
+    #[test]
+    fn load_shrinks_8k_pictures_and_refuses_larger_ones() {
+        let path = std::env::temp_dir().join(format!("rust_modeler_8k_{}.png", std::process::id()));
+        image::GrayImage::from_pixel(8192, 8192, image::Luma([128])).save(&path).unwrap();
+        let loaded = TextureImage::load(&path).map(|t| (t.width, t.height));
+        image::GrayImage::from_pixel(8200, 8200, image::Luma([128])).save(&path).unwrap();
+        let refused = TextureImage::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, Ok((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)));
+        assert!(refused.unwrap_err().contains("too large"));
     }
 }
