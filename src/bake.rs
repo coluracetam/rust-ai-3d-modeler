@@ -60,8 +60,6 @@ const SWATCH: u32 = 8;
 /// Triangles join a chart while their normal is within about 53 degrees of its first one,
 /// which bounds the stretch of the flat projection to 1.67.
 const CHART_COS: f32 = 0.6;
-/// Edges sharper than about 40 degrees stay hard on the simplified mesh.
-const CREASE_COS: f32 = 0.766;
 /// However small the budget, a connected shape only deviates by this share of its thinnest
 /// side (boxes stay boxes) and this share of its diagonal (blobs keep their form).
 const THICKNESS_SHARE: f64 = 0.15;
@@ -152,13 +150,26 @@ fn part_scale(obj: &SceneObject) -> Vec3 {
 
 impl Source {
     fn new(obj: &SceneObject) -> Self {
+        Self::from_object(obj, true)
+    }
+
+    fn from_object(obj: &SceneObject, clamp_colors: bool) -> Self {
         let mesh = &obj.mesh;
         let scale = part_scale(obj);
         let positions: Vec<Vec3> = mesh.positions.iter().map(|&p| p * scale).collect();
         let colors = (0..positions.len())
             .map(|i| {
                 let vc = mesh.colors.get(i).copied().unwrap_or([1.0; 3]);
-                [0, 1, 2].map(|k| (vc[k] * obj.color[k]).clamp(0.0, 1.0))
+                [0, 1, 2].map(|k| {
+                    let c = vc[k] * obj.color[k];
+                    if clamp_colors {
+                        c.clamp(0.0, 1.0)
+                    } else if c.is_finite() {
+                        c.max(0.0)
+                    } else {
+                        1.0
+                    }
+                })
             })
             .collect();
         let mut tris = Vec::new();
@@ -251,13 +262,11 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
     for v in obj.color.iter().chain(part_scale(obj).to_array().iter()) {
         mix(v.to_bits() as u64);
     }
-    if !obj.textures.is_empty() {
-        mix(obj.smoothing().map_or(u64::MAX, |angle| angle.to_bits() as u64));
-        if !obj.flat_shading {
-            for n in mesh.normals.iter() {
-                for v in n.to_array() {
-                    mix(v.to_bits() as u64);
-                }
+    mix(obj.smoothing().map_or(u64::MAX, |angle| angle.to_bits() as u64));
+    if !obj.textures.is_empty() && !obj.flat_shading {
+        for n in mesh.normals.iter() {
+            for v in n.to_array() {
+                mix(v.to_bits() as u64);
             }
         }
     }
@@ -390,17 +399,26 @@ struct Welded {
 }
 
 fn weld(source: &Source) -> Welded {
-    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    let (mut min, mut max) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for &p in &source.positions {
+        let p = p.as_dvec3();
         min = min.min(p);
         max = max.max(p);
     }
-    // Stay below the shortest edge so welding cannot merge its endpoints.
+    if !min.is_finite() || !max.is_finite() {
+        return Welded { positions: Vec::new(), tris: Vec::new(), origin: Vec::new() };
+    }
+    // Stay below the shortest edge so welding cannot merge its endpoints, while keeping
+    // quantized grid indices well below i64::MAX even when a mesh contains sliver triangles.
     let shortest_edge = source.tris.iter().flat_map(|tri| {
         let [a, b, c] = tri.map(|v| source.positions[v as usize].as_dvec3());
         [(b - a).length(), (c - b).length(), (a - c).length()]
     }).fold(f64::INFINITY, f64::min);
-    let cell = (((max - min).as_dvec3().length() * 1e-6).min(shortest_edge * 0.25)).max(f64::MIN_POSITIVE);
+    let span = (max - min).length();
+    let cell = (span * 1e-6)
+        .min(shortest_edge * 0.25)
+        .max(span * 1e-12)
+        .max(f64::MIN_POSITIVE);
     let mut lookup: HashMap<[i64; 3], u32> = HashMap::with_capacity(source.positions.len());
     let mut positions = Vec::new();
     let remap: Vec<u32> = source
@@ -408,7 +426,8 @@ fn weld(source: &Source) -> Welded {
         .iter()
         .map(|p| {
             let p = p.as_dvec3();
-            let key = [(p.x / cell).round() as i64, (p.y / cell).round() as i64, (p.z / cell).round() as i64];
+            let rel = p - min;
+            let key = [(rel.x / cell).round() as i64, (rel.y / cell).round() as i64, (rel.z / cell).round() as i64];
             *lookup.entry(key).or_insert_with(|| {
                 positions.push(p);
                 positions.len() as u32 - 1
@@ -854,7 +873,7 @@ pub struct Simplified {
 /// silhouettes and painted borders, and never opens a closed surface.
 pub fn simplify(mesh: &crate::mesh::Mesh, target: usize) -> Simplified {
     let part = SceneObject::new_mesh(0, "", mesh.clone(), [1.0; 3]);
-    let source = Source::new(&part);
+    let source = Source::from_object(&part, false);
     let welded = weld(&source);
     let painted = source.colors.iter().any(|c| *c != source.colors[0]);
     let mut simplifier = Simplifier::new(&welded);
@@ -1324,6 +1343,7 @@ struct Unique {
     source: Source,
     welded: Welded,
     log: Vec<Collapse>,
+    smoothing: Option<f32>,
     /// How many of the input objects are this part.
     copies: usize,
 }
@@ -1381,10 +1401,11 @@ pub fn bake(
 
     let budgeted = max_triangles.is_some();
     let uniques: Vec<Unique> = parallel_map(&representatives, |_, copies| {
-        let source = Source::new(objects[copies[0]]);
+        let obj = objects[copies[0]];
+        let source = Source::new(obj);
         let welded = weld(&source);
         let log = Simplifier::new(&welded).run(if budgeted { f64::INFINITY } else { free });
-        Unique { source, welded, log, copies: copies.len() }
+        Unique { source, welded, log, smoothing: obj.smoothing(), copies: copies.len() }
     });
 
     // One error threshold for the whole model: take the cheapest collapses anywhere until
@@ -1520,7 +1541,8 @@ pub fn bake(
             let (_, fine, _) = sizes.select_nth_unstable_by(third, f32::total_cmp);
             TEXELS_PER_SOURCE_EDGE / fine.max(1e-9)
         };
-        let wanted = wanted.max(tile.layer_density);
+        let max_density = (size.saturating_sub(2 * MARGIN).max(1) as f32) / span;
+        let wanted = wanted.max(tile.layer_density).min(max_density);
         (detail, if detail == Detail::Smooth { wanted * 0.5 } else { wanted })
     });
 
@@ -1554,6 +1576,21 @@ pub fn bake(
         }
     } else {
         let (mut low, mut high) = (0.0_f32, 1.0_f32);
+        // If `high` still exceeds the atlas even after many halvings, find a working lower bound first.
+        let mut probe_share = 0.5_f32;
+        for _ in 0..32 {
+            match layout(probe_share, size) {
+                Some(found) => {
+                    places = found;
+                    low = probe_share;
+                    break;
+                }
+                None => {
+                    high = probe_share;
+                    probe_share *= 0.5;
+                }
+            }
+        }
         for _ in 0..20 {
             let middle = (low + high) * 0.5;
             match layout(middle, size) {
@@ -1643,7 +1680,7 @@ pub fn bake(
 
     // Vertices: one per (position, chart, shading normal).
     let built: Vec<BakedPart> = parallel_map(&unwrapped, |u, part| {
-        build_part(part, &chart_places[u], uniques[u].source.scale, size as f32)
+        build_part(part, &chart_places[u], uniques[u].source.scale, uniques[u].smoothing, size as f32)
     });
     let collision_parts = if keep_collision {
         object_unique.iter().map(|&u| {
@@ -1698,13 +1735,26 @@ fn dilate(pixels: &mut [[u8; 3]], filled: &mut [bool], side: usize) {
     }
 }
 
-fn build_part(part: &Unwrapped, places: &[(Vec2, f32)], scale: Vec3, size: f32) -> BakedPart {
+fn build_part(
+    part: &Unwrapped,
+    places: &[(Vec2, f32)],
+    scale: Vec3,
+    smoothing: Option<f32>,
+    size: f32,
+) -> BakedPart {
     let low = &part.low;
     let normals: Vec<Vec3> = (0..low.tris.len() as u32).map(|t| triangle_normal(low, t)).collect();
-    let mut around: Vec<Vec<u32>> = vec![Vec::new(); low.positions.len()];
-    for (t, tri) in low.tris.iter().enumerate() {
-        for &v in tri {
-            around[v as usize].push(t as u32);
+    let crease_cos = smoothing.map(|angle| angle.to_radians().cos());
+    let mut around: Vec<Vec<u32>> = if crease_cos.is_some() {
+        vec![Vec::new(); low.positions.len()]
+    } else {
+        Vec::new()
+    };
+    if crease_cos.is_some() {
+        for (t, tri) in low.tris.iter().enumerate() {
+            for &v in tri {
+                around[v as usize].push(t as u32);
+            }
         }
     }
     let mut out = BakedPart::default();
@@ -1715,16 +1765,21 @@ fn build_part(part: &Unwrapped, places: &[(Vec2, f32)], scale: Vec3, size: f32) 
             let face = normals[t as usize].try_normalize().unwrap_or(Vec3::Y);
             for k in 0..3 {
                 let v = low.tris[t as usize][k];
-                // Smooth across gentle edges, hard across sharp ones; weighted by area.
-                let mut normal = Vec3::ZERO;
-                for &other in &around[v as usize] {
-                    let n = normals[other as usize];
-                    if n.try_normalize().is_some_and(|unit| unit.dot(face) >= CREASE_COS) {
-                        normal += n;
+                let normal = if let Some(threshold) = crease_cos {
+                    // Smooth across gentle edges, hard across sharp ones; weighted by area.
+                    let mut sum = Vec3::ZERO;
+                    for &other in &around[v as usize] {
+                        let n = normals[other as usize];
+                        if n.try_normalize().is_some_and(|unit| unit.dot(face) >= threshold) {
+                            sum += n;
+                        }
                     }
-                }
+                    sum.try_normalize().unwrap_or(face)
+                } else {
+                    face
+                };
                 // Back to the part's local space, where normals scale inversely to lengths.
-                let normal = (normal.try_normalize().unwrap_or(face) * scale).try_normalize().unwrap_or(face);
+                let normal = (normal * scale).try_normalize().unwrap_or(face);
                 let key = (v, c as u32, normal.to_array().map(|x| (x * 16000.0) as i16));
                 let index = *lookup.entry(key).or_insert_with(|| {
                     out.positions.push((low.positions[v as usize] / scale).to_array());
@@ -1895,5 +1950,81 @@ pub(crate) mod tests {
             assert!(part.normals.iter().all(|n| (Vec3::from(*n).length() - 1.0).abs() < 1e-3));
         }
         assert!(bake(&parts, None, 16, false, false).is_err());
+    }
+
+    #[test]
+    fn simplify_preserves_unclamped_paint_colors_and_borders() {
+        // Simulate a dark part (base 0.2) where half of the +X side was painted white (multiplier 5.0).
+        let mut mesh = Mesh::cube(1.0);
+        for _ in 0..2 {
+            mesh.selected_faces = (0..mesh.faces.len()).collect();
+            mesh.subdivide_or_loop_cut();
+        }
+        let colors: Vec<[f32; 3]> = mesh
+            .positions
+            .iter()
+            .map(|p| if p.x > 0.49 && p.y > 0.0 { [5.0, 5.0, 5.0] } else { [1.0, 1.0, 1.0] })
+            .collect();
+        mesh.colors = colors.into();
+        let simplified = simplify(&mesh, 24);
+        assert!(
+            simplified.mesh.colors.iter().any(|c| c[0] > 4.5 && c[1] > 4.5 && c[2] > 4.5),
+            "unclamped bright paint_faces multipliers must survive simplify"
+        );
+    }
+
+    #[test]
+    fn weld_does_not_collapse_mesh_with_sliver_triangle() {
+        let mut mesh = Mesh::cube(10.0);
+        let base = mesh.positions.len();
+        let positions = &mut *mesh.positions;
+        positions.push(Vec3::new(0.0, 0.0, 0.0));
+        positions.push(Vec3::new(1.0e-19, 0.0, 0.0));
+        positions.push(Vec3::new(0.0, 10.0, 0.0));
+        mesh.colors.extend([[1.0; 3]; 3]);
+        mesh.faces.push(vec![base, base + 1, base + 2]);
+        let obj = SceneObject::new_mesh(0, "Sliver", mesh, [1.0; 3]);
+        let source = Source::new(&obj);
+        let welded = weld(&source);
+        // The 10m cube's 12 triangles must all survive intact.
+        assert!(welded.tris.len() >= 12, "only {} tris survived", welded.tris.len());
+        assert!(welded.positions.len() >= 8, "only {} verts survived", welded.positions.len());
+    }
+
+    #[test]
+    fn bake_respects_flat_shading_and_does_not_collapse_high_density_charts() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("FlatBall", Mesh::sphere(1.0, 16, 12), [0.8, 0.4, 0.2]);
+        scene.objects[0].flat_shading = true;
+        scene.add_mesh_object("SmoothBall", Mesh::sphere(1.0, 16, 12), [0.8, 0.4, 0.2]);
+        scene.objects[1].flat_shading = false;
+        scene.objects[1].sharp_angle = 80.0;
+        let parts: Vec<&SceneObject> = scene.objects.iter().collect();
+        let baked = bake(&parts, None, 128, false, false).unwrap();
+        // Flat and smooth copies must not share the same baked vertex normals.
+        assert!(
+            baked.parts[0].positions.len() > baked.parts[1].positions.len(),
+            "flat={} should split more vertices than smooth={}",
+            baked.parts[0].positions.len(),
+            baked.parts[1].positions.len()
+        );
+
+        // A painted mesh with a tiny high-density texture layer on a large face must not collapse
+        // `detail` to 0.0 during the atlas packing search.
+        let mut decal_scene = striped_block();
+        let tiny_img = std::sync::Arc::new(
+            crate::texture::TextureImage::new(64, 64, vec![255; 64 * 64 * 4]).unwrap(),
+        );
+        decal_scene.objects[0].textures.push(TextureLayer {
+            name: "Tiny".into(),
+            image: tiny_img,
+            origin: Vec3::new(0.5, 0.00001, -0.00001),
+            u_axis: Vec3::new(0.0, 0.0, 0.00002),
+            v_axis: Vec3::new(0.0, -0.00002, 0.0),
+            depth: 0.05,
+            opacity: 1.0,
+        });
+        let baked_decal = bake(&[&decal_scene.objects[0]], None, 128, false, false).unwrap();
+        assert!(baked_decal.detail > 0.0, "atlas packing must not collapse detail to 0");
     }
 }
