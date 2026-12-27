@@ -6,13 +6,16 @@
 //! and a stale port reused after a crash is rejected cleanly during the handshake.
 use crate::ipc::{IpcRequest, IpcResponse};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const MAX_HANDSHAKE_BYTES: usize = 256;
 
 #[cfg(unix)]
 pub const IPC_SOCKET_PATH: &str = "/tmp/rust_modeler_ipc.sock";
@@ -94,6 +97,25 @@ pub fn send_request(req: &IpcRequest) -> Option<IpcResponse> {
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut limited = reader.by_ref().take(limit);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC message exceeds size limit",
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC message is not valid UTF-8"))?;
+    Ok(Some(text))
+}
+
 fn exchange_json_line<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -107,12 +129,14 @@ fn exchange_json_line<R: BufRead, W: Write>(
         ));
     }
 
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return Some(IpcResponse::error(
-            "The live editor did not reply. Inspect its state before retrying; the command may have completed.",
-        ));
-    }
+    let line = match read_bounded_line(reader, MAX_IPC_LINE_BYTES) {
+        Ok(Some(line)) if !line.trim().is_empty() => line,
+        _ => {
+            return Some(IpcResponse::error(
+                "The live editor did not reply. Inspect its state before retrying; the command may have completed.",
+            ));
+        }
+    };
     Some(
         serde_json::from_str::<IpcResponse>(&line)
             .unwrap_or_else(|_| IpcResponse::error("Invalid response from live editor")),
@@ -124,17 +148,15 @@ fn serve_json_line<R: BufRead, W: Write>(
     writer: &mut W,
     dispatch: &(dyn Fn(IpcRequest) -> Option<IpcResponse> + Send + Sync),
 ) {
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-        if let Ok(req) = serde_json::from_str::<IpcRequest>(&line) {
-            if let Some(resp) = dispatch(req) {
-                if let Ok(mut out_bytes) = serde_json::to_vec(&resp) {
-                    out_bytes.push(b'\n');
-                    let _ = writer.write_all(&out_bytes);
-                    let _ = writer.flush();
-                }
-            }
-        }
+    if let Ok(Some(line)) = read_bounded_line(reader, MAX_IPC_LINE_BYTES)
+        && !line.trim().is_empty()
+        && let Ok(req) = serde_json::from_str::<IpcRequest>(&line)
+        && let Some(resp) = dispatch(req)
+        && let Ok(mut out_bytes) = serde_json::to_vec(&resp)
+    {
+        out_bytes.push(b'\n');
+        let _ = writer.write_all(&out_bytes);
+        let _ = writer.flush();
     }
 }
 
@@ -155,6 +177,10 @@ mod unix {
                 return None;
             }
         };
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         let Some((device, inode)) = socket_id(path) else {
             log::warn!("The IPC socket at {} is gone", path.display());
             return None;
@@ -163,6 +189,8 @@ mod unix {
             for stream in listener.incoming().flatten() {
                 let dispatch = Arc::clone(&dispatch);
                 std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(WRITE_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
                     let Ok(read_stream) = stream.try_clone() else {
                         return;
                     };
@@ -270,8 +298,10 @@ mod tcp {
                         return;
                     };
                     let mut reader = BufReader::new(read_stream);
-                    let mut hello = String::new();
-                    if reader.read_line(&mut hello).is_err() || hello.trim() != expected.as_str() {
+                    let Ok(Some(hello)) = read_bounded_line(&mut reader, MAX_HANDSHAKE_BYTES) else {
+                        return;
+                    };
+                    if hello.trim() != expected.as_str() {
                         return;
                     }
                     let mut writer = stream;
@@ -306,8 +336,7 @@ mod tcp {
         stream.write_all(hello.as_bytes()).ok()?;
         stream.flush().ok()?;
 
-        let mut ack = String::new();
-        reader.read_line(&mut ack).ok()?;
+        let ack = read_bounded_line(&mut reader, MAX_HANDSHAKE_BYTES).ok()??;
         if ack.trim() != "OK" {
             return None;
         }
@@ -447,5 +476,51 @@ mod tests {
         drop(newer);
         assert_eq!(ask(), None);
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn bounded_line_reader_and_flooding_stale_port_are_capped() {
+        let mut short = BufReader::new(&b"hello\nworld\n"[..]);
+        assert_eq!(read_bounded_line(&mut short, 16).unwrap().as_deref(), Some("hello\n"));
+        let mut huge = BufReader::new(&b"aaaaaaaaaaaaaaaaaaaaaaaa"[..]);
+        assert!(read_bounded_line(&mut huge, 8).is_err());
+
+        // An unrelated local service streaming data without newlines on a reused port must be
+        // rejected quickly once MAX_HANDSHAKE_BYTES is exceeded rather than allocating unboundedly.
+        let flooder = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = flooder.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = flooder.accept() {
+                let chunk = [b'X'; 1024];
+                for _ in 0..16 {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let endpoint = temp_endpoint("flood");
+        fs::write(&endpoint, format!("{port} sometoken\n")).unwrap();
+        let req = IpcRequest { tool: "ping".into(), args: json!({}) };
+        assert!(tcp::send_request(&endpoint, &req).is_none());
+        let _ = fs::remove_file(&endpoint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let socket = std::env::temp_dir().join(format!(
+            "rust_modeler_unix_ipc_perms_{}.sock",
+            std::process::id()
+        ));
+        let cleanup = unix::bind_and_spawn(
+            &socket,
+            Arc::new(|_| Some(IpcResponse::success("ok", json!({})))),
+        )
+        .expect("Unix IPC listener should bind");
+        let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket permissions were {:o}", mode);
+        drop(cleanup);
     }
 }
