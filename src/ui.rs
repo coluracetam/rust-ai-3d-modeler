@@ -6129,7 +6129,7 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0, Color32::from_black_alpha(200));
-                if let Some(Ok(texture)) = state.screenshot_cache.get(&path) {
+                if let Ok(texture) = load_screenshot(ctx, state, &path) {
                     let size = texture.size_vec2();
                     let scale = ((screen.width() * 0.88) / size.x)
                         .min((screen.height() * 0.85) / size.y)
@@ -6680,5 +6680,28 @@ mod library_view_tests {
         assert!(state.library.open);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clicked_picture_is_shown_large() {
+        let path = std::env::temp_dir().join(format!("rust_modeler_lightbox_{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([180, 160, 255, 255])).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let scene = Scene::empty();
+        let mut state = UiState { lightbox: Some(path.to_string_lossy().into_owned()), ..Default::default() };
+        let mut pictures = 0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| draw_dialogs(ctx, &scene, &mut state));
+            let texture = load_screenshot(&ctx, &mut state, &path.to_string_lossy()).unwrap().id();
+            pictures = output.shapes.iter().filter(|s| s.shape.texture_id() == texture).count();
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(pictures, 1, "the lightbox must draw the picture, not only darken the window");
+        assert!(state.lightbox.is_some());
     }
 }
