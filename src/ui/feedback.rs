@@ -728,7 +728,8 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-            ui.menu_button(
+            crate::viewport_input::menu_button(
+                ui,
                 RichText::new(icon::DOTS_THREE).size(18.0).color(MUTED),
                 |ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
