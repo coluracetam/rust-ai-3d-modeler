@@ -21,7 +21,10 @@ pub const START: &str = "Listen for my comments in Spatial Studio and keep liste
 /// How long to wait before the agent has to ask again. Every time it does costs the user a turn,
 /// so as long as its program allows.
 fn default_wait(client: &str) -> f64 {
-    let setting = std::env::var(WAIT_SETTING).ok().and_then(|s| s.parse().ok());
+    let setting = std::env::var(WAIT_SETTING)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
     setting.unwrap_or(match client {
         // Goes on for as long as it gets signs of life, in the background after two minutes.
         c if c.starts_with("claude") => 3600.0,
@@ -44,7 +47,10 @@ pub struct Wait {
 
 impl Wait {
     pub fn new(args: &Value, client: &str) -> Self {
-        let seconds = args["timeout_seconds"].as_f64().unwrap_or_else(|| default_wait(client));
+        let seconds = args["timeout_seconds"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| default_wait(client));
         Self {
             since: args["since_batch"].as_u64(),
             started: Instant::now(),
@@ -57,7 +63,7 @@ impl Wait {
 
     /// The agent got the comments up to this batch another way.
     fn handled(&mut self, batch: u64) {
-        self.since = Some(self.since.unwrap_or(0).max(batch));
+        self.since = Some(batch);
     }
 
     pub fn poll(&mut self, call: &mut impl FnMut(&IpcRequest) -> IpcResponse) -> Option<IpcResponse> {
@@ -66,28 +72,43 @@ impl Wait {
 
     fn poll_at(&mut self, call: &mut impl FnMut(&IpcRequest) -> IpcResponse, now: Instant) -> Option<IpcResponse> {
         let state = call(&IpcRequest { tool: "get_feedback_state".into(), args: json!({"new_wait": !self.asked}) });
-        self.asked = true;
         if !state.ok {
             // The window may be closing at this very moment.
             self.failures += 1;
             return (self.failures > 5).then_some(state);
         }
+        self.asked = true;
         self.failures = 0;
         if state.data["window"] == true {
             self.window = Some(now);
         }
         let batch = state.data["feedback_batch"].as_u64().unwrap_or(0);
         let open = state.data["open_comments"].as_u64().unwrap_or(0);
-        if self.since.map_or(open > 0, |since| batch > since) {
+        // Switching to a new or older project can reset `feedback_batch` below `since`.
+        // Re-baseline so subsequent feedback wakes the wait, and wake immediately if open comments exist.
+        let mut wake = self.since.map_or(open > 0, |since| batch > since);
+        if self.since.is_some_and(|since| batch < since) {
+            self.since = Some(batch);
+            if open > 0 {
+                wake = true;
+            }
+        }
+        if wake {
             let mut resp = call(&IpcRequest { tool: "get_comments".into(), args: json!({}) });
+            if !resp.ok {
+                self.failures += 1;
+                return (self.failures > 5).then_some(resp);
+            }
+            self.failures = 0;
+            let final_batch = resp.data["feedback_batch"].as_u64().filter(|&b| b >= batch).unwrap_or(batch);
             if let Some(data) = resp.data.as_object_mut() {
                 data.insert("woke".into(), json!(true));
             }
-            let mut message = format!("New feedback (batch {batch}). {}", resp.message);
+            let mut message = format!("New feedback (batch {final_batch}). {}", resp.message);
             if let Some(label) = state.data["review_pending"].as_str() {
                 message += &format!(
                     " The user is still reviewing “{label}”, and you cannot begin a revision until they have. \
-                     Answer what needs no change to the model, then call wait_for_feedback with since_batch {batch}: \
+                     Answer what needs no change to the model, then call wait_for_feedback with since_batch {final_batch}: \
                      their decision wakes it."
                 );
             }
@@ -117,6 +138,9 @@ impl Wait {
 
 /// Waits in this process, for `--cmd`.
 pub fn wait_for_feedback(args: &Value, mut call: impl FnMut(&IpcRequest) -> IpcResponse) -> IpcResponse {
+    if let Err(err) = crate::tool_check::check_args("wait_for_feedback", args) {
+        return IpcResponse::error(err);
+    }
     let mut wait = Wait::new(args, "");
     loop {
         if let Some(answer) = wait.poll(&mut call) {
@@ -176,7 +200,10 @@ impl Listener {
     /// same comments to the agent twice.
     pub fn start(&mut self, id: Value, params: &Value) -> Option<(Value, IpcResponse)> {
         let wait = Wait::new(&params["arguments"], &self.client);
-        let token = params.pointer("/_meta/progressToken").cloned();
+        let token = params
+            .pointer("/_meta/progressToken")
+            .filter(|v| v.is_string() || v.is_number())
+            .cloned();
         let old = self.pending.replace(Pending { id, wait, token, told: Instant::now() })?;
         let answer = IpcResponse::success("A newer wait_for_feedback has taken over. Nothing to do.", json!({"woke": false}));
         Some((old.id, answer))
@@ -218,7 +245,7 @@ impl Listener {
 
     fn saw(&mut self, response: &IpcResponse) {
         if response.ok && let Some(batch) = response.data["feedback_batch"].as_u64() {
-            self.handled = self.handled.max(batch);
+            self.handled = batch;
         }
     }
 
@@ -353,5 +380,72 @@ mod tests {
         assert_eq!(l.start(json!(2), &json!({"arguments": {"since_batch": 7}})).unwrap().0, 1);
         assert_eq!(l.poll(&mut call(&sent)).unwrap().0, 2);
         assert!(!l.is_waiting());
+    }
+
+    #[test]
+    fn switching_to_a_project_with_lower_batch_does_not_blind_wait() {
+        let start = Instant::now();
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        // Project A was at batch 5; user opens empty Project B at batch 0.
+        let mut wait = Wait::new(&json!({"since_batch": 5, "timeout_seconds": 60}), "");
+        let empty_b = Fake { window: true, batch: 0, open: 0, review: None };
+        assert!(wait.poll_at(&mut call(&empty_b), after(1)).is_none());
+        // User sends a comment in Project B (batch becomes 1 < 5): must wake!
+        let sent_b = Fake { window: true, batch: 1, open: 1, review: None };
+        let woke = wait.poll_at(&mut call(&sent_b), after(2)).unwrap();
+        assert_eq!(woke.data["woke"], true);
+        assert!(woke.message.contains("batch 1"), "{}", woke.message);
+
+        // Opening Project C that already has open comments at batch 2 < 5 wakes immediately.
+        let mut wait2 = Wait::new(&json!({"since_batch": 5, "timeout_seconds": 60}), "");
+        let open_c = Fake { window: true, batch: 2, open: 1, review: None };
+        let woke2 = wait2.poll_at(&mut call(&open_c), after(1)).unwrap();
+        assert_eq!(woke2.data["woke"], true);
+
+        // Listener::saw lowers handled when switching to a lower-batch project.
+        let mut l = Listener::default();
+        let read = IpcRequest { tool: "get_comments".into(), args: json!({}) };
+        l.after(&read, &IpcResponse::success("", json!({"feedback_batch": 5})));
+        l.after(&read, &IpcResponse::success("", json!({"feedback_batch": 1})));
+        let finish = IpcRequest { tool: "finish_revision".into(), args: json!({}) };
+        assert!(l.after(&finish, &IpcResponse::success("", json!({}))).unwrap().contains("since_batch 1"));
+    }
+
+    #[test]
+    fn wait_handles_null_progress_token_failed_get_comments_and_bad_args() {
+        // Null progressToken must be ignored instead of emitting invalid MCP progress notifications.
+        let mut l = Listener::default();
+        l.start(json!(1), &json!({"arguments": {}, "_meta": {"progressToken": null}}));
+        l.pending.as_mut().unwrap().told -= SIGN_OF_LIFE + Duration::from_secs(1);
+        assert!(l.sign_of_life().is_none());
+
+        // Transient failure on first poll keeps new_wait=true, and failed get_comments retries.
+        let mut wait = Wait::new(&json!({"since_batch": 0}), "");
+        let mut calls = 0;
+        let mut new_wait_flags = Vec::new();
+        let mut responder = |req: &IpcRequest| {
+            calls += 1;
+            if req.tool == "get_feedback_state" {
+                new_wait_flags.push(req.args["new_wait"].as_bool());
+                if calls == 1 {
+                    return IpcResponse::error("restarting");
+                }
+                return IpcResponse::success("", json!({"window": true, "feedback_batch": 1, "open_comments": 1}));
+            }
+            if calls == 3 {
+                return IpcResponse::error("transient get_comments failure");
+            }
+            IpcResponse::success("ok", json!({"feedback_batch": 2, "comments": []}))
+        };
+        assert!(wait.poll(&mut responder).is_none());
+        assert!(wait.poll(&mut responder).is_none());
+        let resp = wait.poll(&mut responder).unwrap();
+        assert!(resp.ok);
+        assert!(resp.message.contains("batch 2"), "{}", resp.message);
+        assert_eq!(new_wait_flags, [Some(true), Some(true), Some(false)]);
+
+        // Invalid args in --cmd helper are rejected instead of silently ignored.
+        let bad = wait_for_feedback(&json!({"since": 4}), |_| unreachable!());
+        assert!(!bad.ok);
     }
 }

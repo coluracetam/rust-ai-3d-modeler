@@ -220,9 +220,12 @@ pub(super) fn card_now(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
 }
 
 fn progress(ui: &mut egui::Ui, step: u64, steps: u64, color: Color32) {
+    if steps == 0 {
+        return;
+    }
     ui.horizontal(|ui| {
         ui.label(small_muted(format!("Step {step} of {steps}")));
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(0.0), 4.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 2, BORDER);
         // The current step counts half: it has begun, but is not done.
         let share = (step as f32 - 0.5) / steps as f32;
