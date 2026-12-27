@@ -274,6 +274,63 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_agent_was_given_counts_as_read() {
+        let mut app = window(scene());
+        for text in ["Make it taller", "Too dark", "Add a knob"] {
+            app.scene.add_general_comment(text);
+        }
+        app.scene.comments[2].draft = true;
+        let read = |app: &crate::ModelerApp| -> Vec<bool> {
+            app.scene.comments.iter().map(|c| app.ui_state.agent.has_read(c)).collect()
+        };
+        // The agent's own comment gets the number of the one the user writes meanwhile.
+        let commands = json!([
+            {"tool": "add_comment", "args": {"comment": "From the agent", "is_general": true}},
+            {"tool": "get_comments", "args": {}},
+        ]);
+        let done = run_while(&mut app, "batch", json!({ "commands": commands }), |app| {
+            app.scene.add_reply(2, "You", "Much too dark").unwrap();
+            app.scene.comments[2].draft = false;
+            app.scene.add_general_comment("And wider");
+        });
+        assert!(done.ok, "{}", done.message);
+        let given = done.data["results"][1]["data"].to_string();
+        assert!(given.contains("Too dark") && !given.contains("Much too dark") && !given.contains("And wider"));
+        assert_eq!(app.scene.comments.len(), 5);
+        assert_eq!(read(&app)[..4], [true, false, false, false]);
+
+        // What it reads in the window meanwhile is newer than what the running command was given.
+        let commands = json!({ "commands": [{"tool": "get_comments", "args": {}}] });
+        run_while(&mut app, "batch", commands, |app| {
+            app.scene.add_reply(1, "You", "Twice as tall").unwrap();
+            app.ui_state.agent.read_comments(&app.scene);
+        });
+        assert_eq!(read(&app), [true; 5]);
+    }
+
+    #[test]
+    fn comments_of_a_project_a_batch_opens_are_read_only_when_it_asks_for_them() {
+        let folder = std::env::temp_dir().join(format!("rust_modeler_batch_read_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let mut other = Scene::empty();
+        other.add_general_comment("Elsewhere");
+        project::save(std::path::Path::new(&path("other.spatial.json")), &other, &OrbitCamera::default()).unwrap();
+        let open = json!({"tool": "open_project", "args": {"path": path("other.spatial.json")}});
+        let get = json!({"tool": "get_comments", "args": {}});
+        for (commands, read) in [([&get, &open], false), ([&open, &get], true)] {
+            let mut app = window(scene());
+            app.scene.project_path = Some(path("mine.spatial.json"));
+            app.scene.add_general_comment("Here");
+            let done = run_in_window(&mut app, "batch", json!({ "commands": commands }));
+            assert!(done.ok, "{}", done.message);
+            assert_eq!(app.scene.comments[0].comment, "Elsewhere");
+            assert_eq!(app.ui_state.agent.has_read(&app.scene.comments[0]), read);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_batch_in_the_window_can_switch_projects() {
         let folder = std::env::temp_dir().join(format!("rust_modeler_batch_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
