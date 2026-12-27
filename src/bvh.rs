@@ -177,9 +177,29 @@ impl Bvh {
         let inverse = direction.recip();
         // Distance at which the ray enters a node's box, or infinity when it misses.
         let entry = |node: &Node| {
-            let (t0, t1) = ((node.min - origin) * inverse, (node.max - origin) * inverse);
-            let near = t0.min(t1).max_element().max(0.0);
-            if near <= t0.max(t1).min_element() { near } else { f32::INFINITY }
+            let mut near = 0.0f32;
+            let mut far = f32::INFINITY;
+            for k in 0..3 {
+                let d = direction[k];
+                let o = origin[k];
+                if d == 0.0 {
+                    if o < node.min[k] || o > node.max[k] {
+                        return f32::INFINITY;
+                    }
+                } else {
+                    let mut t0 = (node.min[k] - o) * inverse[k];
+                    let mut t1 = (node.max[k] - o) * inverse[k];
+                    if t0 > t1 {
+                        std::mem::swap(&mut t0, &mut t1);
+                    }
+                    near = near.max(t0);
+                    far = far.min(t1);
+                    if far < near {
+                        return f32::INFINITY;
+                    }
+                }
+            }
+            near
         };
         if entry(&self.nodes[0]).is_infinite() {
             return false;
@@ -356,5 +376,18 @@ mod tests {
         let winding = Winding::new(&bvh, &open.positions);
         assert!(winding.at(Vec3::new(0.0, -0.2, 0.0)) > 0.5);
         assert!(winding.at(Vec3::new(0.0, 0.8, 0.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn blocked_detects_axis_aligned_ray_on_box_slab_boundary() {
+        let mut cube = Mesh::cube(1.0);
+        for p in &mut cube.positions {
+            *p += Vec3::splat(0.5); // [0, 1]^3
+        }
+        let bvh = Bvh::new(&cube.positions, &triangles(&cube));
+        // Ray parallel to X lying directly on y = 0.0 (the AABB min slab) or y = 1.0 (max slab).
+        assert!(bvh.blocked(&cube.positions, Vec3::new(-1.0, 0.0, 0.5), Vec3::X));
+        assert!(bvh.blocked(&cube.positions, Vec3::new(-1.0, 1.0, 0.5), Vec3::X));
+        assert!(!bvh.blocked(&cube.positions, Vec3::new(-1.0, -0.1, 0.5), Vec3::X));
     }
 }

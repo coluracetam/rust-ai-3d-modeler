@@ -77,9 +77,8 @@ impl UndoHistory {
 }
 
 fn restore(current: &mut Scene, mut restored: Scene) {
-    if restored.project_path == current.project_path
-        && restored.project_generation == current.project_generation
-    {
+    if restored.project_generation == current.project_generation {
+        restored.project_path = current.project_path.clone();
         restored.comments = current.comments.clone();
         restored.next_comment_id = current.next_comment_id;
         restored.feedback_batch = restored.feedback_batch.max(current.feedback_batch);
@@ -333,5 +332,48 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a[..5], c[..5]);
         assert!(a[5] != c[5] && a[6] != c[6], "a changed array must not be replaced by the old one");
+    }
+
+    #[test]
+    fn undo_after_first_save_and_save_as_preserves_project_path_and_metadata() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Keep", Mesh::cube(1.0), [0.8; 3]);
+        let mut history = UndoHistory::default();
+
+        // Edit before first save.
+        history.record("Add box", &scene);
+        scene.add_mesh_object("Extra", Mesh::cube(1.0), [0.5; 3]);
+
+        // Add metadata and save the project for the first time.
+        scene.project_name = "Castle".into();
+        scene.units = "cm".into();
+        let comment_id = scene.add_general_comment("Raise the tower").id;
+        scene.project_path = Some("/tmp/castle.spatial.json".into());
+
+        // Undo across the first save keeps the saved path and metadata intact.
+        assert!(history.undo(&mut scene).is_some());
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.project_path.as_deref(), Some("/tmp/castle.spatial.json"));
+        assert_eq!(scene.project_name, "Castle");
+        assert_eq!(scene.units, "cm");
+        assert!(scene.comments.iter().any(|c| c.id == comment_id));
+
+        // Save As to a new path, then redo and undo: path must never revert to the old file.
+        history.record("Move", &scene);
+        scene.objects[0].transform.translation.x = 2.0;
+        scene.project_path = Some("/tmp/castle_v2.spatial.json".into());
+        assert!(history.undo(&mut scene).is_some());
+        assert_eq!(scene.project_path.as_deref(), Some("/tmp/castle_v2.spatial.json"));
+        assert_eq!(scene.project_name, "Castle");
+
+        // Switching to a new project bumps project_generation, so undo restores the prior project.
+        history.record("New project", &scene);
+        scene = scene.new_project("Scratch");
+        assert_eq!(scene.project_name, "Scratch");
+        assert!(scene.comments.is_empty());
+        assert!(history.undo(&mut scene).is_some());
+        assert_eq!(scene.project_name, "Castle");
+        assert_eq!(scene.project_path.as_deref(), Some("/tmp/castle_v2.spatial.json"));
+        assert!(scene.comments.iter().any(|c| c.id == comment_id));
     }
 }

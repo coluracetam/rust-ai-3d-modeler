@@ -157,7 +157,9 @@ fn check_colors(args: &Value) -> Result<(), String> {
     for (key, value) in args.as_object().into_iter().flatten() {
         let colors = match value.as_array() {
             Some(list) if key == "vertex_colors" => list.as_slice(),
-            Some(_) if key.ends_with("color") && !TINTS.contains(&key.as_str()) => std::slice::from_ref(value),
+            Some(_) if (key == "background" || key.ends_with("color")) && !TINTS.contains(&key.as_str()) => {
+                std::slice::from_ref(value)
+            }
             _ => continue,
         };
         let numbers = colors.iter().filter_map(Value::as_array).flatten().filter_map(Value::as_f64);
@@ -171,8 +173,8 @@ fn check_colors(args: &Value) -> Result<(), String> {
 
 fn check_places(args: &Value, one: &str, many: &str, of: &str) -> Result<(), String> {
     let places = args[many].as_array();
-    if args[one].is_null() && places.is_none_or(|list| list.is_empty()) {
-        return Err(format!("Pass `{one}` [x, y, z] {of} in the part's local space, or a list of `{many}`"));
+    if places.is_some_and(|list| list.is_empty()) || (args[one].is_null() && places.is_none()) {
+        return Err(format!("Pass `{one}` [x, y, z] {of} in the part's local space, or a non-empty list of `{many}`"));
     }
     Ok(())
 }
@@ -271,8 +273,11 @@ mod tests {
             ("scatter_object", json!({"target_object_id": ball, "selected_only": true}), "no faces of 'Ball' are selected"),
             ("sculpt_stroke", json!({"brush": "draw"}), "Pass `point`"),
             ("sculpt_stroke", json!({"brush": "draw", "points": []}), "Pass `point`"),
+            ("sculpt_stroke", json!({"brush": "draw", "point": [0, 1, 0], "points": []}), "Pass `point`"),
             ("sculpt_stroke", json!({"brush": "grab", "point": [1, 1, 1]}), "needs `grab_delta`"),
             ("voxel_brush", json!({"operation": "add_sphere"}), "Pass `center`"),
+            ("voxel_brush", json!({"operation": "subtract_sphere", "center": [0, 0, 0], "centers": []}), "Pass `center`"),
+            ("set_texture", json!({"text": "EXIT", "side": "front", "background": [255, 128, 0]}), "Divide values from 0 to 255 by 255"),
             ("voxel_brush", json!({"operation": "add_sphere", "center": [0, 0, 0], "radius": -1}), "`radius` must be more than 0"),
             ("voxel_brush", json!({"operation": "subtract_sphere", "center": [9, 0, 0]}), "at least 8.000 away and the radius is 0.5"),
             ("voxel_brush", json!({"operation": "subtract_sphere", "center": [0, 0, 0], "radius": 9}), "leave nothing of 'Part'"),

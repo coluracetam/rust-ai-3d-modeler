@@ -1514,6 +1514,7 @@ pub fn draw_ui(
     state: &mut UiState,
     _hover_world_pt: Option<Vec3>,
 ) {
+    crate::viewport_input::begin_frame(ctx);
     let comparing = scene.preview_revision.is_some();
     if !comparing {
         state.compare_split = None;
@@ -1690,7 +1691,7 @@ fn draw_header(
                 let short: String = scene.project_name.chars().take(limit).collect();
                 let ellipsis = if short.len() < scene.project_name.len() { "…" } else { "" };
                 let title = format!("{short}{ellipsis}  {}", icon::CARET_DOWN);
-                let menu = ui.menu_button(semibold(title, 14.0), |ui| {
+                let menu = crate::viewport_input::menu_button(ui, semibold(title, 14.0), |ui| {
                     ui.set_min_width(250.0);
                     let item = |ui: &mut egui::Ui, glyph: &str, text: &str, keys: &str, enabled: bool| {
                         ui.add_enabled(enabled, egui::Button::new(icon_text(glyph, text)).shortcut_text(keys))
@@ -2304,22 +2305,29 @@ fn scene_parts_tab(
     }
     if let Some(i) = clicked {
         if !comparing {
-            scene.selected_object = Some(i);
-            let o = &scene.objects[i];
-            let (min, max) = o.mesh.bounds();
-            let local = (min + max) * 0.5;
-            scene.pending_anchor = Some((
-                o.id,
-                o.transform.matrix().transform_point3(local),
-                local,
-                Vec3::Y,
-            ));
+            select_part_from_list(scene, i);
             state.scene_dirty_for_disk = true;
         }
         if frame {
             frame_selection(scene, camera);
         }
     }
+}
+
+/// Select a single whole part from the Parts list, clearing any stale face selections or 3D box.
+fn select_part_from_list(scene: &mut Scene, i: usize) {
+    scene.clear_all_selections();
+    scene.selection_volume = None;
+    scene.selected_object = Some(i);
+    let o = &scene.objects[i];
+    let (min, max) = o.mesh.bounds();
+    let local = (min + max) * 0.5;
+    scene.pending_anchor = Some((
+        o.id,
+        o.transform.matrix().transform_point3(local),
+        local,
+        Vec3::Y,
+    ));
 }
 
 /// Text field with a menu of existing names to pick from.
@@ -2329,7 +2337,7 @@ fn name_with_choices(ui: &mut egui::Ui, value: &mut String, placeholder: &str, c
         let width = (ui.available_width() - 56.0).max(60.0);
         text_field(ui, value, placeholder, width);
         ui.add_enabled_ui(!choices.is_empty(), |ui| {
-            ui.menu_button(icon::CARET_DOWN, |ui| {
+            crate::viewport_input::menu_button(ui, icon::CARET_DOWN, |ui| {
                 for choice in choices {
                     if ui.button(choice).clicked() {
                         *value = choice.clone();
@@ -4680,31 +4688,51 @@ fn attachments_dir(scene: &Scene) -> std::path::PathBuf {
     }
 }
 
+fn screenshot_cache_key(path: &str) -> Option<(String, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((format!("{path}#{modified}#{}", meta.len()), meta.len()))
+}
+
 fn load_screenshot(
     ctx: &egui::Context,
     state: &mut UiState,
     path: &str,
 ) -> Result<egui::TextureHandle, String> {
-    // A snapshot may still be rendering; wait until the file exists before caching.
-    if !std::path::Path::new(path).exists() {
-        state.screenshot_cache.remove(path);
+    let prefix = format!("{path}#");
+    // A snapshot may still be rendering; wait until a non-empty file exists before caching.
+    let Some((key, len)) = screenshot_cache_key(path) else {
+        state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
+        return Err("Not rendered yet".into());
+    };
+    if len == 0 {
+        state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
         return Err("Not rendered yet".into());
     }
-    state
-        .screenshot_cache
-        .entry(path.to_owned())
-        .or_insert_with(|| {
-            let image = image::open(path)
-                .map_err(|e| e.to_string())?
-                .thumbnail(1600, 1200)
-                .into_rgba8();
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            );
-            Ok(ctx.load_texture(path, pixels, egui::TextureOptions::LINEAR))
-        })
-        .clone()
+    if let Some(cached) = state.screenshot_cache.get(&key) {
+        return cached.clone();
+    }
+    // Evict older cached versions of the same path before loading the updated file.
+    state.screenshot_cache.retain(|k, _| k != path && !k.starts_with(&prefix));
+    let loaded = (|| {
+        let img = image::open(path).map_err(|e| e.to_string())?;
+        let image = if img.width() > 1600 || img.height() > 1200 {
+            img.thumbnail(1600, 1200).into_rgba8()
+        } else {
+            img.into_rgba8()
+        };
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        Ok(ctx.load_texture(key.clone(), pixels, egui::TextureOptions::LINEAR))
+    })();
+    state.screenshot_cache.insert(key, loaded.clone());
+    loaded
 }
 
 fn draw_viewport(
@@ -4721,6 +4749,9 @@ fn draw_viewport(
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
         state.viewport_rect = ui.max_rect();
         let rect = ui.max_rect();
+        if rect.is_positive() {
+            camera.aspect = rect.width() / rect.height().max(1.0);
+        }
         if let Some(p) = state.frame_point.take() {
             camera.target = p;
             *view_changed = true;
@@ -4816,14 +4847,29 @@ fn draw_viewport(
             top = resp.response.rect.bottom() + 8.0;
             if let Some(split) = state.compare_split {
                 // Wipe divider: drag to reveal before (left) and after (right).
+                // Placed in its own Middle-order Area so presses never leak to the 3D viewport.
                 let x = rect.left() + rect.width() * split;
-                let handle = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(28.0, rect.height()));
-                let drag = ui.interact(handle, egui::Id::new("compare_split"), egui::Sense::drag());
-                if drag.dragged() {
-                    if let Some(p) = drag.interact_pointer_pos() {
-                        state.compare_split = Some(((p.x - rect.left()) / rect.width()).clamp(0.02, 0.98));
-                    }
-                }
+                let handle_top = top.min(rect.bottom());
+                let handle_height = (rect.bottom() - handle_top).max(1.0);
+                let mut dragged = false;
+                let mut hovered = false;
+                egui::Area::new("compare_split_handle".into())
+                    .order(egui::Order::Middle)
+                    .fixed_pos(egui::pos2(x - 14.0, handle_top))
+                    .show(ctx, |ui| {
+                        let (_, drag) = ui.allocate_exact_size(
+                            egui::vec2(28.0, handle_height),
+                            egui::Sense::drag(),
+                        );
+                        dragged = drag.dragged();
+                        hovered = drag.hovered();
+                        if dragged {
+                            if let Some(p) = drag.interact_pointer_pos() {
+                                state.compare_split =
+                                    Some(((p.x - rect.left()) / rect.width()).clamp(0.02, 0.98));
+                            }
+                        }
+                    });
                 let painter = ui.painter().with_clip_rect(rect);
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
@@ -4841,7 +4887,7 @@ fn draw_viewport(
                     painter.rect_filled(r, 6, OVERLAY);
                     painter.galley(r.min + egui::vec2(8.0, 4.0), g, TEXT);
                 }
-                if drag.hovered() || drag.dragged() {
+                if hovered || dragged {
                     ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
             }
@@ -5161,8 +5207,7 @@ fn viewport_volume(
             if let (true, Some(p)) = (resp.dragged(), resp.interact_pointer_pos()) {
                 let mut dir = Vec3::ZERO;
                 dir[axis] = 1.0;
-                let t = pointer_ray(p).closest_t_on_axis(volume.center, dir);
-                if t.is_finite() {
+                if let Some(t) = pointer_ray(p).try_closest_t_on_axis(volume.center, dir) {
                     volume.move_face(axis, positive, volume.center[axis] + t);
                 }
             }
@@ -5483,7 +5528,7 @@ fn viewport_selection_chip(
                         }
                         let mut similar = None;
                         ui.add_enabled_ui(has_faces, |ui| {
-                            ui.menu_button(RichText::new(icon::MAGIC_WAND).size(16.0), |ui| {
+                            crate::viewport_input::menu_button(ui, RichText::new(icon::MAGIC_WAND).size(16.0), |ui| {
                                 ui.label(small_muted("Also select faces with a similar…"));
                                 for (label, by, tip) in [
                                     ("Direction", crate::mesh::SimilarBy::Normal, "Faces pointing the same way, e.g. every sill or every roof slope"),
@@ -5578,7 +5623,8 @@ fn viewport_view_controls(
                             }
                         }
                         vdivider(ui);
-                        ui.menu_button(
+                        crate::viewport_input::menu_button(
+                            ui,
                             RichText::new(format!(
                                 "{}  {}",
                                 if camera.orthographic { "Ortho" } else { "Persp" },
@@ -6102,7 +6148,7 @@ fn draw_dialogs(ctx: &egui::Context, _scene: &Scene, state: &mut UiState) {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0, Color32::from_black_alpha(200));
-                if let Some(Ok(texture)) = state.screenshot_cache.get(&path) {
+                if let Ok(texture) = load_screenshot(ctx, state, &path) {
                     let size = texture.size_vec2();
                     let scale = ((screen.width() * 0.88) / size.x)
                         .min((screen.height() * 0.85) / size.y)
@@ -6422,10 +6468,49 @@ mod tests {
         assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
         assert!(!state.screenshot_cache.contains_key(&path_str));
 
+        // Partial/empty or corrupt file must recover once replaced with a valid PNG.
+        std::fs::write(&path, b"").unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+        std::fs::write(&path, b"not a png").unwrap();
+        assert!(load_screenshot(&ctx, &mut state, &path_str).is_err());
+
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 160, 255, 255]));
         img.save(&path).unwrap();
-        assert!(load_screenshot(&ctx, &mut state, &path_str).is_ok());
+        let first = load_screenshot(&ctx, &mut state, &path_str).unwrap();
+        assert_eq!(first.size(), [2, 2]);
+
+        // Overwriting the same path with a new screenshot reloads instead of returning the stale cache.
+        let img2 = image::RgbaImage::from_pixel(4, 3, image::Rgba([40, 200, 120, 255]));
+        img2.save(&path).unwrap();
+        let second = load_screenshot(&ctx, &mut state, &path_str).unwrap();
+        assert_eq!(second.size(), [4, 3]);
+        assert_eq!(state.screenshot_cache.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn selecting_part_from_list_clears_stale_face_selections_and_volume() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube A", crate::mesh::Mesh::cube(1.0), [0.8; 3]);
+        scene.add_mesh_object("Cube B", crate::mesh::Mesh::cube(1.0), [0.5; 3]);
+        scene.objects[0].mesh.selected_faces.insert(0);
+        scene.selected_object = Some(0);
+        scene.selection_volume = Some(crate::scene::SelectionVolume {
+            center: Vec3::ZERO,
+            half_extents: Vec3::ONE,
+            label: String::new(),
+            left_out: None,
+        });
+
+        select_part_from_list(&mut scene, 1);
+
+        assert_eq!(scene.selected_object, Some(1));
+        assert!(scene.objects[0].mesh.selected_faces.is_empty());
+        assert!(scene.selection_volume.is_none());
+        assert_eq!(crate::library::selected_parts(&scene), vec![1]);
+        let targets = scene.collect_current_target_sections(0.45);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].object_id, scene.objects[1].id);
     }
 
     #[test]
@@ -6614,5 +6699,28 @@ mod library_view_tests {
         assert!(state.library.open);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clicked_picture_is_shown_large() {
+        let path = std::env::temp_dir().join(format!("rust_modeler_lightbox_{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([180, 160, 255, 255])).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let scene = Scene::empty();
+        let mut state = UiState { lightbox: Some(path.to_string_lossy().into_owned()), ..Default::default() };
+        let mut pictures = 0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| draw_dialogs(ctx, &scene, &mut state));
+            let texture = load_screenshot(&ctx, &mut state, &path.to_string_lossy()).unwrap().id();
+            pictures = output.shapes.iter().filter(|s| s.shape.texture_id() == texture).count();
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(pictures, 1, "the lightbox must draw the picture, not only darken the window");
+        assert!(state.lightbox.is_some());
     }
 }

@@ -479,7 +479,11 @@ fn cancelled_background_result_cannot_change_live_geometry() {
         tx.send(crate::BackgroundResult {
             response: crate::ipc::IpcResponse::success("Finished late", json!({})),
             after: workspace(&changed),
-            history: UndoHistory::default()
+            history: UndoHistory::default(),
+            library_opened: false,
+            agent: Default::default(),
+            cleared_request_changes: false,
+            speaks: false,
         })
         .is_err()
     );
@@ -536,6 +540,10 @@ fn background_export_keeps_inspection_changes() {
         response: crate::ipc::IpcResponse::success("Exported model", json!({})),
         after: workspace(&snapshot),
         history: UndoHistory::default(),
+        library_opened: false,
+        agent: Default::default(),
+        cleared_request_changes: false,
+        speaks: false,
     }).unwrap();
     app.poll_operation();
     assert!(reply_rx.recv().unwrap().ok);

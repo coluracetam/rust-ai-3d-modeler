@@ -82,17 +82,30 @@ impl std::fmt::Debug for MeshCache {
 
 /// Entry distance of `ray` into an axis-aligned box, if it hits.
 pub fn ray_box_entry(ray: &Ray, min: Vec3, max: Vec3) -> Option<f32> {
-    let inv = ray.direction.recip();
-    let t0 = (min - ray.origin) * inv;
-    let t1 = (max - ray.origin) * inv;
-    let near = t0.min(t1).max_element();
-    let far = t0.max(t1).min_element();
-    // NaN (ray parallel to and on a slab) compares false and falls through to "hit".
-    if far < near.max(0.0) {
-        None
-    } else {
-        Some(near.max(0.0))
+    let mut near = 0.0f32;
+    let mut far = f32::INFINITY;
+    for k in 0..3 {
+        let o = ray.origin[k];
+        let d = ray.direction[k];
+        if d == 0.0 {
+            if o < min[k] || o > max[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (min[k] - o) * inv;
+            let mut t1 = (max[k] - o) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            near = near.max(t0);
+            far = far.min(t1);
+            if far < near {
+                return None;
+            }
+        }
     }
+    Some(near)
 }
 
 /// Copy-on-write storage for the large geometry arrays of a `Mesh`.
@@ -270,8 +283,11 @@ fn gentle_groups(here: &[Corner], points: &[u32], sharp: f32) -> Vec<usize> {
     let mut groups: Vec<usize> = (0..here.len()).collect();
     for beside in edges.chunk_by(|a, b| a.0 == b.0) {
         for (k, &(_, i)) in beside.iter().enumerate() {
+            if here[i].normal == Vec3::ZERO {
+                continue;
+            }
             for &(_, j) in &beside[k + 1..] {
-                if here[i].normal.dot(here[j].normal) >= sharp {
+                if here[j].normal != Vec3::ZERO && here[i].normal.dot(here[j].normal) >= sharp {
                     let (a, b) = (root(&mut groups, i), root(&mut groups, j));
                     groups[a.max(b)] = a.min(b);
                 }
@@ -569,14 +585,13 @@ impl Mesh {
     }
 
     pub fn face_normal(&self, face_idx: usize) -> Vec3 {
-        let face = &self.faces[face_idx];
+        let Some(face) = self.faces.get(face_idx) else {
+            return Vec3::Y;
+        };
         if face.len() < 3 {
             return Vec3::Y;
         }
-        let p0 = self.positions[face[0]];
-        let p1 = self.positions[face[1]];
-        let p2 = self.positions[face[2]];
-        (p1 - p0).cross(p2 - p0).normalize_or_zero()
+        self.face_area_vector(face_idx).normalize_or_zero()
     }
 
     /// The triangles that stand for `face` wherever it is drawn, picked, cut or exported, as
@@ -1514,6 +1529,7 @@ impl Mesh {
             self.faces.extend(border.into_iter().map(|(u, v)| vec![u, v, raised_to[&v], raised_to[&u]]));
         }
         if raised {
+            self.compact_unused_vertices();
             self.recalculate_normals();
         }
         raised
@@ -2892,6 +2908,63 @@ mod shading_tests {
         assert_eq!(normals[2..6], [Vec3::Z; 4]);
         assert!(normals.iter().all(|n| n.is_normalized()));
         assert!(Mesh::default().corner_normals(DEFAULT_SHARP_ANGLE).is_empty());
+    }
+
+    #[test]
+    fn degenerate_face_does_not_corrupt_smooth_group_above_90_deg() {
+        // Place a zero-area triangle before a real vertical wall sharing vertices 0 and 1.
+        let mesh = Mesh::new(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            vec![
+                vec![0, 1, 1],          // degenerate face with normal Vec3::ZERO
+                vec![0, 1, 2, 3],       // real face with normal +Z
+            ],
+        );
+        let normals = mesh.corner_normals(120.0);
+        // The real face corners (indices 3..7) must point +Z, not fall back to Vec3::Y.
+        for &n in &normals[3..7] {
+            assert!(n.distance(Vec3::Z) < 1e-5, "got {n}, expected +Z");
+        }
+    }
+
+    #[test]
+    fn extrude_compacts_orphaned_interior_vertices_for_bounds() {
+        let mut sphere = Mesh::sphere(1.0, 16, 24);
+        sphere.selected_faces = (0..sphere.faces.len())
+            .filter(|&fi| sphere.face_normal(fi).y > 0.7)
+            .collect();
+        assert!(sphere.extrude_selected_faces(-0.5));
+        let (_, max) = sphere.bounds();
+        assert!(max.y < 0.85, "orphaned top pole vertex inflated bounds.max.y to {}", max.y);
+    }
+
+    #[test]
+    fn face_normal_handles_concave_and_collinear_ngons_and_ray_box_slab_boundaries() {
+        // Concave L-shape in XZ where vertex 1 is a reflex corner, overall normal +Y.
+        let concave = Mesh::new(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 1.0), // reflex corner
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, -2.0),
+                Vec3::new(0.0, 0.0, -2.0),
+            ],
+            vec![vec![0, 1, 2, 3, 4]],
+        );
+        assert!(concave.face_normal(0).distance(Vec3::Y) < 1e-5);
+
+        // Axis-aligned rays lying directly on min/max AABB slab boundaries must hit, not miss.
+        let hit_min = ray_box_entry(&Ray::new(Vec3::new(-1.0, 0.0, 0.5), Vec3::X), Vec3::ZERO, Vec3::ONE);
+        let hit_max = ray_box_entry(&Ray::new(Vec3::new(-1.0, 1.0, 0.5), Vec3::X), Vec3::ZERO, Vec3::ONE);
+        let miss_out = ray_box_entry(&Ray::new(Vec3::new(-1.0, -0.1, 0.5), Vec3::X), Vec3::ZERO, Vec3::ONE);
+        assert!((hit_min.expect("hit on min slab") - 1.0).abs() < 1e-5);
+        assert!((hit_max.expect("hit on max slab") - 1.0).abs() < 1e-5);
+        assert!(miss_out.is_none());
     }
 
     /// Prints the cost on a dense mesh: `cargo test corner_normal_cost -- --ignored --nocapture`.

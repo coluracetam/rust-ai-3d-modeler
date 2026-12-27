@@ -69,7 +69,7 @@ enum Filter {
 impl Filter {
     fn matches(self, c: &SpatialComment) -> bool {
         match self {
-            Self::Active => !c.resolved,
+            Self::Active => Stage::of(c) != Stage::Done,
             Self::Drafts => Stage::of(c) == Stage::Draft,
             Self::Review => Stage::of(c) == Stage::Review,
             Self::Done => Stage::of(c) == Stage::Done,
@@ -728,7 +728,8 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-            ui.menu_button(
+            crate::viewport_input::menu_button(
+                ui,
                 RichText::new(icon::DOTS_THREE).size(18.0).color(MUTED),
                 |ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
@@ -911,7 +912,7 @@ fn draft_editor(ui: &mut egui::Ui, f: &mut Feedback) -> bool {
     let (id, text) = f.edit.as_mut().unwrap();
     let focus = f.focus_input.take_if(|target| *target == *id).is_some();
     let edited = inline_editor(ui, text, focus, "Describe your change…", "Save draft");
-    if edited == Edited::Cancel {
+    if matches!(edited, Edited::Cancel | Edited::Close) {
         f.edit = None;
     }
     edited == Edited::Submit
@@ -1443,5 +1444,25 @@ mod tests {
         w.click("Accept");
         assert!(w.editor.scene.comments.iter().all(|c| c.resolved));
         assert!(w.shows("All caught up") && w.shows("Accepted “Taller and warmer”"));
+    }
+
+    #[test]
+    fn escape_closes_draft_editor_and_active_filter_excludes_accepted() {
+        let mut w = Window::new(&[]);
+        let id = w.editor.scene.add_general_comment("Draft note").id;
+        w.editor.scene.comments[0].draft = true;
+        w.editor.ui.feedback.edit = Some((id, "Draft note edited".into()));
+        w.editor.ui.feedback.focus_input = Some(id);
+        w.frame(vec![]);
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.editor.ui.feedback.edit.is_none(), "Escape must close the draft editor");
+
+        // An Accepted comment (even if resolved flag is false) must not match Filter::Active.
+        let mut c = w.editor.scene.comments[0].clone();
+        c.draft = false;
+        c.resolved = false;
+        c.status = crate::scene::CommentStatus::Accepted;
+        assert!(!Filter::Active.matches(&c));
+        assert!(Filter::Done.matches(&c));
     }
 }

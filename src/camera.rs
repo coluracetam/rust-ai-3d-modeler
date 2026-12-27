@@ -31,6 +31,25 @@ impl Ray {
     }
 
     /// Closest point parameter `t` along an axis line `(axis_origin, axis_dir)` to this ray.
+    /// Returns `None` when the ray is parallel/grazing along the axis or the intersection falls
+    /// behind the ray origin (preventing drag collapses and vanishing-point jumps).
+    pub fn try_closest_t_on_axis(&self, axis_origin: Vec3, axis_dir: Vec3) -> Option<f32> {
+        let a = axis_dir.try_normalize()?;
+        let r = self.direction.try_normalize()?;
+        let w0 = axis_origin - self.origin;
+        let b = a.dot(r);
+        let d = a.dot(w0);
+        let e = r.dot(w0);
+        let denom = 1.0 - b * b;
+        if !denom.is_finite() || denom < 1e-3 {
+            return None;
+        }
+        let t = (b * e - d) / denom;
+        let u = e + b * t;
+        (t.is_finite() && u.is_finite() && u > 0.0).then_some(t)
+    }
+
+    /// Closest point parameter `t` along an axis line `(axis_origin, axis_dir)` to this ray.
     pub fn closest_t_on_axis(&self, axis_origin: Vec3, axis_dir: Vec3) -> f32 {
         let a = axis_dir.normalize_or_zero();
         let r = self.direction;
@@ -99,11 +118,11 @@ impl OrbitCamera {
     }
 
     pub fn forward(&self) -> Vec3 {
-        (self.target - self.eye()).normalize_or_zero()
+        -self.offset_dir()
     }
 
     pub fn right(&self) -> Vec3 {
-        self.forward().cross(Vec3::Y).normalize_or_zero()
+        Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
     }
 
     pub fn up(&self) -> Vec3 {
@@ -121,7 +140,7 @@ impl OrbitCamera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.eye(), self.target, Vec3::Y)
+        Mat4::look_to_rh(self.eye(), self.forward(), self.up())
     }
 
     pub fn proj_matrix(&self) -> Mat4 {
@@ -238,11 +257,11 @@ impl OrbitCamera {
     /// Project a 3D world point to 2D viewport pixel coordinates `[0..width, 0..height]`.
     pub fn world_to_screen(&self, world_pos: Vec3, viewport_size: Vec2) -> Option<Vec2> {
         let clip = self.view_proj_matrix() * world_pos.extend(1.0);
-        if clip.w <= 0.0001 {
+        if !clip.w.is_finite() || clip.w <= 0.0001 {
             return None;
         }
         let ndc = clip.truncate() / clip.w;
-        if ndc.z < 0.0 || ndc.z > 1.0 {
+        if !ndc.is_finite() || !(0.0..=1.0).contains(&ndc.z) {
             return None;
         }
         let x = (ndc.x + 1.0) * 0.5 * viewport_size.x;
@@ -370,5 +389,33 @@ mod tests {
         assert!(cam.eye().is_finite() && cam.right().is_finite() && cam.target.is_finite());
         crate::agent_tools::frame_camera(&mut cam, (Vec3::splat(-1.0), Vec3::splat(1.0)), -5.0);
         assert!(cam.distance > MIN_DISTANCE);
+    }
+
+    #[test]
+    fn pole_pitch_nan_projection_and_axis_ray_guards() {
+        // Exact pole pitch (±π/2) must stay orthonormal and produce a finite view matrix.
+        for pitch in [std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            let cam = OrbitCamera { pitch, ..OrbitCamera::default() };
+            assert!(cam.forward().is_finite() && (cam.forward().length() - 1.0).abs() < 1e-5);
+            assert!(cam.right().is_finite() && (cam.right().length() - 1.0).abs() < 1e-5);
+            assert!(cam.up().is_finite() && (cam.up().length() - 1.0).abs() < 1e-5);
+            assert!(cam.view_matrix().is_finite());
+            assert!(cam.world_to_screen(cam.target, Vec2::new(800.0, 600.0)).is_some());
+        }
+
+        // NaN world positions must be rejected by world_to_screen rather than returning Some(NaN).
+        let cam = OrbitCamera::default();
+        assert!(cam.world_to_screen(Vec3::NAN, Vec2::new(800.0, 600.0)).is_none());
+
+        // Parallel, grazing, and behind-camera axis rays return None instead of 0.0 or huge jumps.
+        let parallel = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z);
+        assert!(parallel.try_closest_t_on_axis(Vec3::ZERO, Vec3::Z).is_none());
+        let grazing = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.005, 0.0, -1.0));
+        assert!(grazing.try_closest_t_on_axis(Vec3::ZERO, Vec3::Z).is_none());
+        let behind = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 1.0, 1.0));
+        assert!(behind.try_closest_t_on_axis(Vec3::ZERO, Vec3::Z).is_none());
+        let valid = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(1.0, 0.0, -5.0));
+        let t = valid.try_closest_t_on_axis(Vec3::ZERO, Vec3::X).unwrap();
+        assert!((t - 1.0).abs() < 1e-3, "got {t}");
     }
 }

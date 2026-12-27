@@ -41,6 +41,20 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
     live.objects = result.objects;
     live.selected_object = selected.and_then(|id| live.objects.iter().position(|o| o.id == id));
     live.next_id = live.next_id.max(result.next_id);
+    if selection_changed || result.region_labels != base.region_labels {
+        live.region_labels = result.region_labels;
+    } else {
+        live.region_labels.retain(|(oid, _), _| {
+            match (
+                base.objects.iter().find(|o| o.id == *oid),
+                live.objects.iter().find(|o| o.id == *oid),
+            ) {
+                (Some(before), Some(now)) => now.mesh.topology_hash() == before.mesh.topology_hash(),
+                (None, Some(_)) => true,
+                _ => false,
+            }
+        });
+    }
 
     // Revisions cannot be reviewed while a command runs, so the user has not changed them.
     live.revisions = result.revisions;
@@ -133,18 +147,31 @@ fn merge_comments(
             *now = comment;
             continue;
         }
-        // Both changed it: keep the user's version, with the command's replies, status and reattachment.
+        // Both changed it: keep the user's version, with the command's replies spliced before any
+        // concurrent user replies so chronological order and `awaits_agent()` remain accurate.
         let reattached = target_changed(&comment, before);
-        now.replies.extend(comment.replies.into_iter().skip(before.replies.len()));
+        let user_replied = now.replies.len() > before.replies.len();
+        let insert_at = before.replies.len().min(now.replies.len());
+        let added_replies: Vec<_> = comment.replies.into_iter().skip(before.replies.len()).collect();
+        now.replies.splice(insert_at..insert_at, added_replies);
         if comment.status != before.status || comment.resolved != before.resolved {
-            now.status = comment.status;
-            now.resolved = comment.resolved;
+            let premature_close = user_replied
+                && comment.resolved
+                && !before.resolved
+                && comment.status != crate::scene::CommentStatus::ReadyForReview;
+            if !premature_close {
+                now.status = comment.status;
+                now.resolved = comment.resolved;
+            }
         }
         if comment.agent_reply != before.agent_reply {
             now.agent_reply = comment.agent_reply;
         }
         if comment.draft != before.draft {
             now.draft = comment.draft;
+        }
+        if comment.at != before.at {
+            now.at = comment.at;
         }
         if reattached {
             now.is_general = comment.is_general;
@@ -274,6 +301,63 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_agent_was_given_counts_as_read() {
+        let mut app = window(scene());
+        for text in ["Make it taller", "Too dark", "Add a knob"] {
+            app.scene.add_general_comment(text);
+        }
+        app.scene.comments[2].draft = true;
+        let read = |app: &crate::ModelerApp| -> Vec<bool> {
+            app.scene.comments.iter().map(|c| app.ui_state.agent.has_read(c)).collect()
+        };
+        // The agent's own comment gets the number of the one the user writes meanwhile.
+        let commands = json!([
+            {"tool": "add_comment", "args": {"comment": "From the agent", "is_general": true}},
+            {"tool": "get_comments", "args": {}},
+        ]);
+        let done = run_while(&mut app, "batch", json!({ "commands": commands }), |app| {
+            app.scene.add_reply(2, "You", "Much too dark").unwrap();
+            app.scene.comments[2].draft = false;
+            app.scene.add_general_comment("And wider");
+        });
+        assert!(done.ok, "{}", done.message);
+        let given = done.data["results"][1]["data"].to_string();
+        assert!(given.contains("Too dark") && !given.contains("Much too dark") && !given.contains("And wider"));
+        assert_eq!(app.scene.comments.len(), 5);
+        assert_eq!(read(&app)[..4], [true, false, false, false]);
+
+        // What it reads in the window meanwhile is newer than what the running command was given.
+        let commands = json!({ "commands": [{"tool": "get_comments", "args": {}}] });
+        run_while(&mut app, "batch", commands, |app| {
+            app.scene.add_reply(1, "You", "Twice as tall").unwrap();
+            app.ui_state.agent.read_comments(&app.scene);
+        });
+        assert_eq!(read(&app), [true; 5]);
+    }
+
+    #[test]
+    fn comments_of_a_project_a_batch_opens_are_read_only_when_it_asks_for_them() {
+        let folder = std::env::temp_dir().join(format!("rust_modeler_batch_read_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let mut other = Scene::empty();
+        other.add_general_comment("Elsewhere");
+        project::save(std::path::Path::new(&path("other.spatial.json")), &other, &OrbitCamera::default()).unwrap();
+        let open = json!({"tool": "open_project", "args": {"path": path("other.spatial.json")}});
+        let get = json!({"tool": "get_comments", "args": {}});
+        for (commands, read) in [([&get, &open], false), ([&open, &get], true)] {
+            let mut app = window(scene());
+            app.scene.project_path = Some(path("mine.spatial.json"));
+            app.scene.add_general_comment("Here");
+            let done = run_in_window(&mut app, "batch", json!({ "commands": commands }));
+            assert!(done.ok, "{}", done.message);
+            assert_eq!(app.scene.comments[0].comment, "Elsewhere");
+            assert_eq!(app.ui_state.agent.has_read(&app.scene.comments[0]), read);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_batch_in_the_window_can_switch_projects() {
         let folder = std::env::temp_dir().join(format!("rust_modeler_batch_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -366,5 +450,42 @@ mod tests {
         result.active_comment_id = Some(cid);
         assert!(!super::merge(&mut live, &base, result));
         assert_eq!(live.active_comment_id, None);
+
+        // 5. Concurrent user reply stays AFTER the background agent's reply so `awaits_agent()` stays true,
+        //    and a concurrent resolve does not close over the user's new reply.
+        let mut base = scene();
+        let cid = base.add_general_comment("Check height").id;
+        let mut live = base.clone();
+        live.add_reply(cid, "You", "Actually make it 2m").unwrap();
+        let mut result = base.clone();
+        result.add_reply(cid, "Agent", "Raised to 1.5m").unwrap();
+        result.comments[0].resolved = true;
+        result.comments[0].status = CommentStatus::Accepted;
+        assert!(!super::merge(&mut live, &base, result));
+        let replies: Vec<(&str, &str)> = live.comments[0]
+            .replies
+            .iter()
+            .map(|r| (r.author.as_str(), r.text.as_str()))
+            .collect();
+        assert_eq!(replies, [("Agent", "Raised to 1.5m"), ("You", "Actually make it 2m")]);
+        assert!(live.comments[0].awaits_agent());
+        assert!(!live.comments[0].resolved);
+
+        // 6. Stale region labels are cleared when selection changes or part topology changes.
+        let mut base = scene();
+        let oid = base.objects[0].id;
+        base.region_labels.insert((oid, 5), "north wall".into());
+        let mut live = base.clone();
+        let mut result = base.clone();
+        result.clear_all_selections();
+        assert!(!super::merge(&mut live, &base, result));
+        assert!(live.region_labels.is_empty());
+
+        // Topology change without selection change also prunes stale labels for that part.
+        let mut live2 = base.clone();
+        let mut result2 = base.clone();
+        result2.objects[0].mesh.faces.pop();
+        assert!(!super::merge(&mut live2, &base, result2));
+        assert!(live2.region_labels.is_empty());
     }
 }

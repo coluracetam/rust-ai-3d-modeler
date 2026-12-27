@@ -42,17 +42,27 @@ pub fn expand_home(path: &str) -> String {
     }
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn absolute_path(path: &str) -> Result<String, String> {
     let expanded = expand_home(path);
-    let path = Path::new(&expanded);
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .join(path)
-    };
-    Ok(absolute.to_string_lossy().into_owned())
+    let absolute = std::path::absolute(Path::new(&expanded)).map_err(|e| e.to_string())?;
+    Ok(lexical_normalize(&absolute).to_string_lossy().into_owned())
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -64,7 +74,9 @@ pub fn backup_path(path: &Path) -> PathBuf {
 pub fn atomic_write(path: &Path, bytes: &[u8], backup: bool) -> Result<(), String> {
     write_atomically(path, bytes, |temp| {
         if backup && path.exists() {
-            fs::copy(path, backup_path(path))?;
+            let existing = fs::read(path)?;
+            let bak = backup_path(path);
+            write_atomically(&bak, &existing, |bak_temp| fs::rename(bak_temp, &bak))?;
         }
         fs::rename(temp, path)
     })
@@ -114,6 +126,56 @@ pub fn save(path: &Path, scene: &Scene, camera: &OrbitCamera) -> Result<(), Stri
     atomic_write(path, &data, true)
 }
 
+fn validate_camera(camera: &OrbitCamera) -> Result<(), String> {
+    if !camera.target.is_finite()
+        || !camera.distance.is_finite()
+        || camera.distance <= 0.0
+        || !camera.yaw.is_finite()
+        || !camera.pitch.is_finite()
+        || !camera.aspect.is_finite()
+        || camera.aspect <= 0.0
+        || !(0.01..3.13).contains(&camera.fov_y_radians)
+        || !camera.z_near.is_finite()
+        || !camera.z_far.is_finite()
+        || camera.z_near <= 0.0
+        || camera.z_far <= camera.z_near
+    {
+        return Err("Invalid project camera".into());
+    }
+    Ok(())
+}
+
+fn validate_scene_cameras(scene: &Scene) -> Result<(), String> {
+    if let Some(last) = &scene.last_camera {
+        validate_camera(last)?;
+    }
+    for view in &scene.saved_views {
+        validate_camera(&view.camera)?;
+    }
+    Ok(())
+}
+
+fn resolve_relative_paths(scene: &mut Scene, path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for revision in &mut scene.revisions {
+        for screenshot in &mut revision.screenshots {
+            if !screenshot.is_empty() && Path::new(screenshot).is_relative() {
+                *screenshot = parent.join(&*screenshot).to_string_lossy().into_owned();
+            }
+        }
+    }
+    for comment in &mut scene.comments {
+        for attachment in &mut comment.attachments {
+            if !attachment.is_empty() && Path::new(attachment).is_relative() {
+                *attachment = parent.join(&*attachment).to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
 pub fn load(path: &Path) -> Result<Project, String> {
     let data = fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     if let Ok(mut project) = serde_json::from_slice::<Project>(&data) {
@@ -121,44 +183,19 @@ pub fn load(path: &Path) -> Result<Project, String> {
             return Err("Unsupported project version".into());
         }
         project.scene.validate()?;
-        if !project.camera.target.is_finite()
-            || !project.camera.distance.is_finite()
-            || project.camera.distance <= 0.0
-            || !project.camera.yaw.is_finite()
-            || !project.camera.pitch.is_finite()
-            || !project.camera.aspect.is_finite()
-            || project.camera.aspect <= 0.0
-            || !(0.01..3.13).contains(&project.camera.fov_y_radians)
-            || !project.camera.z_near.is_finite()
-            || !project.camera.z_far.is_finite()
-            || project.camera.z_near <= 0.0
-            || project.camera.z_far <= project.camera.z_near
-        {
-            return Err("Invalid project camera".into());
-        }
+        validate_camera(&project.camera)?;
+        validate_scene_cameras(&project.scene)?;
         project.scene.preview_revision = None;
         // Shared project files may reference images relative to the project directory.
-        let parent = path.parent().unwrap_or(Path::new("."));
-        for revision in &mut project.scene.revisions {
-            for screenshot in &mut revision.screenshots {
-                if Path::new(screenshot).is_relative() {
-                    *screenshot = parent.join(&*screenshot).to_string_lossy().into_owned();
-                }
-            }
-        }
-        for comment in &mut project.scene.comments {
-            for attachment in &mut comment.attachments {
-                if Path::new(attachment).is_relative() {
-                    *attachment = parent.join(&*attachment).to_string_lossy().into_owned();
-                }
-            }
-        }
+        resolve_relative_paths(&mut project.scene, path);
         return Ok(project);
     }
     let mut scene: Scene =
         serde_json::from_slice(&data).map_err(|e| format!("Invalid project: {e}"))?;
     scene.validate()?;
+    validate_scene_cameras(&scene)?;
     scene.preview_revision = None;
+    resolve_relative_paths(&mut scene, path);
     let mut camera = scene.last_camera.clone().unwrap_or_default();
     if scene.last_camera.is_none() {
         crate::ui::frame_all(&scene, &mut camera);
@@ -278,11 +315,11 @@ pub struct ProjectInfo {
     pub managed: bool,
 }
 
-fn project_info(path: &Path, managed: bool) -> Option<ProjectInfo> {
+fn project_info(dir: &Path, path: &Path, managed: bool) -> Option<ProjectInfo> {
     let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
     let file = path.file_name()?.to_string_lossy();
     let name = file.strip_suffix(PROJECT_EXT).or(file.strip_suffix(".json")).unwrap_or(&file);
-    let thumbnail = thumbnail_path(path);
+    let thumbnail = thumbnail_path_in(dir, path);
     Some(ProjectInfo {
         name: name.to_string(),
         path: path.to_string_lossy().into_owned(),
@@ -295,6 +332,12 @@ fn project_info(path: &Path, managed: bool) -> Option<ProjectInfo> {
         thumbnail: thumbnail.exists().then(|| thumbnail.to_string_lossy().into_owned()),
         managed,
     })
+}
+
+fn is_managed_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(PROJECT_EXT) && !n.starts_with('.'))
 }
 
 fn recent_paths(dir: &Path) -> Vec<String> {
@@ -312,16 +355,12 @@ pub fn list_projects(dir: &Path) -> Vec<ProjectInfo> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(PROJECT_EXT) && !n.starts_with('.'))
-        })
-        .filter_map(|path| project_info(&path, true))
+        .filter(|path| is_managed_filename(path))
+        .filter_map(|path| project_info(dir, &path, true))
         .collect();
     for path in recent_paths(dir) {
         if !projects.iter().any(|p| same_project(&p.path, &path)) {
-            projects.extend(project_info(Path::new(&path), false));
+            projects.extend(project_info(dir, Path::new(&path), false));
         }
     }
     projects.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
@@ -330,11 +369,14 @@ pub fn list_projects(dir: &Path) -> Vec<ProjectInfo> {
 
 /// Keeps a project saved or opened outside the projects folder on the Projects screen.
 pub fn remember_recent(dir: &Path, path: &str) {
-    let canonical = fs::canonicalize(path).ok();
-    if Path::new(path).parent() == Some(dir)
-        || canonical.as_deref().and_then(Path::parent)
-            .is_some_and(|parent| fs::canonicalize(dir).is_ok_and(|dir| dir == parent))
-    {
+    let p = Path::new(path);
+    let canonical = fs::canonicalize(p).ok();
+    let in_dir = p.parent() == Some(dir)
+        || canonical
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|parent| fs::canonicalize(dir).is_ok_and(|dir| dir == parent));
+    if in_dir && is_managed_filename(p) {
         return;
     }
     let mut recent = recent_paths(dir);
@@ -365,6 +407,7 @@ pub fn create_project(
     scene: &Scene,
     camera: &OrbitCamera,
 ) -> Result<String, String> {
+    let name = clean_project_name(name)?;
     fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     let mut project = Project {
         format_version: 1,
@@ -372,7 +415,7 @@ pub fn create_project(
         camera: camera.clone(),
     };
     for number in 1u64.. {
-        let candidate = if number == 1 { name.to_string() } else { format!("{name} {number}") };
+        let candidate = if number == 1 { name.clone() } else { format!("{name} {number}") };
         let path = dir.join(format!("{candidate}{PROJECT_EXT}"));
         if path.symlink_metadata().is_ok() {
             continue;
@@ -381,7 +424,21 @@ pub fn create_project(
         project.scene.project_path = Some(text.clone());
         let bytes = serde_json::to_vec(&project).map_err(|e| e.to_string())?;
         // A hard link publishes the complete file and fails if another writer claimed the name.
-        match write_atomically(&path, &bytes, |temp| fs::hard_link(temp, &path)) {
+        // Fall back to `create_new` on filesystems (e.g. FAT32/exFAT/FUSE) without hard-link support.
+        let publish = write_atomically(&path, &bytes, |temp| match fs::hard_link(temp, &path) {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied) => {
+                let mut file = fs::File::create_new(&path)?;
+                let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if write_res.is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                write_res
+            }
+            Err(e) => Err(e),
+        });
+        match publish {
             Ok(()) => return Ok(text),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Could not save {}: {e}", path.display())),
@@ -401,22 +458,37 @@ pub fn suggested_path(title: &str) -> PathBuf {
         .expect("a free number")
 }
 
+fn stable_path_hash(path: &Path) -> u64 {
+    let normalized = fs::canonicalize(path)
+        .ok()
+        .or_else(|| std::path::absolute(path).ok().map(|p| lexical_normalize(&p)))
+        .unwrap_or_else(|| lexical_normalize(path));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.to_string_lossy().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn thumbnail_path_in(dir: &Path, project: &Path) -> PathBuf {
+    dir.join(".thumbnails").join(format!("{:016x}.png", stable_path_hash(project)))
+}
+
 /// Where a project's preview picture is kept (one folder for all projects, so files saved
 /// elsewhere do not get pictures dropped next to them).
 pub fn thumbnail_path(project: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    project.hash(&mut hasher);
-    projects_dir().join(".thumbnails").join(format!("{:016x}.png", hasher.finish()))
+    thumbnail_path_in(&projects_dir(), project)
 }
 
 /// Renders the project's preview from the current camera. Needs a GPU adapter; callers
 /// treat failure as "no picture".
 pub fn render_thumbnail(scene: &Scene, camera: &OrbitCamera, project: &Path) -> Result<(), String> {
+    let path = thumbnail_path(project);
     if scene.objects.iter().all(|o| !o.visible || o.mesh.faces.is_empty()) {
+        let _ = fs::remove_file(&path);
         return Err("Nothing to draw".into());
     }
-    let path = thumbnail_path(project);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -461,7 +533,7 @@ pub fn delete_project(dir: &Path, info: &ProjectInfo) -> Result<(), String> {
                 .map_err(|e| format!("Could not move {}: {e}", source.display()))?;
         }
     }
-    let _ = fs::remove_file(thumbnail_path(path));
+    let _ = fs::remove_file(thumbnail_path_in(dir, path));
     Ok(())
 }
 
@@ -683,11 +755,50 @@ mod tests {
         save(&path, &scene, &bad_cam).unwrap();
         assert!(load(&path).is_err());
 
-        // Legacy bare-Scene files clear preview_revision on load.
+        // Legacy bare-Scene files clear preview_revision, resolve relative attachments, and validate cameras.
         let mut legacy = Scene::empty();
         legacy.preview_revision = Some((1, true));
+        legacy.add_general_comment("Legacy ref");
+        legacy.comments[0].attachments = vec!["refs/old.png".into(), "".into()];
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        assert!(load(&path).unwrap().scene.preview_revision.is_none());
+        let loaded_legacy = load(&path).unwrap();
+        assert!(loaded_legacy.scene.preview_revision.is_none());
+        assert_eq!(
+            loaded_legacy.scene.comments[0].attachments[0],
+            dir.join("refs/old.png").to_string_lossy()
+        );
+        assert_eq!(loaded_legacy.scene.comments[0].attachments[1], "");
+
+        // Invalid saved_views or legacy last_camera are rejected.
+        legacy.last_camera = Some(OrbitCamera { distance: -1.0, ..OrbitCamera::default() });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(load(&path).is_err());
+        legacy.last_camera = None;
+        legacy.saved_views.push(crate::scene::SavedView {
+            name: "Broken".into(),
+            camera: OrbitCamera { fov_y_radians: 9.0, ..OrbitCamera::default() },
+        });
+        save(&path, &legacy, &OrbitCamera::default()).unwrap();
+        assert!(load(&path).is_err());
+
+        // create_project rejects path traversal directly, and thumbnail_path normalizes `..`.
+        assert!(create_project(&dir, "../escape", &Scene::empty(), &OrbitCamera::default()).is_err());
+        let dotted = dir.join("sub").join("..").join("shared.spatial.json");
+        assert_eq!(thumbnail_path_in(&dir, &path), thumbnail_path_in(&dir, &dotted));
+
+        // Plain .json files saved inside projects_dir are remembered in recent.json and listed.
+        let plain_json = dir.join("plain.json");
+        save(&plain_json, &Scene::empty(), &OrbitCamera::default()).unwrap();
+        remember_recent(&dir, &plain_json.to_string_lossy());
+        assert!(list_projects(&dir).iter().any(|p| p.name == "plain"));
+
+        // Rendering a thumbnail for an empty scene removes any stale thumbnail.
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
+        let stale = thumbnail_path(&path);
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"stale").unwrap();
+        assert!(render_thumbnail(&Scene::empty(), &OrbitCamera::default(), &path).is_err());
+        assert!(!stale.exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }

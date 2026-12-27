@@ -156,6 +156,8 @@ pub fn extrude_profile(
     let mut mesh = Mesh::new(positions, faces);
     if cap {
         orient_outward(&mut mesh);
+    } else if polygon_area(&outline) * height > 0.0 {
+        flip_faces(&mut mesh);
     }
     if top_scale.abs() < 1e-6 {
         // It ends in a point, where the cap and one side of every face are empty.
@@ -724,16 +726,22 @@ pub fn scatter_transforms(
         if face.len() < 3 || (!faces.is_empty() && !faces.contains(&fi)) {
             continue;
         }
-        let n = normal_mat
+        let face_n = normal_mat
             .transform_vector3(surface.face_normal(fi))
             .normalize_or_zero();
-        if opts.min_normal_y.is_some_and(|m| n.y < m) {
-            continue;
-        }
         for corners in surface.face_triangles(face) {
             let [p0, p1, p2] = corners.map(|c| model.transform_point3(surface.positions[face[c]]));
-            let area = (p1 - p0).cross(p2 - p0).length() * 0.5;
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area = cross.length() * 0.5;
             if area > 1e-10 {
+                let n = if face_n.length_squared() > 0.5 {
+                    face_n
+                } else {
+                    cross.normalize_or(Vec3::Y)
+                };
+                if opts.min_normal_y.is_some_and(|m| n.y < m) {
+                    continue;
+                }
                 total += area;
                 cumulative.push(total);
                 tris.push(([p0, p1, p2], n));
@@ -755,7 +763,7 @@ pub fn scatter_transforms(
             v = 1.0 - v;
         }
         let point = a + (b - a) * u + (c - a) * v + n * opts.offset;
-        let align = if opts.align_to_normal {
+        let align = if opts.align_to_normal && n.length_squared() > 0.5 {
             Quat::from_rotation_arc(Vec3::Y, n)
         } else {
             Quat::IDENTITY
@@ -1176,5 +1184,59 @@ mod decimate_tests {
         paint_faces(&mut two_colors, &HashSet::from([3, 4, 5]), [0.0, 0.0, 1.0], 1.0);
         weld(&mut two_colors, 1e-4);
         assert!(two_colors.colors.iter().any(|c| c[0] > 0.1 && c[2] > 0.1), "expected blended corner colors");
+    }
+
+    #[test]
+    fn open_extrude_faces_outward_like_capped_extrude() {
+        let ccw = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)];
+        let cw = [Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0)];
+        for (outline, height) in [(&ccw[..], 1.0), (&ccw[..], -1.0), (&cw[..], 1.0), (&cw[..], -1.0)] {
+            let open = extrude_profile(outline, height, 1.0, 0.0, 1, false, [1.0; 3]).unwrap();
+            let capped = extrude_profile(outline, height, 1.0, 0.0, 1, true, [1.0; 3]).unwrap();
+            let center = Vec3::new(0.5, height * 0.5, 0.5);
+            for fi in 0..open.faces.len() {
+                let outward = (open.face_center(fi) - center).normalize();
+                assert!(
+                    open.face_normal(fi).dot(outward) > 0.99,
+                    "open extrude face {fi} points inward for height={height}: normal={:?}",
+                    open.face_normal(fi)
+                );
+                assert!(
+                    open.face_normal(fi).distance(capped.face_normal(fi)) < 1e-5,
+                    "open and capped extrude normals disagree on face {fi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_handles_collinear_first_vertices_without_panic() {
+        // Quad whose first three vertices are collinear; area > 0 along -Y.
+        let surface = Mesh::new(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            vec![vec![0, 1, 2, 3]],
+        );
+        assert!((surface.face_normal(0) - Vec3::NEG_Y).length() < 1e-5);
+        let opts = ScatterOptions {
+            count: 8,
+            seed: 42,
+            align_to_normal: true,
+            random_yaw: false,
+            scale_min: 1.0,
+            scale_max: 1.0,
+            offset: 0.0,
+            min_normal_y: None,
+        };
+        let transforms = scatter_transforms(&surface, Mat4::IDENTITY, &HashSet::new(), &opts);
+        assert_eq!(transforms.len(), 8);
+        for m in transforms {
+            let (scale, rot, _) = m.to_scale_rotation_translation();
+            assert!((scale.x - 1.0).abs() < 1e-4 && rot.is_normalized());
+        }
     }
 }

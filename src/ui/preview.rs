@@ -174,7 +174,10 @@ impl Studio {
     }
 
     pub fn save(&mut self, path: &std::path::Path) {
-        let (w, h) = ((self.size.x * self.scale) as u32, (self.size.y * self.scale) as u32);
+        let (w, h) = (
+            (self.size.x * self.scale).round() as u32,
+            (self.size.y * self.scale).round() as u32,
+        );
         let r = self.state.viewport_rect;
         self.camera.aspect = r.width() / r.height().max(1.0);
         self.frame(Vec::new());
