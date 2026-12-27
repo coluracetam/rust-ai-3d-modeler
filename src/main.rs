@@ -137,7 +137,7 @@ impl BackgroundOperation {
         ui_state.busy_operation = Some(ui::BusyOperation {
             name: tool.replace('_', " "),
             started,
-            can_cancel: !ipc::is_export(&tool),
+            can_cancel: !ipc::writes_external_files(&tool),
         });
         let before_library_open = state.library.open;
         let before_request_changes = state.request_changes_for;
@@ -290,9 +290,13 @@ impl ModelerApp {
 
 impl ModelerApp {
     fn cancel_operation(&mut self) -> IpcResponse {
-        // An export writes files from the worker. Dropping its reply cannot undo those writes.
-        if self.background.as_ref().is_some_and(|op| ipc::is_export(&op.tool)) {
-            return IpcResponse::error("Wait for the export to finish");
+        // Operations that write external files on disk cannot be undone by dropping their reply.
+        if self
+            .background
+            .as_ref()
+            .is_some_and(|op| ipc::writes_external_files(&op.tool))
+        {
+            return IpcResponse::error("Wait for the file operation to finish");
         }
         if let Some(operation) = self.background.take() {
             if let Some(call) = operation.call {
@@ -1679,7 +1683,11 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 }
                 for request in std::mem::take(&mut self.ui_state.actions) {
                     if request.tool == "cancel_operation" {
-                        if self.background.as_ref().is_some_and(|op| !ipc::is_export(&op.tool)) {
+                        if self
+                            .background
+                            .as_ref()
+                            .is_some_and(|op| !ipc::writes_external_files(&op.tool))
+                        {
                             let operation = self.background.take().unwrap();
                             if let Some(call) = operation.call {
                                 self.ui_state.agent.end(call, false, "Cancelled by you");
