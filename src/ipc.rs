@@ -167,23 +167,25 @@ pub fn summarize_scene(
     let unresolved_comments: Vec<Value> = scene
         .comments
         .iter()
-        .filter(|c| !c.resolved)
+        .filter(|c| !c.resolved && !c.draft)
         .map(|c| {
+            let targets = scene.resolved_targets(c);
+            let anchor = scene.current_comment_anchor(c);
             json!({
                 "id": c.id,
                 "is_general": c.is_general || (c.object_id == 0 && c.volume.is_none()),
                 "object_id": c.object_id,
                 "object_name": c.object_name,
                 "comment": c.comment,
-                "world_anchor": c.world_anchor.to_array(),
+                "world_anchor": anchor.to_array(),
                 "local_anchor": c.local_anchor.to_array(),
                 "surface_normal": c.surface_normal.to_array(),
                 "selection_radius": c.selection_radius,
                 "selected_faces_count": c.selected_faces.len(),
                 "local_bounds_min": c.local_bounds_min.to_array(),
                 "local_bounds_max": c.local_bounds_max.to_array(),
-                "targets_count": c.targets.len().max(if c.is_general { 0 } else { 1 }),
-                "targets": c.targets,
+                "targets_count": targets.len().max(if c.is_general || c.volume.is_some() { 0 } else { 1 }),
+                "targets": targets,
                 "resolved": c.resolved,
                 "agent_reply": c.agent_reply,
             })
@@ -269,6 +271,7 @@ pub fn is_geometry_tool(tool: &str) -> bool {
             | "add_primitive"
             | "transform_object"
             | "set_material"
+            | "texture_and_bake"
             | "duplicate_object"
             | "delete_object"
             | "edit_mesh"
@@ -1151,7 +1154,7 @@ fn dispatch(
                     args.get("segments").and_then(|v| v.as_u64()).unwrap_or(32) as usize,
                     args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(360.0) as f32,
                     cap,
-                    color,
+                    [1.0; 3],
                 )
             } else {
                 let path: Vec<Vec3> = args["path"]
@@ -1173,7 +1176,7 @@ fn dispatch(
                     cap,
                     args.get("twist_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                     args.get("end_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
-                    color,
+                    [1.0; 3],
                 )
             };
             let mesh = match result {
@@ -1646,7 +1649,9 @@ fn dispatch(
                 }
                 other => match crate::agent_tools::edit_mesh_op(other, &mut obj.mesh, args) {
                     Some(Ok(detail)) => {
-                        obj.voxel_grid = None;
+                        if !matches!(other, "invert_selection" | "grow_selection" | "shrink_selection") {
+                            obj.voxel_grid = None;
+                        }
                         op_detail = detail;
                     }
                     Some(Err(e)) => return IpcResponse::error(e),
@@ -2054,8 +2059,14 @@ fn dispatch(
                 ));
             }
             // Chosen parts, or everything visible.
-            let chosen = ["all", "object_ids", "names", "group"].iter().any(|k| !args[*k].is_null())
+            let has_subset = ["object_ids", "names", "group"].iter().any(|k| !args[*k].is_null())
                 || args["selection"].as_bool().unwrap_or(false);
+            if args["all"].as_bool() == Some(false) && !has_subset {
+                return IpcResponse::error(
+                    "Set selection: true or pass object_ids, names or group when all is false",
+                );
+            }
+            let chosen = args["all"].as_bool() == Some(true) || has_subset;
             let indices = if chosen {
                 match crate::library::parts_from_args(scene, args) {
                     Ok(indices) => indices,
@@ -2417,7 +2428,11 @@ fn dispatch(
             let open = scene
                 .comments
                 .iter()
-                .filter(|c| !c.draft && !c.resolved && c.status == crate::scene::CommentStatus::Open)
+                .filter(|c| {
+                    !c.draft
+                        && !c.resolved
+                        && (c.status == crate::scene::CommentStatus::Open || c.awaits_agent())
+                })
                 .count();
             IpcResponse::success(
                 "Feedback state",
