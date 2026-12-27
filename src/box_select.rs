@@ -137,6 +137,25 @@ fn edge(a: Vec3, b: Vec3, c: Vec3) -> f32 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
+/// Clip a world-space polygon against the section plane `n.dot(p) + d >= 0`.
+fn clip_world_plane(poly: &[Vec3], n: Vec3, d: f32) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let da = n.dot(a) + d;
+        let db = n.dot(b) + d;
+        if da >= 0.0 {
+            out.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            out.push(a + (b - a) * t);
+        }
+    }
+    out
+}
+
 /// Clip a clip-space polygon against the near plane (z >= 0 in wgpu's depth range).
 fn clip_near(poly: &[Vec4]) -> Vec<Vec4> {
     let mut out = Vec::with_capacity(poly.len() + 2);
@@ -205,19 +224,63 @@ pub fn faces_in_rect(
             .iter()
             .map(|p| mvp * p.extend(1.0))
             .collect();
+        let world: Vec<Vec3> = if plane.is_some() {
+            obj.mesh
+                .positions
+                .iter()
+                .map(|&p| model.transform_point3(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let world_dist: Vec<f32> = if let Some((n, d)) = plane {
+            world.iter().map(|&p| n.dot(p) + d).collect()
+        } else {
+            Vec::new()
+        };
         for (fi, face) in obj.mesh.faces.iter().enumerate() {
             if face.len() < 3 || face.iter().any(|&v| v >= clip.len()) {
                 continue;
             }
-            if let Some((n, d)) = plane {
-                let centre = model.transform_point3(obj.mesh.face_center(fi));
-                if n.dot(centre) + d < 0.0 {
+            let start = obj.mesh.bent_fan_start(face).unwrap_or(0);
+            let mut centre_clip = mvp * obj.mesh.face_center(fi).extend(1.0);
+            let poly = if let Some((n, d)) = plane {
+                let mut any_in = false;
+                let mut any_out = false;
+                for &v in face {
+                    if world_dist[v] >= 0.0 {
+                        any_in = true;
+                    } else {
+                        any_out = true;
+                    }
+                }
+                if !any_in {
                     continue;
                 }
-            }
-            let start = obj.mesh.bent_fan_start(face).unwrap_or(0);
-            let corners = face.iter().cycle().skip(start).take(face.len());
-            let poly = clip_near(&corners.map(|&v| clip[v]).collect::<Vec<_>>());
+                if !any_out {
+                    let corners = face.iter().cycle().skip(start).take(face.len());
+                    clip_near(&corners.map(|&v| clip[v]).collect::<Vec<_>>())
+                } else {
+                    let corners: Vec<Vec3> = face
+                        .iter()
+                        .cycle()
+                        .skip(start)
+                        .take(face.len())
+                        .map(|&v| world[v])
+                        .collect();
+                    let kept = clip_world_plane(&corners, n, d);
+                    if kept.len() < 3 {
+                        continue;
+                    }
+                    let centre_world = kept.iter().copied().sum::<Vec3>() / kept.len() as f32;
+                    centre_clip = view_proj * centre_world.extend(1.0);
+                    let kept_clip: Vec<Vec4> = kept.iter().map(|&p| view_proj * p.extend(1.0)).collect();
+                    clip_near(&kept_clip)
+                }
+            } else {
+                let corners = face.iter().cycle().skip(start).take(face.len());
+                clip_near(&corners.map(|&v| clip[v]).collect::<Vec<_>>())
+            };
             if poly.len() < 3 {
                 continue;
             }
@@ -239,7 +302,6 @@ pub fn faces_in_rect(
             if through && covered {
                 hits.entry(oi).or_default().insert(fi);
             }
-            let centre_clip = mvp * obj.mesh.face_center(fi).extend(1.0);
             if centre_clip.z >= 0.0 && centre_clip.w > 0.0 {
                 let c = to_screen(centre_clip, viewport);
                 if c.x >= min.x && c.x <= max.x && c.y >= min.y && c.y <= max.y && c.z <= 1.0 {
@@ -504,5 +566,64 @@ mod tests {
         camera.look_from(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -5.0));
         let hits = faces_in_rect(&scene, &camera, VP, Vec2::new(0.0, 600.0), VP, false);
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn section_plane_clips_straddling_faces_instead_of_occluding_interior() {
+        // Outer wall spanning x in [-2, 2], z in [-2, 2] with an interior prop at x = -1.
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Outer", Mesh::cube(4.0), [0.8; 3]);
+        let inner = scene.add_mesh_object("Inner", Mesh::cube(0.8), [0.2, 0.7, 0.9]);
+        scene.objects[inner].transform.translation = Vec3::new(-1.0, 0.0, 0.0);
+
+        // Keep x >= -0.4? No, keep x <= -0.4 cuts away right; let's keep x >= -0.4? Wait:
+        // Put inner at x = -1.2 and cut away x < -0.5 on the front wall? No, if we cut away
+        // x < -0.5, inner at x = -1.2 would also be cut away!
+        // Instead cut away z > 0.5 (keep z <= 0.5): the front face at z = +2 is cut away,
+        // while the top/side faces straddle z = 0.5 with centres at z = 0 (kept side).
+        // Look from (+X, +Y, +Z) down into the exposed front half, or look along -X with
+        // section plane x >= -0.5 and inner cube at x = +0.5 behind the straddling +Z wall:
+        // Wait — simplest exact repro:
+        // Outer front wall lies in z = +2, spanning x in [-2, 2] (centre at x = 0, kept by x >= -0.5).
+        // Cut away x < -0.5 (keep x >= -0.5): the x in [-2, -0.5) half of the outer front wall is
+        // invisible, exposing anything behind it in x in [-2, -0.5), while the outer wall's centre
+        // at x = 0 stays on the kept side!
+        // Put a second visible object strictly behind the cut-away half? Wait: anything in x < -0.5
+        // is also cut by x >= -0.5! Instead look obliquely from the left (-X, +Z) toward the right:
+        // a ray from (-3, 0, 5) to (+0.5, 0, 0) passes through the cut-away half of the outer front
+        // wall at (x ≈ -1.2, z = +2) before hitting the kept Inner cube at (+0.5, 0, 0)!
+        scene.objects[inner].transform.translation = Vec3::new(0.5, 0.0, 0.0);
+        scene.clip_plane = Some([1.0, 0.0, 0.0, 0.5]); // keep x >= -0.5
+        let mut camera = OrbitCamera::default();
+        camera.aspect = VP.x / VP.y;
+        camera.look_from(Vec3::new(-3.0, 0.0, 5.0), Vec3::new(0.5, 0.0, 0.0));
+
+        let project = |cam: &OrbitCamera, pt: Vec3| {
+            to_screen(cam.view_proj_matrix() * pt.extend(1.0), VP).truncate()
+        };
+
+        // Project Inner's centre onto screen: ray passes through Outer's cut-away front wall (x < -0.5)
+        // whose face centre is at x = 0 (kept side). Clipping must let Inner be picked!
+        let p = project(&camera, Vec3::new(0.5, 0.0, 0.0));
+        let d = Vec2::splat(6.0);
+        let hits = faces_in_rect(&scene, &camera, VP, p - d, p + d, false);
+        assert!(
+            hits.contains_key(&inner),
+            "invisible cut-away half of straddling Outer wall occluded kept Inner prop: {hits:?}"
+        );
+
+        // Conversely, a face whose centre is on the clipped side (x = -1.0 < -0.5) but reaches
+        // into the kept side (x up to +0.5) must still be selectable on its visible kept portion.
+        let mut s2 = Scene::empty();
+        let slab = s2.add_mesh_object("Slab", Mesh::cube(3.0), [0.8; 3]);
+        s2.objects[slab].transform.translation = Vec3::new(-1.0, 0.0, 0.0); // x in [-2.5, +0.5], centre -1.0
+        s2.clip_plane = Some([1.0, 0.0, 0.0, 0.5]); // keep x >= -0.5 (visible strip x in [-0.5, +0.5])
+        let cam2 = front_camera();
+        let p2 = project(&cam2, Vec3::new(0.0, 0.0, 1.5));
+        let hits2 = faces_in_rect(&s2, &cam2, VP, p2 - d, p2 + d, false);
+        assert!(
+            hits2.contains_key(&slab),
+            "visible kept portion of face with clipped centre must be selectable"
+        );
     }
 }
