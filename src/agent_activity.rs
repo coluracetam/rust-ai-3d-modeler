@@ -222,6 +222,15 @@ impl AgentActivity {
         self.read = scene.comments.iter().filter(|c| !c.draft).map(|c| (c.id, version(c))).collect();
     }
 
+    /// Takes over what an agent was given by a command that ran on a copy of the scene, in the
+    /// version it got it. `same` says whether a number still stands for the same comment here.
+    pub fn read_in_background(&mut self, copy: &AgentActivity, same: impl Fn(u64) -> bool) {
+        for (&id, &version) in copy.read.iter().filter(|(id, _)| same(**id)) {
+            let read = self.read.entry(id).or_insert(version);
+            *read = version.max(*read);
+        }
+    }
+
     /// Whether the agent has read this comment as it is now, with the last reply.
     pub fn has_read(&self, c: &SpatialComment) -> bool {
         self.read.get(&c.id) == Some(&version(c))

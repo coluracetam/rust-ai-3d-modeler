@@ -97,7 +97,8 @@ struct BackgroundResult {
     after: Workspace,
     history: UndoHistory,
     library_opened: bool,
-    read_comments: bool,
+    /// Knows which comments the command gave to the agent.
+    agent: agent_activity::AgentActivity,
     cleared_request_changes: bool,
     speaks: bool,
 }
@@ -153,7 +154,6 @@ impl BackgroundOperation {
         let speaks = subcommands.iter().any(|(t, a)| {
             t == "finish_revision" || (t == "update_comment" && a["reply"].is_string())
         });
-        let read_comments = subcommands.iter().any(|(t, _)| t == "get_comments");
         std::thread::spawn(move || {
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_ipc_command(
@@ -178,7 +178,7 @@ impl BackgroundOperation {
                 after,
                 history,
                 library_opened,
-                read_comments,
+                agent: state.agent,
                 cleared_request_changes,
                 speaks,
             });
@@ -318,10 +318,16 @@ impl ModelerApp {
     fn finish_background_result(&mut self, operation: BackgroundOperation, result: BackgroundResult) {
         self.ui_state.busy_operation = None;
         let scene_changed = result.response.ok && !ipc::is_read_only(&operation.tool);
+        // Comments the user wrote while the command ran. The agent has not seen them, and one it
+        // added itself may have got the same number.
+        let known = &operation.before.scene.comments;
+        let mut written: Vec<u64> =
+            self.scene.comments.iter().map(|c| c.id).filter(|id| !known.iter().any(|c| c.id == *id)).collect();
         if scene_changed {
             let (before, after) = (&operation.before, result.after);
             let switched = live_merge::merge(&mut self.scene, &before.scene, after.scene);
             if switched {
+                written.clear();
                 ipc::reset_project_ui(&mut self.ui_state);
             }
             if switched || after.camera != before.camera {
@@ -354,9 +360,7 @@ impl ModelerApp {
                 self.ui_state.library.open = true;
                 self.ui_state.library.scanned = None;
             }
-            if result.read_comments {
-                self.ui_state.agent.read_comments(&self.scene);
-            }
+            self.ui_state.agent.read_in_background(&result.agent, |id| !written.contains(&id));
             if result.cleared_request_changes {
                 self.ui_state.request_changes_for = None;
                 self.ui_state.request_notes.clear();

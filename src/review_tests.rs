@@ -481,7 +481,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
             after: workspace(&changed),
             history: UndoHistory::default(),
             library_opened: false,
-            read_comments: false,
+            agent: Default::default(),
             cleared_request_changes: false,
             speaks: false,
         })
@@ -541,7 +541,7 @@ fn background_export_keeps_inspection_changes() {
         after: workspace(&snapshot),
         history: UndoHistory::default(),
         library_opened: false,
-        read_comments: false,
+        agent: Default::default(),
         cleared_request_changes: false,
         speaks: false,
     }).unwrap();
