@@ -133,7 +133,7 @@ fn evaluate_procedural_pattern(
     base_col: vec3<f32>,
     sec_col: vec3<f32>,
     local_pos: vec3<f32>,
-    world_norm: vec3<f32>,
+    local_norm: vec3<f32>,
     scale: f32
 ) -> vec3<f32> {
     if (pattern_id <= 0) {
@@ -141,7 +141,7 @@ fn evaluate_procedural_pattern(
     }
 
     let p = local_pos * max(scale, 0.1);
-    let uv = triplanar_uv(p, world_norm);
+    let uv = triplanar_uv(p, local_norm);
 
     // 1: Checkerboard Tiles
     if (pattern_id == 1) {
@@ -245,6 +245,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let N = normalize(in.world_normal);
+    let local_n = normalize(in.local_normal);
     let V = normalize(global.camera_pos.xyz - in.world_pos);
     let pattern_id = i32(round(object.params.w));
     var surface_color = evaluate_procedural_pattern(
@@ -252,12 +253,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         in.color,
         object.tex_params.xyz,
         in.local_pos,
-        N,
+        local_n,
         object.tex_params.w
     );
     // Image layers, lowest first. Must match TextureLayer::sample in texture.rs.
     let layer_count = i32(object.layer_info.x);
-    let local_n = normalize(in.local_normal);
     let texel_size = vec2<f32>(1.0) / vec2<f32>(textureDimensions(layer_atlas));
     for (var i = 0; i < layer_count; i = i + 1) {
         let layer = object.layers[i];
