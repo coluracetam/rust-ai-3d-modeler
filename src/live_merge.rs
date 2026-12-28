@@ -383,10 +383,8 @@ mod tests {
         assert_eq!(names, ["Other part", "Added"]);
         assert_eq!((app.ui_state.comment_draft.as_str(), app.camera.aspect), ("", 2.0));
 
-        // Undo in a later command goes back to the first project.
-        for _ in 0..2 {
-            assert!(run_in_window(&mut app, "batch", json!({"commands": [{"tool": "undo"}]})).ok);
-        }
+        // The batch was one step: undo in a later command goes back to the first project.
+        assert!(run_in_window(&mut app, "batch", json!({"commands": [{"tool": "undo"}]})).ok);
         assert_eq!(app.scene.project_path, Some(path("mine.spatial.json")));
         assert_eq!(app.scene.objects[0].name, "Review part");
         std::fs::remove_dir_all(&folder).unwrap();

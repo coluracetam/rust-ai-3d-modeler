@@ -408,6 +408,9 @@ pub fn execute_ipc_command(
                 *show_wireframe = wf;
                 *show_grid = gr;
             }
+        } else if req.tool == "batch" {
+            let done = response.data["results"].as_array().into_iter().flatten().filter(|r| r["ok"] == true).count();
+            history.join_since(history_before, format!("Batch of {done} commands"), &scene_before);
         }
     }
     if !is_read_only(&req.tool) {
