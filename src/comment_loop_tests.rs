@@ -113,70 +113,6 @@ fn the_agent_hears_every_answer_and_verdict() {
     assert_eq!(e.scene.feedback_batch, seen);
 }
 
-#[test]
-fn a_draft_stays_private_when_the_user_adds_to_it() {
-    let (mut e, ids, seen) = with_comments(&["Taller"]);
-    e.scene.comments[0].draft = true;
-    ok(&mut e, "update_comment", json!({"comment_id": ids[0], "reply": "Or wider", "author": "You"}));
-    assert_eq!(e.scene.feedback_batch, seen);
-}
-
-#[test]
-fn one_revision_answers_several_comments() {
-    use CommentStatus::*;
-    let (mut e, ids, _) = with_comments(&["Taller", "Warmer", "Rounder", "Later"]);
-    let bad = e.call("begin_revision", json!({"label": "All", "comment_ids": [ids[0], 99]}));
-    assert!(!bad.ok && bad.message.contains("#99"), "{}", bad.message);
-    assert_eq!(statuses(&e.scene), [Open; 4], "a refused call must not touch the others");
-
-    let id = ok(&mut e, "begin_revision", json!({"label": "All", "comment_ids": [ids[0], ids[1], ids[1]]}))["revision_id"].clone();
-    assert_eq!(statuses(&e.scene), [InProgress, InProgress, Open, Open]);
-    e.scene.objects[0].transform.scale.y = 2.0;
-    let replies = json!([{"comment_id": ids[1], "text": "Now oak"}, {"comment_id": ids[2], "text": "Came along"}]);
-    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Taller and oak", "replies": replies}));
-    assert_eq!(statuses(&e.scene), [ReadyForReview, ReadyForReview, ReadyForReview, Open]);
-    let said: Vec<_> = e.scene.comments.iter().map(|c| c.replies.last().map(|r| r.text.as_str())).collect();
-    assert_eq!(said, [Some("Taller and oak"), Some("Now oak"), Some("Came along"), None]);
-    assert_eq!(ok(&mut e, "get_revisions", json!({}))["revisions"][0]["comment_ids"], json!(ids[..3]));
-    for tool in ["delete_comment", "resolve_comment"] {
-        assert!(!e.call(tool, json!({"comment_id": ids[2]})).ok, "{tool} on a comment under review");
-    }
-
-    // The notes reach every thread, and the threads read in the order things were said.
-    ok(&mut e, "request_changes", json!({"revision_id": id, "notes": "Too tall"}));
-    assert_eq!(statuses(&e.scene), [Open; 4]);
-    for c in &e.scene.comments[..3] {
-        assert!(c.replies.len() == 2 && c.replies[1].by_user() && c.replies[1].text == "Too tall");
-    }
-
-    // Accepting closes them together, and undo and redo follow.
-    let id = ok(&mut e, "begin_revision", json!({"label": "Second try", "comment_ids": ids[..3]}))["revision_id"].clone();
-    e.scene.objects[0].transform.scale.y = 1.5;
-    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Half as much"}));
-    ok(&mut e, "accept_revision", json!({"revision_id": id}));
-    assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
-    ok(&mut e, "undo", json!({}));
-    assert_eq!(statuses(&e.scene), [Open; 4]);
-    ok(&mut e, "redo", json!({}));
-    assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
-}
-
-#[test]
-fn projects_from_before_still_open() {
-    let (mut e, ids, _) = with_comments(&["Taller"]);
-    let id = ok(&mut e, "begin_revision", json!({"label": "Taller", "comment_id": ids[0]}))["revision_id"].clone();
-    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Done"}));
-    let mut old = serde_json::to_value(&e.scene).unwrap();
-    old["revisions"][0].as_object_mut().unwrap().remove("at");
-    let comment = old["comments"][0].as_object_mut().unwrap();
-    comment.remove("at");
-    comment["replies"][0].as_object_mut().unwrap().remove("at");
-    assert!(old["revisions"][0].get("also_answers").is_none(), "only written when it is needed");
-    let mut scene: Scene = serde_json::from_value(old).unwrap();
-    scene.validate().unwrap();
-    assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
-}
-
 /// The place the user clicked, as the window keeps it for the next comment.
 fn click(e: &mut Editor, part: usize, local: glam::Vec3) {
     let o = &e.scene.objects[part];
@@ -248,4 +184,68 @@ fn a_background_command_moves_the_clicked_place_too() {
     assert!(!crate::live_merge::merge(&mut live.scene, &base, worker.scene));
     let (_, world, _, normal) = live.scene.pending_anchor.unwrap();
     assert!(world.distance(Vec3::new(0.0, 4.0, 0.0)) < 1e-5 && normal.distance(Vec3::Y) < 1e-5, "{world} {normal}");
+}
+
+#[test]
+fn a_draft_stays_private_when_the_user_adds_to_it() {
+    let (mut e, ids, seen) = with_comments(&["Taller"]);
+    e.scene.comments[0].draft = true;
+    ok(&mut e, "update_comment", json!({"comment_id": ids[0], "reply": "Or wider", "author": "You"}));
+    assert_eq!(e.scene.feedback_batch, seen);
+}
+
+#[test]
+fn one_revision_answers_several_comments() {
+    use CommentStatus::*;
+    let (mut e, ids, _) = with_comments(&["Taller", "Warmer", "Rounder", "Later"]);
+    let bad = e.call("begin_revision", json!({"label": "All", "comment_ids": [ids[0], 99]}));
+    assert!(!bad.ok && bad.message.contains("#99"), "{}", bad.message);
+    assert_eq!(statuses(&e.scene), [Open; 4], "a refused call must not touch the others");
+
+    let id = ok(&mut e, "begin_revision", json!({"label": "All", "comment_ids": [ids[0], ids[1], ids[1]]}))["revision_id"].clone();
+    assert_eq!(statuses(&e.scene), [InProgress, InProgress, Open, Open]);
+    e.scene.objects[0].transform.scale.y = 2.0;
+    let replies = json!([{"comment_id": ids[1], "text": "Now oak"}, {"comment_id": ids[2], "text": "Came along"}]);
+    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Taller and oak", "replies": replies}));
+    assert_eq!(statuses(&e.scene), [ReadyForReview, ReadyForReview, ReadyForReview, Open]);
+    let said: Vec<_> = e.scene.comments.iter().map(|c| c.replies.last().map(|r| r.text.as_str())).collect();
+    assert_eq!(said, [Some("Taller and oak"), Some("Now oak"), Some("Came along"), None]);
+    assert_eq!(ok(&mut e, "get_revisions", json!({}))["revisions"][0]["comment_ids"], json!(ids[..3]));
+    for tool in ["delete_comment", "resolve_comment"] {
+        assert!(!e.call(tool, json!({"comment_id": ids[2]})).ok, "{tool} on a comment under review");
+    }
+
+    // The notes reach every thread, and the threads read in the order things were said.
+    ok(&mut e, "request_changes", json!({"revision_id": id, "notes": "Too tall"}));
+    assert_eq!(statuses(&e.scene), [Open; 4]);
+    for c in &e.scene.comments[..3] {
+        assert!(c.replies.len() == 2 && c.replies[1].by_user() && c.replies[1].text == "Too tall");
+    }
+
+    // Accepting closes them together, and undo and redo follow.
+    let id = ok(&mut e, "begin_revision", json!({"label": "Second try", "comment_ids": ids[..3]}))["revision_id"].clone();
+    e.scene.objects[0].transform.scale.y = 1.5;
+    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Half as much"}));
+    ok(&mut e, "accept_revision", json!({"revision_id": id}));
+    assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
+    ok(&mut e, "undo", json!({}));
+    assert_eq!(statuses(&e.scene), [Open; 4]);
+    ok(&mut e, "redo", json!({}));
+    assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
+}
+
+#[test]
+fn projects_from_before_still_open() {
+    let (mut e, ids, _) = with_comments(&["Taller"]);
+    let id = ok(&mut e, "begin_revision", json!({"label": "Taller", "comment_id": ids[0]}))["revision_id"].clone();
+    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Done"}));
+    let mut old = serde_json::to_value(&e.scene).unwrap();
+    old["revisions"][0].as_object_mut().unwrap().remove("at");
+    let comment = old["comments"][0].as_object_mut().unwrap();
+    comment.remove("at");
+    comment["replies"][0].as_object_mut().unwrap().remove("at");
+    assert!(old["revisions"][0].get("also_answers").is_none(), "only written when it is needed");
+    let mut scene: Scene = serde_json::from_value(old).unwrap();
+    scene.validate().unwrap();
+    assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
 }

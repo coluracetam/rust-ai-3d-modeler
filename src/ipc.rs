@@ -393,6 +393,9 @@ pub fn execute_ipc_command(
         ))
     });
     if let Some((scene_before, history_before)) = before {
+        // A command that set the anchor itself has put it in the right place already.
+        let kept = scene.pending_anchor == scene_before.pending_anchor;
+        scene.carry_anchor(if kept { &scene_before.objects } else { &[] });
         if response.ok
             && undone_on_error
             && let Err(e) = check_changed_parts(scene, &scene_before)
@@ -408,10 +411,6 @@ pub fn execute_ipc_command(
                 *show_wireframe = wf;
                 *show_grid = gr;
             }
-        } else {
-            // A command that set the anchor itself has put it in the right place already.
-            let kept = scene.pending_anchor == scene_before.pending_anchor;
-            scene.carry_anchor(if kept { &scene_before.objects } else { &[] });
         }
     }
     if !is_read_only(&req.tool) {
