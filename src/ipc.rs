@@ -4,7 +4,7 @@ use crate::history::UndoHistory;
 use crate::io;
 use crate::mesh::{EditElementMode, Mesh};
 use crate::renderer::{ViewportShading, render_scene_headless_to_png};
-use crate::scene::{InteractionMode, ProceduralPattern, Scene, SceneObject};
+use crate::scene::{InteractionMode, ProceduralPattern, Scene};
 use crate::ui::UiState;
 use crate::voxel::{
     SculptBrush, SculptSettings, VoxelBrushOp, VoxelGrid, VoxelMeshingMode, apply_sculpt_stroke,
@@ -341,7 +341,7 @@ pub fn is_read_only(tool: &str) -> bool {
 }
 
 /// Changes the material and painted colours of a part as `set_material` asks.
-fn change_look(obj: &mut SceneObject, args: &Value) -> Result<(), String> {
+fn change_look(obj: &mut crate::scene::SceneObject, args: &Value) -> Result<(), String> {
     if !args["color"].is_null() {
         obj.color = parse_color(&args["color"], obj.color);
     }
