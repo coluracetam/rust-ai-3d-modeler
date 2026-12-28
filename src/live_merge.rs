@@ -38,7 +38,8 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
             }
         }
     }
-    live.objects = result.objects;
+    let before = std::mem::replace(&mut live.objects, result.objects);
+    live.carry_anchor(&before);
     live.selected_object = selected.and_then(|id| live.objects.iter().position(|o| o.id == id));
     live.next_id = live.next_id.max(result.next_id);
     if selection_changed || result.region_labels != base.region_labels {

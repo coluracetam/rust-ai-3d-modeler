@@ -176,3 +176,76 @@ fn projects_from_before_still_open() {
     scene.validate().unwrap();
     assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
 }
+
+/// The place the user clicked, as the window keeps it for the next comment.
+fn click(e: &mut Editor, part: usize, local: glam::Vec3) {
+    let o = &e.scene.objects[part];
+    let model = o.transform.matrix();
+    let normal = model.transform_vector3(glam::Vec3::X).normalize();
+    e.scene.pending_anchor = Some((o.id, model.transform_point3(local), local, normal));
+    e.scene.selected_object = Some(part);
+}
+
+/// A comment on a part that the agent had turned since the click named the wrong side of it.
+#[test]
+fn the_clicked_place_stays_on_its_part() {
+    use glam::Vec3;
+    let near = |a: Vec3, b: Vec3| assert!(a.distance(b) < 1e-5, "{a} should be {b}");
+    let mut e = Editor::new();
+    click(&mut e, 0, Vec3::X);
+    ok(&mut e, "transform_object", json!({"position": [5, 0, 0], "rotation_deg": [0, 90, 0], "scale": [2, 1, 1]}));
+    // The side that faced +X faces -Z now, twice as far from the middle.
+    let (_, world, local, normal) = e.scene.pending_anchor.unwrap();
+    near(world, Vec3::new(5.0, 0.0, -2.0));
+    near(local, Vec3::X);
+    near(normal, Vec3::NEG_Z);
+    e.scene.add_comment_for_selection("Round this side", 0.3).unwrap();
+    let told = ok(&mut e, "get_comments", json!({}));
+    let place = |key: &str| serde_json::from_value::<Vec3>(told["comments"][0]["targets"][0][key].clone()).unwrap();
+    near(place("world_anchor"), Vec3::new(5.0, 0.0, -2.0));
+    near(place("surface_normal"), Vec3::NEG_Z);
+
+    // The steps of a batch carry it once each, and undo takes it back with the part.
+    let turn = |deg: f32| json!({"object_id": 1, "rotate_delta_deg": [0, deg, 0]});
+    let step = json!({"tool": "transform_object", "args": turn(45.0)});
+    ok(&mut e, "batch", json!({"commands": [step, step]}));
+    near(e.scene.pending_anchor.unwrap().3, Vec3::NEG_X);
+    ok(&mut e, "transform_object", turn(90.0));
+    near(e.scene.pending_anchor.unwrap().3, Vec3::Z);
+    ok(&mut e, "undo", json!({}));
+    near(e.scene.pending_anchor.unwrap().3, Vec3::NEG_X);
+}
+
+#[test]
+fn the_clicked_place_goes_with_its_part() {
+    use glam::Vec3;
+    for (tool, args) in [("clear_scene", json!({})), ("delete_object", json!({"object_id": 1})), ("delete_object", json!({"object_ids": [1]}))] {
+        let mut e = Editor::new();
+        click(&mut e, 0, Vec3::X);
+        ok(&mut e, tool, args);
+        assert!(e.scene.pending_anchor.is_none(), "{tool}");
+        ok(&mut e, "add_primitive", json!({"shape": "cube"}));
+        let info = ok(&mut e, "get_scene_info", json!({}));
+        assert_eq!(info["active_selection"]["pending_anchor"], Value::Null, "{tool}");
+    }
+    // Other parts can come and go.
+    let mut e = Editor::new();
+    click(&mut e, 0, Vec3::X);
+    let other = ok(&mut e, "add_primitive", json!({"shape": "cube"}))["object_id"].clone();
+    ok(&mut e, "delete_object", json!({ "object_id": other }));
+    assert!(e.scene.pending_anchor.is_some());
+}
+
+/// The same for a command that ran in the background while the user clicked.
+#[test]
+fn a_background_command_moves_the_clicked_place_too() {
+    use glam::Vec3;
+    let base = Editor::new().scene;
+    let mut live = Editor { scene: base.clone(), ..Editor::new() };
+    click(&mut live, 0, Vec3::X);
+    let mut worker = Editor { scene: base.clone(), ..Editor::new() };
+    ok(&mut worker, "transform_object", json!({"object_id": 1, "position": [0, 3, 0], "rotation_deg": [0, 0, 90]}));
+    assert!(!crate::live_merge::merge(&mut live.scene, &base, worker.scene));
+    let (_, world, _, normal) = live.scene.pending_anchor.unwrap();
+    assert!(world.distance(Vec3::new(0.0, 4.0, 0.0)) < 1e-5 && normal.distance(Vec3::Y) < 1e-5, "{world} {normal}");
+}

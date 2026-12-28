@@ -408,6 +408,10 @@ pub fn execute_ipc_command(
                 *show_wireframe = wf;
                 *show_grid = gr;
             }
+        } else {
+            // A command that set the anchor itself has put it in the right place already.
+            let kept = scene.pending_anchor == scene_before.pending_anchor;
+            scene.carry_anchor(if kept { &scene_before.objects } else { &[] });
         }
     }
     if !is_read_only(&req.tool) {

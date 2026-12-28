@@ -1353,6 +1353,22 @@ impl Scene {
         }
     }
 
+    /// Keeps the place the user clicked (`pending_anchor`) on its part when the part has moved or
+    /// turned since `before`, and forgets it when the part is gone.
+    pub fn carry_anchor(&mut self, before: &[SceneObject]) {
+        let Some((id, _, local, normal)) = self.pending_anchor else { return };
+        let placed = |objects: &[SceneObject]| objects.iter().find(|o| o.id == id).map(|o| o.transform.matrix());
+        match (placed(before), placed(&self.objects)) {
+            (_, None) => self.pending_anchor = None,
+            (Some(old), Some(new)) if old != new => {
+                let own = old.transpose().transform_vector3(normal);
+                let normal = new.inverse().transpose().transform_vector3(own).normalize_or_zero();
+                self.pending_anchor = Some((id, new.transform_point3(local), local, normal));
+            }
+            _ => {}
+        }
+    }
+
     /// Clears face/vertex/edge selections across all objects in the scene.
     pub fn clear_all_selections(&mut self) {
         for obj in &mut self.objects {
