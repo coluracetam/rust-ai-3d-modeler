@@ -1,12 +1,12 @@
-# AGENTS.md — AI Agent Handover & Developer Guide (`rust_modeler`)
+# AGENTS.md — AI Agent Handover & Developer Guide for Anima Engine (`rust_modeler`)
 
-This document provides complete architectural context and operational instructions for AI coding agents (**OpenAI Codex**, **Claude Code**, **Google Antigravity**, **Cursor**, etc.) working on or controlling the **Rust AI 3D Modeler & Spatial Review Studio** (`rust_modeler`).
+This document provides complete architectural context and operational instructions for AI coding agents (**OpenAI Codex**, **Claude Code**, **Google Antigravity**, **Cursor**, etc.) working on or controlling **Anima Engine**. That is the name users see; the crate, the binary and the data folder are called `rust_modeler`, and the MCP server `rust-modeler`.
 
 ---
 
 ## 1. Core Philosophy & What This App Is
 
-`rust_modeler` is an **AI-Agent-Driven 3D Modeling, Voxel Sculpting & Spatial Review Studio** written in Rust (`wgpu` 24 + `egui` 0.31 + `winit` 0.30 + `glam` 0.29).
+Anima Engine (`rust_modeler`) is an **AI-Agent-Driven 3D Modeling, Voxel Sculpting & Spatial Review Studio** written in Rust (`wgpu` 24 + `egui` 0.31 + `winit` 0.30 + `glam` 0.29).
 
 ### Why It Exists
 Traditional 3D modeling software requires manual vertex pushing. In `rust_modeler`:
@@ -167,6 +167,7 @@ The single binary `rust_modeler` supports three execution modes:
 - `src/review.rs`: revision lifecycle, comparison views (`revision_view`, `display_scene`), changed-object detection, conflict checks, acceptance, reversion and `request_revision_changes`. While in progress a revision holds a full `before` snapshot (needed by cancel). `finish_revision` calls `Revision::compact`, which keeps only changed objects (`partial`, `object_order`); `before_objects`/`after_objects` rebuild full scenes from live parts and `matches_live` checks conflicts on changed parts only. `Scene::prune_revision_geometry` (run on review and in `Scene::validate`, which migrates old projects) drops geometry from reviewed revisions older than `KEEP_REVIEWED_GEOMETRY`, setting `geometry_pruned`. `object_hash` hashes raw data, not JSON. `Scene::preview_revision` is transient; never edit the snapshot displayed by a comparison.
 - Feedback batches: `SpatialComment::draft` and `attachments`; `Scene::feedback_batch` increments through `wake_agent` whenever the user has said something an agent may be waiting for: sent drafts, a reply (`Scene::add_reply`), a reopened comment, or a verdict on a revision. What an agent writes never increments it. The window marks its own calls with `author: "You"`. `get_feedback_state` is a cheap read-only poll; `listen::Wait` asks for it twice a second from the MCP server or `--cmd` process (never inside the GUI thread). The GUI takes those polls as a sign that the agent is waiting (see `src/agent_activity.rs`), not as a step of its work.
 - `src/ui/preview.rs` (tests only): drives the real interface without a window and saves pictures of every step of the comment loop. Run `UI_PREVIEW=/some/folder cargo test ui_preview -- --ignored` after changing the feedback panel or the review step, and look at them.
+- `src/logo.rs`: the fox. One list of convex facets draws the header mark (`paint`), the window icon (`pixels`) and `docs/guide/icon.svg`. To change it, edit `FACETS` and run `UPDATE_GUIDE=1 cargo test --locked guide`; do not edit the SVG.
 - `src/ui/feedback.rs`: `Stage::of` decides whose turn a comment is; the pins, the badges and the groups of the Active list all use it.
 - `src/listen.rs`: keeps agents listening. `Wait` is one `wait_for_feedback` call, polled by the MCP server (`mcp::serve`), which goes on answering other calls meanwhile, stops when the client cancels or leaves, and sends `notifications/progress` so that the client does not give up. `default_wait` knows how long each client allows (`RUST_MODELER_WAIT_SECONDS` overrides it); `next_step` adds the reminder to go back to waiting; `prompts` offers the `listen` command.
 - `src/agent_activity.rs`: what the agent is doing, worked out from its tool calls. `ModelerApp::user_event` gives every call from the socket to `AgentActivity::begin` and its answer to `end` (in `poll_operation` for calls that run in the background); the user's own actions never go through it. `presence` turns that into `Listening`, `Working` (reading, thinking, building, looking, checking, writing), `Quiet` (work in hand but no call for `QUIET`) or `Idle`, with the comments it is for. **A new tool needs its words in `describe`**; a test fails without them. `src/ui/agent.rs` shows it in the header, the card above the comments, the comment cards, the pins, the status bar and the window title.

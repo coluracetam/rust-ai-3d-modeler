@@ -330,7 +330,7 @@ pub fn window_title(scene: &Scene, state: &UiState) -> String {
         _ => latest_reply(scene).map(|c| format!("The agent wrote in #{:02}", c.id)),
     };
     match now {
-        Some(now) => format!("{now} · Spatial Studio"),
-        None => "Spatial Studio · AI 3D Review".into(),
+        Some(now) => format!("{now} · Anima Engine"),
+        None => "Anima Engine · AI 3D Review".into(),
     }
 }

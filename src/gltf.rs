@@ -792,7 +792,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         w.bin.push(0);
     }
     let mut document = json!({
-        "asset": { "version": "2.0", "generator": "Rust 3D Modeler" },
+        "asset": { "version": "2.0", "generator": "Anima Engine" },
         "scene": 0,
         "scenes": [{ "name": options.root_name, "nodes": [0] }],
         "nodes": w.nodes,

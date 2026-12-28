@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Spatial Studio manual</title>
-<meta name="description" content="How to use Spatial Studio: point at a 3D model, say what should change, and review what your AI agent built.">
-<meta property="og:title" content="Spatial Studio manual">
+<title>Anima Engine manual</title>
+<meta name="description" content="How to use Anima Engine: point at a 3D model, say what should change, and review what your AI agent built.">
+<meta property="og:title" content="Anima Engine manual">
 <meta property="og:description" content="Point at a 3D model, say what should change, and review what your AI agent built.">
 <meta property="og:image" content="https://coluracetam.github.io/rust-ai-3d-modeler/guide/media/tour.webp">
 <meta name="color-scheme" content="light dark">
@@ -17,7 +17,7 @@
 <body>
 <a class="skip" href="#content">Skip to the manual</a>
 <header class="top">
-  <a class="brand" href="#content"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
+  <a class="brand" href="#content"><img src="guide/icon.svg" alt="" width="30" height="30">Anima Engine</a>
   <nav aria-label="Pages">
     <a href="./" aria-current="page">Guide</a>
     <a href="controls.html">Every control</a>
@@ -29,7 +29,7 @@
 <section class="hero">
   <div class="hero-text">
     <h1>Point at it, say what should change, and let your agent build it</h1>
-    <p>Spatial Studio is a 3D app for working with an AI agent such as Claude Code or Codex. You mark a place in the model and write a comment. The agent does the modelling. You compare before and after, then accept the result or ask for changes.</p>
+    <p>Anima Engine is a 3D app for working with an AI agent such as Claude Code or Codex. You mark a place in the model and write a comment. The agent does the modelling. You compare before and after, then accept the result or ask for changes.</p>
     <p class="go"><a class="button" href="#install">Install it</a> <a href="#window">Learn the window</a> <a href="controls.html">Look up a button</a></p>
   </div>
 <figure class="clip">
@@ -141,14 +141,14 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <h3>Check that it works</h3>
 <p>Ask your agent:</p>
-<pre><code>Open Spatial Studio and tell me what is in the scene.</code></pre>
+<pre><code>Open Anima Engine and tell me what is in the scene.</code></pre>
 <p>It opens the window if it is closed and lists the parts. The top bar shows what the agent is doing meanwhile.</p>
 </section>
 
 <section id="listen">
 <h2>Keep it listening</h2>
 <p>An agent only acts when somebody talks to it. So tell it once that it should wait for you in the app:</p>
-<pre><code>Listen for my comments in Spatial Studio and keep listening until I tell you to stop.</code></pre>
+<pre><code>Listen for my comments in Anima Engine and keep listening until I tell you to stop.</code></pre>
 <p>From then on you can stay in the window. Every comment you send wakes the agent, and after each piece of work it goes back to waiting.</p>
 <figure class="clip">
   <video src="guide/media/listening.mp4" poster="guide/media/listening.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Sending two comments while no agent is there, copying the sentence for the agent, and the agent picking the comments up"></video>
@@ -173,7 +173,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>The model is in the middle, its parts are on the left, and your talk with the agent is on the right. Drag the edge of a side panel to make it wider.</p>
 <figure class="tour">
   <div>
-    <img src="guide/media/tour.webp" width="1420" height="860" loading="lazy" alt="The Spatial Studio window with a small living room, the list of parts on the left and two comments on the right">
+    <img src="guide/media/tour.webp" width="1420" height="860" loading="lazy" alt="The Anima Engine window with a small living room, the list of parts on the left and two comments on the right">
     <a href="#w1" style="left:13.1%;top:3.3%" aria-label="1, see below">1</a>
     <a href="#w2" style="left:29.6%;top:3.3%" aria-label="2, see below">2</a>
     <a href="#w3" style="left:37.4%;top:3.3%" aria-label="3, see below">3</a>
@@ -1005,7 +1005,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <section id="trouble">
 <h2>When something is wrong</h2>
 <details><summary>"No agent is listening yet"</summary>
-<p>Your comments are safe. Click <b>Copy what to tell your agent</b> and paste it there. If the agent answers that it doesn't know Spatial Studio, it isn't <a href="#connect">connected</a>. In Claude Code, <code>/mcp</code> shows whether <b>rust-modeler</b> is there.</p></details>
+<p>Your comments are safe. Click <b>Copy what to tell your agent</b> and paste it there. If the agent answers that it doesn't know Anima Engine, it isn't <a href="#connect">connected</a>. In Claude Code, <code>/mcp</code> shows whether <b>rust-modeler</b> is there.</p></details>
 <details><summary>The agent can't start the app's tools</summary>
 <p>Agents give up on a program that takes long to start, and the first build does. Run <code>cargo build</code> in the project folder yourself, then connect again.</p></details>
 <details><summary>"No sign of the agent"</summary>

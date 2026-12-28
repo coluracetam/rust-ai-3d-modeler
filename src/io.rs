@@ -72,7 +72,7 @@ pub fn export_plain(objects: &[&SceneObject], path: &Path, options: &GltfOptions
 /// Every part as an `o` block with its colours as the viewport shows them (vertex colour times
 /// part colour) after each vertex, and its normals.
 fn obj_text(objects: &[&SceneObject], placement: Mat4) -> String {
-    let mut out = String::from("# Exported by Rust 3D Modeler\n");
+    let mut out = String::from("# Exported by Anima Engine\n");
     let mut v_offset = 1usize;
     let mut vn_offset = 1usize;
 
@@ -138,7 +138,7 @@ fn obj_text(objects: &[&SceneObject], placement: Mat4) -> String {
 
 fn stl_bytes(objects: &[&SceneObject], placement: Mat4) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; 84];
-    let title = b"Binary STL exported by Rust 3D Modeler";
+    let title = b"Binary STL exported by Anima Engine";
     out[..title.len()].copy_from_slice(title);
     let mut count = 0u32;
     for obj in objects {

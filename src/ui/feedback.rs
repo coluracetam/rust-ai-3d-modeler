@@ -1308,7 +1308,7 @@ mod tests {
         let id = w.agent("begin_revision", json!({"label": "Round corners", "comment_ids": [1]}))["revision_id"].clone();
         w.agent("report_progress", json!({"text": "Rounding the front", "comment_id": 1, "step": 1, "steps": 3}));
         assert!(w.shows("Rounding the front") && w.shows("Step 1 of 3") && w.shows("Working on #01 first"));
-        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Working on #01 · Spatial Studio");
+        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Working on #01 · Anima Engine");
         w.editor.ui.agent.pretend_silence(std::time::Duration::from_secs(200));
         w.frame(vec![]);
         w.frame(vec![]);
@@ -1317,7 +1317,7 @@ mod tests {
         assert!(!w.shows("No sign of the agent") && w.shows("Building"));
         w.agent("finish_revision", json!({"revision_id": id, "summary": "Rounder"}));
         assert!(w.shows("The agent can start on these once you have reviewed “Round corners”"));
-        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Ready for your review · Spatial Studio");
+        assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Ready for your review · Anima Engine");
     }
 
     #[test]
