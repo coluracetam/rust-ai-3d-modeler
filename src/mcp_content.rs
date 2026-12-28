@@ -29,7 +29,7 @@ const LOOK_ONLY: &[&str] = &[
     "report_progress",
 ];
 /// Tools whose effect undo does not bring back.
-const NOT_UNDOABLE: &[&str] = &["delete_comment", "library_delete_asset", "library_delete_section"];
+const NOT_UNDOABLE: &[&str] = &["delete_comment", "library_delete_asset", "library_delete_section", "library_delete_project"];
 
 /// The tool list with hints that let a client run harmless calls without asking the user.
 pub fn tools_with_hints() -> Value {

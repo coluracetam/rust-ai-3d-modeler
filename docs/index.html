@@ -623,7 +623,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="library">
 <h2>Asset library</h2>
-<p>The library keeps models you want to use again. Every project shares it, and your agent can use it too: "Use the desk lamp from my library".</p>
+<p>The library keeps models you want to use again, grouped in <a href="#library-projects">projects</a>. Every scene shares it, and your agent can use it too: "Use the desk lamp from my library".</p>
 <figure class="clip">
   <video src="guide/media/library.mp4" poster="guide/media/library.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Saving a lamp to the library, then adding an armchair from the library at a chosen spot"></video>
   <ol>
@@ -636,15 +636,15 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </figure>
 
 <h3>Save something</h3>
-<p>Open the <b>Library</b> tab, the books, and click <b>Save model to library</b>. Choose <b>Whole model</b>, which takes everything visible, or <b>Selection</b>, which takes only the selected parts. Then type a name, a section such as Furniture and a subsection such as Lamps. The arrow beside a field lists the names you already have, and a new name makes a new folder.</p>
-<p>If the name is taken, the button says <b>Replace it</b>.</p>
+<p>Open the <b>Library</b> tab, the books, and click <b>Save model to library</b>. Choose <b>Whole model</b>, which takes everything visible, or <b>Selection</b>, which takes only the selected parts. Then type a name and the project it belongs to. The arrow beside a field lists the names you already have, and a new name makes a new project. You can also give a folder in the project, such as Props or Props/Lighting.</p>
+<p>If that place already has an asset with the name, the button says <b>Replace it</b>. Another folder can have one with the same name.</p>
 
 <h3>Use it again</h3>
 <figure class="clip">
   <video src="guide/media/library-browse.mp4" poster="guide/media/library-browse.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Opening the library, choosing a section, searching, and opening the export form for one asset"></video>
   <ol>
     <li data-t="0">Open library shows every asset with a picture</li>
-    <li data-t="3.15">Choose a section or subsection on the left</li>
+    <li data-t="3.15">Choose a section under Browse by section</li>
     <li data-t="7.15">Or search in names, descriptions and tags</li>
     <li data-t="9.75">The arrow on a card exports that one asset</li>
     <li data-t="11.9">Choose Godot or Blender, then the folder</li>
@@ -657,8 +657,20 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li><b>The search field</b> looks at names, descriptions and tags. Agents can write descriptions and tags when they save an asset.</li>
 </ul>
 
+<h3 id="library-projects">Group assets in projects</h3>
+<p>The library has projects, and a project has assets that belong together, such as everything for one game. It is not the same as a saved scene on the Projects screen. An asset can be in several projects. <b>Not in a project</b> shows the ones that are in none.</p>
+<ul>
+  <li><b>From a project,</b> click <b>Add assets</b> beside its name and switch on the ones you want.</li>
+  <li><b>From an asset,</b> click the stack on its card and switch the project on. Type a name there to start a new project.</li>
+  <li><b>To keep a larger project in order,</b> give it folders with <b>New folder</b>, and folders in those. Drag an asset onto a folder to move it there. In each project an asset is in one folder.</li>
+  <li><b>While you save,</b> fill in the project field and the new asset goes straight in. If you are looking at a project, it is filled in for you.</li>
+  <li><b>To see one project,</b> choose it on the left. <b>Export</b> then exports just its assets, into the same folders as in the project.</li>
+  <li><b>To delete a project,</b> choose it and click the bin beside its name, then <b>Click again to delete</b>. The assets stay in the library. When you delete a folder, its assets move up one level.</li>
+</ul>
+<p>You can also ask your agent: "Sort the assets of Castle game into folders".</p>
+
 <h3 id="library-export">Export for Godot or Blender</h3>
-<p>The arrow on an asset exports that one. <b>Export</b> at the top exports everything the view is showing, so choose a section or search first to export less. Each asset becomes its own <code>.glb</code> file in a folder for its section and subsection.</p>
+<p>The arrow on an asset exports that one. <b>Export</b> at the top exports everything the view is showing, so choose a project or section or search first to export less. Each asset becomes its own <code>.glb</code> file. From a project the files go into the project's folders, such as <code>castle_game/props/lighting/torch.glb</code>, otherwise into a folder for the section and subsection.</p>
 <ul>
   <li><b>Godot</b> writes names like <code>oak_bookshelf.glb</code>. Point it at a folder inside your Godot project, and a line below the field confirms that it found the project. Godot reads the files when you switch to its window. Export again and it updates them.</li>
   <li><b>Blender</b> keeps the original names. In Blender, use File, Import, glTF 2.0.</li>
@@ -667,7 +679,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <h3>Keep it tidy</h3>
 <ul>
-  <li><b>New section</b> and <b>New subsection</b> make folders ahead of time. You can delete a folder when it is empty.</li>
+  <li><b>Browse by section</b> shows the folders. <b>New section</b> and <b>New subsection</b> make them ahead of time. You can delete a folder when it is empty.</li>
   <li><b>The bin</b> on an asset needs a second click. The asset then goes to a <code>.trash</code> folder inside the library, so you can still get it back by hand.</li>
   <li><b>To rename or move an asset,</b> ask your agent: "Move the desk lamp to Lighting".</li>
 </ul>
@@ -810,7 +822,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><code>scene.json</code></td><td>What is open right now, saved or not</td></tr>
 <tr><td><code>projects/</code></td><td>Your projects, one <code>.spatial.json</code> file each. <code>.bak</code> is the version before the last save, <code>.autosave</code> the latest automatic copy</td></tr>
 <tr><td><code>projects/Name.attachments/</code></td><td>Snapshots from your comments. Before a project has a file, they go to <code>attachments/</code></td></tr>
-<tr><td><code>library/</code></td><td>The asset library, with a folder for each section</td></tr>
+<tr><td><code>library/</code></td><td>The asset library, with a folder for each section. <code>projects.json</code> in it lists the library projects</td></tr>
 <tr><td><code>.trash/</code> in both</td><td>What you deleted. Nothing empties it, so clear it yourself when you like</td></tr>
 </tbody></table></div>
 <h3>Settings before you start</h3>
