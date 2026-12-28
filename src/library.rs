@@ -3,10 +3,11 @@
 //! read when listing) and an optional `<name>.png` thumbnail. Sections and subsections are
 //! plain folders, so the library can also be organised with a file manager.
 //!
-//! A library project is a named collection of assets ("Castle game"), not a saved scene. It can
-//! have folders, written as a path: `Castle game/Props/Lighting`. An asset stays in its section
-//! and can be in several projects, in one place of each. Its `.meta.json` names these places, so
-//! they follow it when it is moved, renamed or restored; `projects.json` also keeps empty ones.
+//! What people see is simpler: the library has collections ("Castle game"), and a collection has
+//! folders and assets. A folder is written as a path: `Castle game/Props/Lighting`. An asset can be
+//! in several collections, in one place of each. Its `.meta.json` names these places, so they follow
+//! it when it is moved, renamed or restored; `projects.json` also keeps empty ones. The files say
+//! "projects", as collections were called at first.
 use crate::camera::OrbitCamera;
 use crate::history::UndoHistory;
 use crate::ipc::{IpcRequest, IpcResponse, parse_vec3};
@@ -23,7 +24,7 @@ const ASSET_EXT: &str = ".asset.json";
 const META_EXT: &str = ".meta.json";
 const THUMB_EXT: &str = ".png";
 const TRASH_DIR: &str = ".trash";
-const PROJECTS_FILE: &str = "projects.json";
+const COLLECTIONS_FILE: &str = "projects.json";
 
 /// Tools that never change the scene (they only touch library files).
 pub const READ_ONLY: &[&str] = &[
@@ -35,8 +36,8 @@ pub const READ_ONLY: &[&str] = &[
     "library_delete_section",
     "library_move_asset",
     "library_export",
-    "library_edit_project",
-    "library_delete_project",
+    "library_edit_collection",
+    "library_delete_collection",
 ];
 /// Library tools that write, rename, or delete files on disk: they do not change the live scene,
 /// so they skip scene persistence, but they cannot run concurrently with other background
@@ -48,8 +49,8 @@ pub const DISK_WRITES: &[&str] = &[
     "library_delete_section",
     "library_move_asset",
     "library_export",
-    "library_edit_project",
-    "library_delete_project",
+    "library_edit_collection",
+    "library_delete_collection",
 ];
 pub const GEOMETRY: &[&str] = &["library_insert_asset"];
 /// Tools worth running off the GUI thread (file parsing, thumbnail rendering).
@@ -80,9 +81,9 @@ struct AssetMeta {
     faces: usize,
     #[serde(default)]
     size: [f32; 3],
-    /// The library projects the asset is in, each with its folder: `Castle game/Props`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    projects: Vec<String>,
+    /// The collections the asset is in, each with its folder: `Castle game/Props`.
+    #[serde(default, rename = "projects", skip_serializing_if = "Vec::is_empty")]
+    collections: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,8 +97,8 @@ pub struct AssetInfo {
     pub faces: usize,
     /// Bounding-box size in scene units.
     pub size: [f32; 3],
-    /// Library projects the asset is in, each with its folder: `Castle game/Props`.
-    pub projects: Vec<String>,
+    /// Collections the asset is in, each with its folder: `Castle game/Props`.
+    pub collections: Vec<String>,
     pub path: String,
     pub thumbnail: Option<String>,
     /// Seconds since the Unix epoch; changes when the asset is saved again.
@@ -110,21 +111,21 @@ impl AssetInfo {
         format!("{}/{}/{}", self.section, self.subsection, self.name)
     }
 
-    /// In this project or folder, or in a folder below it.
-    pub fn in_project(&self, project: &str) -> bool {
-        self.projects.iter().any(|p| is_within(p, project))
+    /// In this collection or folder, or in a folder below it.
+    pub fn in_collection(&self, collection: &str) -> bool {
+        self.collections.iter().any(|p| is_within(p, collection))
     }
 
-    /// Directly in this project or folder.
-    pub fn is_at(&self, project: &str) -> bool {
-        self.projects.iter().any(|p| same_name(p, project))
+    /// Directly in this collection or folder.
+    pub fn is_at(&self, collection: &str) -> bool {
+        self.collections.iter().any(|p| same_name(p, collection))
     }
 }
 
 /// A named collection of assets, or a folder in one.
 #[derive(Clone, Debug, Serialize)]
-pub struct AssetProject {
-    /// `Project`, or `Project/Folder/Folder` for a folder.
+pub struct AssetCollection {
+    /// `Collection`, or `Collection/Folder/Folder` for a folder.
     pub name: String,
     /// How many assets are in it and in the folders below it.
     pub assets: usize,
@@ -233,7 +234,7 @@ fn asset_info(dir: &Path, section: &str, subsection: &str, name: &str) -> AssetI
         parts: meta.parts,
         faces: meta.faces,
         size: meta.size,
-        projects: meta.projects,
+        collections: meta.collections,
         path: path.to_string_lossy().into_owned(),
         thumbnail: thumbnail
             .exists()
@@ -279,18 +280,18 @@ pub fn list(root: &Path) -> Vec<Section> {
 }
 
 /// The section and subsection for a new asset when none are given, and whether that replaces an
-/// asset. Names are unique in each place of a project, not in the whole library: the asset of
-/// that name in `project` is replaced, and one that is elsewhere is never touched.
-pub fn place_for(sections: &[Section], name: &str, project: &str) -> (String, String, bool) {
+/// asset. Names are unique in each place of a collection, not in the whole library: the asset of
+/// that name in `collection` is replaced, and one that is elsewhere is never touched.
+pub fn place_for(sections: &[Section], name: &str, collection: &str) -> (String, String, bool) {
     let assets = || sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
-    let here = |a: &AssetInfo| if project.is_empty() { a.projects.is_empty() } else { a.is_at(project) };
+    let here = |a: &AssetInfo| if collection.is_empty() { a.collections.is_empty() } else { a.is_at(collection) };
     if let Some(asset) = assets().find(|a| same_name(&a.name, name.trim()) && here(a)) {
         return (asset.section.clone(), asset.subsection.clone(), true);
     }
-    let (section, folder) = match project.split_once('/') {
-        Some((project, folder)) => (project, folder.replace('/', " - ")),
-        None if project.is_empty() => (DEFAULT_SUBSECTION, DEFAULT_SUBSECTION.to_string()),
-        None => (project, DEFAULT_SUBSECTION.to_string()),
+    let (section, folder) = match collection.split_once('/') {
+        Some((collection, folder)) => (collection, folder.replace('/', " - ")),
+        None if collection.is_empty() => (DEFAULT_SUBSECTION, DEFAULT_SUBSECTION.to_string()),
+        None => (collection, DEFAULT_SUBSECTION.to_string()),
     };
     // Room for a number within the 80 characters a name can have.
     let folder: String = folder.chars().take(70).collect();
@@ -306,13 +307,13 @@ pub fn place_for(sections: &[Section], name: &str, project: &str) -> (String, St
     (section.to_string(), subsection, false)
 }
 
-/// Names of sections, assets and projects that differ only in letter case are the same.
+/// Names of sections, assets and collections that differ only in letter case are the same.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-fn saved_projects(root: &Path) -> Result<Vec<String>, String> {
-    let path = root.join(PROJECTS_FILE);
+fn saved_collections(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join(COLLECTIONS_FILE);
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Could not read {}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -320,10 +321,10 @@ fn saved_projects(root: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-fn write_projects(root: &Path, names: &[String]) -> Result<(), String> {
+fn write_collections(root: &Path, names: &[String]) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("Could not create {}: {e}", root.display()))?;
     let bytes = serde_json::to_vec_pretty(names).map_err(|e| e.to_string())?;
-    crate::project::atomic_write(&root.join(PROJECTS_FILE), &bytes, false)
+    crate::project::atomic_write(&root.join(COLLECTIONS_FILE), &bytes, false)
 }
 
 /// `path` is `parent` or a folder below it.
@@ -332,17 +333,17 @@ pub fn is_within(path: &str, parent: &str) -> bool {
     path.strip_prefix(&parent).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The project a folder is in, or the project itself.
-pub fn project_of(path: &str) -> &str {
+/// The collection a folder is in, or the collection itself.
+pub fn collection_of(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
 }
 
-/// A project with its folders, every name checked: `Castle game / Props` -> `Castle game/Props`.
-pub fn clean_project_path(path: &str) -> Result<String, String> {
+/// A collection with its folders, every name checked: `Castle game / Props` -> `Castle game/Props`.
+pub fn clean_collection_path(path: &str) -> Result<String, String> {
     let names: Vec<String> = path
         .split('/')
         .enumerate()
-        .map(|(i, name)| clean_name(name, if i == 0 { "project" } else { "folder" }))
+        .map(|(i, name)| clean_name(name, if i == 0 { "collection" } else { "folder" }))
         .collect::<Result<_, _>>()?;
     if names.len() > 8 {
         return Err("Folders can be 7 levels deep at most".into());
@@ -350,53 +351,53 @@ pub fn clean_project_path(path: &str) -> Result<String, String> {
     Ok(names.join("/"))
 }
 
-/// Every library project followed by its folders, sorted by name: the saved ones and any that an
+/// Every collection followed by its folders, sorted by name: the saved ones and any that an
 /// asset names.
-pub fn projects(root: &Path, sections: &[Section]) -> Vec<AssetProject> {
-    let mut projects: Vec<AssetProject> = Vec::new();
+pub fn collections(root: &Path, sections: &[Section]) -> Vec<AssetCollection> {
+    let mut collections: Vec<AssetCollection> = Vec::new();
     // Each place, and every place above it.
     let mut count = |path: &str, assets: usize| {
         let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
         for place in ends.map(|end| &path[..end]) {
-            match projects.iter_mut().find(|p| same_name(&p.name, place)) {
-                Some(project) => project.assets += assets,
-                None => projects.push(AssetProject { name: place.to_string(), assets }),
+            match collections.iter_mut().find(|p| same_name(&p.name, place)) {
+                Some(collection) => collection.assets += assets,
+                None => collections.push(AssetCollection { name: place.to_string(), assets }),
             }
         }
     };
-    for name in saved_projects(root).unwrap_or_default() {
+    for name in saved_collections(root).unwrap_or_default() {
         count(&name, 0);
     }
     for asset in sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets) {
-        for name in &asset.projects {
+        for name in &asset.collections {
             count(name, 1);
         }
     }
-    projects.sort_by_cached_key(|p| p.name.to_lowercase().split('/').map(str::to_string).collect::<Vec<_>>());
-    projects
+    collections.sort_by_cached_key(|p| p.name.to_lowercase().split('/').map(str::to_string).collect::<Vec<_>>());
+    collections
 }
 
-/// The project or folder as it is spelled in the library.
-fn find_project(root: &Path, name: &str) -> Result<String, String> {
-    let known = projects(root, &list(root));
-    let path = clean_project_path(name).unwrap_or_default();
-    if let Some(project) = known.iter().find(|p| same_name(&p.name, &path)) {
-        return Ok(project.name.clone());
+/// The collection or folder as it is spelled in the library.
+fn find_collection(root: &Path, name: &str) -> Result<String, String> {
+    let known = collections(root, &list(root));
+    let path = clean_collection_path(name).unwrap_or_default();
+    if let Some(collection) = known.iter().find(|p| same_name(&p.name, &path)) {
+        return Ok(collection.name.clone());
     }
     let names: Vec<&str> = known.iter().map(|p| p.name.as_str()).collect();
     Err(if names.is_empty() {
-        format!("No library project named '{name}'; there are none yet")
+        format!("No collection named '{name}'; there are none yet")
     } else {
-        format!("No library project named '{name}'. There is: {}", names.join(", "))
+        format!("No collection named '{name}'. There is: {}", names.join(", "))
     })
 }
 
-/// Adds an empty project or folder, with the ones above it, or finds the one with that name.
+/// Adds an empty collection or folder, with the ones above it, or finds the one with that name.
 /// Returns the path as spelled there.
-pub fn create_project(root: &Path, path: &str) -> Result<String, String> {
-    let path = clean_project_path(path)?;
-    let known = projects(root, &list(root));
-    let mut names = saved_projects(root)?;
+pub fn create_collection(root: &Path, path: &str) -> Result<String, String> {
+    let path = clean_collection_path(path)?;
+    let known = collections(root, &list(root));
+    let mut names = saved_collections(root)?;
     let mut place = String::new();
     let mut added = false;
     for name in path.split('/') {
@@ -411,97 +412,97 @@ pub fn create_project(root: &Path, path: &str) -> Result<String, String> {
         };
     }
     if added {
-        write_projects(root, &names)?;
+        write_collections(root, &names)?;
     }
     Ok(place)
 }
 
-/// Every asset in the project or folder and below it.
-fn project_assets(root: &Path, project: &str) -> Vec<AssetInfo> {
+/// Every asset in the collection or folder and below it.
+fn collection_assets(root: &Path, collection: &str) -> Vec<AssetInfo> {
     list(root)
         .into_iter()
         .flat_map(|s| s.subsections)
         .flat_map(|s| s.assets)
-        .filter(|a| a.in_project(project))
+        .filter(|a| a.in_collection(collection))
         .collect()
 }
 
-/// Gives a project or folder another name; it stays where it is, with everything in it.
-pub fn rename_project(root: &Path, project: &str, new_name: &str) -> Result<String, String> {
-    let project = find_project(root, project)?;
-    let new_name = clean_name(new_name, if project.contains('/') { "folder" } else { "project" })?;
-    let renamed = match project.rsplit_once('/') {
+/// Gives a collection or folder another name; it stays where it is, with everything in it.
+pub fn rename_collection(root: &Path, collection: &str, new_name: &str) -> Result<String, String> {
+    let collection = find_collection(root, collection)?;
+    let new_name = clean_name(new_name, if collection.contains('/') { "folder" } else { "collection" })?;
+    let renamed = match collection.rsplit_once('/') {
         Some((parent, _)) => format!("{parent}/{new_name}"),
         None => new_name,
     };
-    if !same_name(&project, &renamed) && find_project(root, &renamed).is_ok() {
+    if !same_name(&collection, &renamed) && find_collection(root, &renamed).is_ok() {
         return Err(format!("'{renamed}' already exists"));
     }
-    let depth = project.split('/').count();
+    let depth = collection.split('/').count();
     // The path below the renamed name stays as it is.
     let rename = |path: &mut String| {
-        if is_within(path, &project) {
+        if is_within(path, &collection) {
             let below: Vec<&str> = path.split('/').skip(depth).collect();
             *path = std::iter::once(renamed.as_str()).chain(below).collect::<Vec<_>>().join("/");
         }
     };
-    let mut names = saved_projects(root)?;
-    for info in project_assets(root, &project) {
+    let mut names = saved_collections(root)?;
+    for info in collection_assets(root, &collection) {
         let mut meta = read_meta(&info)?;
-        meta.projects.iter_mut().for_each(rename);
+        meta.collections.iter_mut().for_each(rename);
         write_meta(&info, &meta)?;
     }
     names.iter_mut().for_each(rename);
     if !names.iter().any(|n| same_name(n, &renamed)) {
         names.push(renamed.clone());
     }
-    write_projects(root, &names)?;
+    write_collections(root, &names)?;
     Ok(renamed)
 }
 
-/// Deletes a project, whose assets stay in the library, or a folder, whose assets go to the
+/// Deletes a collection, whose assets stay in the library, or a folder, whose assets go to the
 /// place above it. The folders below go with it. Returns how many assets were in it.
-pub fn delete_project(root: &Path, project: &str) -> Result<usize, String> {
-    let project = find_project(root, project)?;
-    let mut names = saved_projects(root)?;
-    let assets = project_assets(root, &project);
+pub fn delete_collection(root: &Path, collection: &str) -> Result<usize, String> {
+    let collection = find_collection(root, collection)?;
+    let mut names = saved_collections(root)?;
+    let assets = collection_assets(root, &collection);
     for info in &assets {
-        match project.rsplit_once('/') {
-            Some((parent, _)) => set_in_project(info, parent, true)?,
-            None => set_in_project(info, &project, false)?,
+        match collection.rsplit_once('/') {
+            Some((parent, _)) => set_in_collection(info, parent, true)?,
+            None => set_in_collection(info, &collection, false)?,
         }
     }
-    names.retain(|p| !is_within(p, &project));
-    if let Some((parent, _)) = project.rsplit_once('/')
+    names.retain(|p| !is_within(p, &collection));
+    if let Some((parent, _)) = collection.rsplit_once('/')
         && !names.iter().any(|n| same_name(n, parent))
     {
         names.push(parent.to_string());
     }
-    write_projects(root, &names)?;
+    write_collections(root, &names)?;
     Ok(assets.len())
 }
 
-/// Puts an asset in a project or one of its folders, which takes it out of the project's other
-/// folders. With `member` false it leaves a folder for the project itself, and a project for good.
+/// Puts an asset in a collection or one of its folders, which takes it out of the collection's other
+/// folders. With `member` false it leaves a folder for the collection itself, and a collection for good.
 /// The asset's files stay where they are.
-pub fn set_in_project(info: &AssetInfo, place: &str, member: bool) -> Result<(), String> {
+pub fn set_in_collection(info: &AssetInfo, place: &str, member: bool) -> Result<(), String> {
     let mut meta = read_meta(info)?;
-    let project = project_of(place);
-    let before = meta.projects.clone();
+    let collection = collection_of(place);
+    let before = meta.collections.clone();
     if member {
-        meta.projects.retain(|p| !same_name(project_of(p), project));
-        meta.projects.push(place.to_string());
-    } else if meta.projects.iter().any(|p| is_within(p, place)) {
-        meta.projects.retain(|p| !same_name(project_of(p), project));
+        meta.collections.retain(|p| !same_name(collection_of(p), collection));
+        meta.collections.push(place.to_string());
+    } else if meta.collections.iter().any(|p| is_within(p, place)) {
+        meta.collections.retain(|p| !same_name(collection_of(p), collection));
         if place.contains('/') {
-            meta.projects.push(project.to_string());
+            meta.collections.push(collection.to_string());
         }
     }
-    if meta.projects == before {
+    if meta.collections == before {
         return Ok(());
     }
     // Where it is does not say in which order it got there.
-    meta.projects.sort_by_key(|p| p.to_lowercase());
+    meta.collections.sort_by_key(|p| p.to_lowercase());
     write_meta(info, &meta)
 }
 
@@ -522,7 +523,7 @@ fn read_meta(info: &AssetInfo) -> Result<AssetMeta, String> {
         size: (max - min).to_array(),
         description: asset.description,
         tags: asset.tags,
-        projects: Vec::new(),
+        collections: Vec::new(),
     })
 }
 
@@ -676,11 +677,11 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
         _ => return Err("Several assets match that name. Enter the exact name to replace it.".into()),
     };
     let path = dir.join(format!("{name}{ASSET_EXT}"));
-    // A replaced asset stays in its projects.
-    let projects = if matching.is_empty() {
+    // A replaced asset stays in its collections.
+    let collections = if matching.is_empty() {
         Vec::new()
     } else {
-        asset_info(&dir, &section, &subsection, &name).projects
+        asset_info(&dir, &section, &subsection, &name).collections
     };
     let meta = AssetMeta {
         description: options.description.trim().to_string(),
@@ -688,7 +689,7 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
         parts: objects.len(),
         faces: objects.iter().map(|o| o.mesh.faces.len()).sum(),
         size: (max - min).to_array(),
-        projects,
+        collections,
     };
     let asset = Asset {
         format_version: 1,
@@ -851,19 +852,19 @@ pub struct ExportOptions {
     pub max_triangles: Option<usize>,
     /// Bake colours into a texture of this size instead of vertex colours.
     pub bake_texture: Option<u32>,
-    /// Write the files into the folders of this library project.
-    pub project: Option<String>,
+    /// Write the files into the folders of this collection.
+    pub collection: Option<String>,
 }
 
 /// Where an asset is written under `directory`: `section/subsection/name.glb`, or, exported as
-/// part of a project, `project/folder/name.glb` with the project's own folders.
-pub fn export_path(info: &AssetInfo, directory: &Path, target: ExportTarget, project: Option<&str>) -> PathBuf {
+/// part of a collection, `collection/folder/name.glb` with the collection's own folders.
+pub fn export_path(info: &AssetInfo, directory: &Path, target: ExportTarget, collection: Option<&str>) -> PathBuf {
     let spell = |name: &str| match target {
         ExportTarget::Godot => crate::gltf::snake_case(name),
         ExportTarget::Blender => name.to_string(),
     };
-    let place = project.and_then(|project| {
-        info.projects.iter().find(|p| same_name(project_of(p), project_of(project)))
+    let place = collection.and_then(|collection| {
+        info.collections.iter().find(|p| same_name(collection_of(p), collection_of(collection)))
     });
     let folder = match place {
         Some(place) => place.split('/').fold(directory.to_path_buf(), |dir, name| dir.join(spell(name))),
@@ -877,11 +878,11 @@ pub fn check_export_paths<'a>(
     assets: impl IntoIterator<Item = &'a AssetInfo>,
     directory: &Path,
     target: ExportTarget,
-    project: Option<&str>,
+    collection: Option<&str>,
 ) -> Result<(), String> {
     let mut seen = std::collections::HashMap::new();
     for asset in assets {
-        let path = export_path(asset, directory, target, project);
+        let path = export_path(asset, directory, target, collection);
         if let Some(previous) = seen.insert(path.clone(), asset) {
             return Err(format!(
                 "'{}' and '{}' both export to {}. Rename one of the assets or export them to separate folders.",
@@ -899,7 +900,7 @@ pub fn export_asset(
     options: &ExportOptions,
 ) -> Result<(PathBuf, crate::gltf::ExportReport), String> {
     let asset = load_asset(info)?;
-    let path = export_path(info, directory, options.target, options.project.as_deref());
+    let path = export_path(info, directory, options.target, options.collection.as_deref());
     let godot = options.target == ExportTarget::Godot;
     let gltf = crate::gltf::GltfOptions {
         root_name: asset.name.clone(),
@@ -1111,14 +1112,14 @@ pub fn dispatch(
         "library_list" => {
             let search = text("search").map(str::to_lowercase);
             let mut sections = list(&root);
-            let projects = projects(&root, &sections);
+            let collections = collections(&root, &sections);
             if let Some(section) = optional_nonempty("section")?.map(str::to_lowercase) {
                 sections.retain(|s| s.name.to_lowercase() == section);
             }
-            if let Some(project) = optional_nonempty("project")? {
+            if let Some(collection) = optional_nonempty("collection")? {
                 for section in &mut sections {
                     for sub in &mut section.subsections {
-                        sub.assets.retain(|a| a.in_project(project));
+                        sub.assets.retain(|a| a.in_collection(collection));
                     }
                     section.subsections.retain(|s| !s.assets.is_empty());
                 }
@@ -1152,7 +1153,7 @@ pub fn dispatch(
                 .collect();
             Ok(IpcResponse::success(
                 format!("{count} asset(s) in {} section(s)", sections.len()),
-                json!({ "library_path": root.to_string_lossy(), "projects": projects, "sections": tree }),
+                json!({ "library_path": root.to_string_lossy(), "collections": collections, "sections": tree }),
             ))
         }
         "library_show" => {
@@ -1163,9 +1164,9 @@ pub fn dispatch(
         "library_save_asset" => {
             let indices = parts_from_args(scene, args)?;
             let name = text("name").ok_or("Missing 'name' for the asset")?;
-            // Checked first, so a wrong project name saves nothing.
-            let project = optional_nonempty("project")?.map(clean_project_path).transpose()?;
-            let (section, subsection, _) = place_for(&list(&root), name, project.as_deref().unwrap_or_default());
+            // Checked first, so a wrong collection name saves nothing.
+            let collection = optional_nonempty("collection")?.map(clean_collection_path).transpose()?;
+            let (section, subsection, _) = place_for(&list(&root), name, collection.as_deref().unwrap_or_default());
             let mut info = save_asset(
                 &root,
                 scene,
@@ -1187,10 +1188,10 @@ pub fn dispatch(
                     overwrite: args["overwrite"].as_bool().unwrap_or(false),
                 },
             )?;
-            if let Some(project) = project {
-                let project = create_project(&root, &project)?;
-                set_in_project(&info, &project, true)?;
-                info.projects = read_meta(&info)?.projects;
+            if let Some(collection) = collection {
+                let collection = create_collection(&root, &collection)?;
+                set_in_collection(&info, &collection, true)?;
+                info.collections = read_meta(&info)?.collections;
             }
             if args["thumbnail"].as_bool().unwrap_or(true) {
                 info.thumbnail = render_thumbnail(&info).ok();
@@ -1235,9 +1236,9 @@ pub fn dispatch(
             if !(scale.is_finite() && scale > 0.0) {
                 return Err("Scale must be a positive number".into());
             }
-            let project = optional_nonempty("project")?.map(|p| find_project(&root, p)).transpose()?;
+            let collection = optional_nonempty("collection")?.map(|p| find_collection(&root, p)).transpose()?;
             let options = ExportOptions {
-                project: project.clone(),
+                collection: collection.clone(),
                 target: ExportTarget::from_name(text("target").unwrap_or("godot"))?,
                 collision: crate::gltf::Collision::from_name(text("collision").unwrap_or("none"))?,
                 merge: args["merge"].as_bool(),
@@ -1268,14 +1269,14 @@ pub fn dispatch(
                     .flat_map(|s| s.subsections)
                     .filter(|s| subsection_filter.as_deref().is_none_or(|only| s.name.to_lowercase() == only))
                     .flat_map(|s| s.assets)
-                    .filter(|a| project.as_deref().is_none_or(|only| a.in_project(only)))
+                    .filter(|a| collection.as_deref().is_none_or(|only| a.in_collection(only)))
                     .collect(),
                 _ => return Err("Specify either asset or an array of assets".into()),
             };
             if assets.is_empty() {
                 return Err("No library assets match that export".into());
             }
-            check_export_paths(&assets, &directory, options.target, options.project.as_deref())?;
+            check_export_paths(&assets, &directory, options.target, options.collection.as_deref())?;
             let mut exported = Vec::new();
             let mut failed = Vec::new();
             let mut errors = Vec::new();
@@ -1360,8 +1361,8 @@ pub fn dispatch(
                 info_json(&moved),
             ))
         }
-        "library_edit_project" => {
-            let typed = text("project").ok_or("Missing 'project'")?;
+        "library_edit_collection" => {
+            let typed = text("collection").ok_or("Missing 'collection'")?;
             let new_name = optional_nonempty("new_name")?;
             let assets = |key: &str| -> Result<Vec<AssetInfo>, String> {
                 args[key]
@@ -1376,32 +1377,32 @@ pub fn dispatch(
             if let Some(both) = add.iter().find(|a| remove.iter().any(|r| r.path == a.path)) {
                 return Err(format!("'{}' is in both 'add' and 'remove'", both.reference()));
             }
-            let mut project = match find_project(&root, typed) {
-                Ok(project) => project,
-                Err(_) if remove.is_empty() && new_name.is_none() => create_project(&root, typed)?,
+            let mut collection = match find_collection(&root, typed) {
+                Ok(collection) => collection,
+                Err(_) if remove.is_empty() && new_name.is_none() => create_collection(&root, typed)?,
                 Err(e) => return Err(e),
             };
             if let Some(new_name) = new_name {
-                project = rename_project(&root, &project, new_name)?;
+                collection = rename_collection(&root, &collection, new_name)?;
             }
             for (list, member) in [(&add, true), (&remove, false)] {
                 for info in list {
-                    set_in_project(info, &project, member)?;
+                    set_in_collection(info, &collection, member)?;
                 }
             }
-            let assets: Vec<String> = project_assets(&root, &project).iter().map(AssetInfo::reference).collect();
+            let assets: Vec<String> = collection_assets(&root, &collection).iter().map(AssetInfo::reference).collect();
             Ok(IpcResponse::success(
-                format!("Library project '{project}' has {} asset(s)", assets.len()),
-                json!({ "project": project, "assets": assets }),
+                format!("Collection '{collection}' has {} asset(s)", assets.len()),
+                json!({ "collection": collection, "assets": assets }),
             ))
         }
-        "library_delete_project" => {
-            let project = find_project(&root, text("project").ok_or("Missing 'project'")?)?;
-            let count = delete_project(&root, &project)?;
+        "library_delete_collection" => {
+            let collection = find_collection(&root, text("collection").ok_or("Missing 'collection'")?)?;
+            let count = delete_collection(&root, &collection)?;
             Ok(IpcResponse::success(
-                match project.rsplit_once('/') {
-                    Some((parent, _)) => format!("Deleted the folder '{project}'; its {count} asset(s) are now in '{parent}'"),
-                    None => format!("Deleted the library project '{project}'; its {count} asset(s) stay in the library"),
+                match collection.rsplit_once('/') {
+                    Some((parent, _)) => format!("Deleted the folder '{collection}'; its {count} asset(s) are now in '{parent}'"),
+                    None => format!("Deleted the collection '{collection}'; its {count} asset(s) stay in the library"),
                 },
                 json!({}),
             ))
@@ -1612,8 +1613,8 @@ mod tests {
     }
 
     #[test]
-    fn projects_collect_assets_and_follow_them() {
-        let root = temp_root("projects");
+    fn collections_hold_assets_and_follow_them() {
+        let root = temp_root("collections");
         crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
         let mut scene = chair_scene();
         let (mut camera, mut history, mut ui) = (OrbitCamera::default(), UndoHistory::default(), crate::ui::UiState::default());
@@ -1629,105 +1630,109 @@ mod tests {
                 &mut true,
             )
         };
-        let in_project = |name: &str| -> Vec<String> {
-            project_assets(&root, name).iter().map(AssetInfo::reference).collect()
+        let in_collection = |name: &str| -> Vec<String> {
+            collection_assets(&root, name).iter().map(AssetInfo::reference).collect()
         };
         let names = || -> Vec<(String, usize)> {
-            projects(&root, &list(&root)).into_iter().map(|p| (p.name, p.assets)).collect()
+            collections(&root, &list(&root)).into_iter().map(|p| (p.name, p.assets)).collect()
         };
 
-        // Saving can put the asset straight into a project, which is made when it is missing.
+        // Saving can put the asset straight into a collection, which is made when it is missing.
         for (name, group) in [("Oak chair", "Chair"), ("Lamp", "Lamp")] {
             let saved = run("library_save_asset", json!({
-                "name": name, "section": "Furniture", "group": group, "project": "Castle game", "thumbnail": false
+                "name": name, "section": "Furniture", "group": group, "collection": "Castle game", "thumbnail": false
             }));
             assert!(saved.ok, "{}", saved.message);
-            assert_eq!(saved.data["projects"], json!(["Castle game"]));
+            assert_eq!(saved.data["collections"], json!(["Castle game"]));
+            // Libraries made before collections had this name stay readable, and the other way round.
+            let meta = Path::new(saved.data["path"].as_str().unwrap()).with_file_name(format!("{name}.meta.json"));
+            let meta: Value = serde_json::from_slice(&fs::read(meta).unwrap()).unwrap();
+            assert_eq!(meta["projects"], json!(["Castle game"]));
         }
         assert!(!run("library_save_asset", json!({
-            "name": "Unsaved", "section": "Furniture", "group": "Lamp", "project": "a//b", "thumbnail": false
+            "name": "Unsaved", "section": "Furniture", "group": "Lamp", "collection": "a//b", "thumbnail": false
         })).ok);
-        assert!(find_asset(&root, "Unsaved").is_err(), "a wrong project name saves nothing");
+        assert!(find_asset(&root, "Unsaved").is_err(), "a wrong collection name saves nothing");
 
-        // Without a section, assets with one name in two projects stay apart.
-        for project in ["Castle game", "Moon base"] {
+        // Without a section, assets with one name in two collections stay apart.
+        for collection in ["Castle game", "Moon base"] {
             let saved = run("library_save_asset", json!({
-                "name": "Torch", "group": "Lamp", "project": project, "thumbnail": false
+                "name": "Torch", "group": "Lamp", "collection": collection, "thumbnail": false
             }));
             assert!(saved.ok, "{}", saved.message);
-            assert_eq!(saved.data["asset"], json!(format!("{project}/General/Torch")));
+            assert_eq!(saved.data["asset"], json!(format!("{collection}/General/Torch")));
             let info = find_asset(&root, saved.data["asset"].as_str().unwrap()).unwrap();
             delete_asset(&root, &info).unwrap();
         }
-        delete_project(&root, "Moon base").unwrap();
+        delete_collection(&root, "Moon base").unwrap();
         fs::remove_dir_all(root.join(TRASH_DIR)).unwrap();
 
-        // One asset in two projects; the name's capitals do not make another project.
-        let edited = run("library_edit_project", json!({ "project": "Beach level", "add": ["lamp"] }));
+        // One asset in two collections; the name's capitals do not make another collection.
+        let edited = run("library_edit_collection", json!({ "collection": "Beach level", "add": ["lamp"] }));
         assert!(edited.ok, "{}", edited.message);
-        assert!(run("library_edit_project", json!({ "project": "CASTLE GAME", "add": ["lamp"] })).ok);
-        assert!(run("library_edit_project", json!({ "project": "Empty one" })).ok);
+        assert!(run("library_edit_collection", json!({ "collection": "CASTLE GAME", "add": ["lamp"] })).ok);
+        assert!(run("library_edit_collection", json!({ "collection": "Empty one" })).ok);
         assert_eq!(names(), [("Beach level".into(), 1), ("Castle game".into(), 2), ("Empty one".into(), 0)]);
-        let listed = run("library_list", json!({ "project": "beach level" }));
+        let listed = run("library_list", json!({ "collection": "beach level" }));
         assert_eq!(listed.data["sections"][0]["subsections"][0]["assets"].as_array().unwrap().len(), 1);
-        assert_eq!(listed.data["projects"].as_array().unwrap().len(), 3);
+        assert_eq!(listed.data["collections"].as_array().unwrap().len(), 3);
 
         // A mistake changes nothing.
         for args in [
-            json!({ "project": "Beach level", "add": ["Oak chair", "Missing"] }),
-            json!({ "project": "Beach level", "add": ["Oak chair"], "remove": ["Oak chair"] }),
-            json!({ "project": "Baech level", "remove": ["Lamp"] }),
-            json!({ "project": "Beach level", "new_name": "castle game" }),
+            json!({ "collection": "Beach level", "add": ["Oak chair", "Missing"] }),
+            json!({ "collection": "Beach level", "add": ["Oak chair"], "remove": ["Oak chair"] }),
+            json!({ "collection": "Baech level", "remove": ["Lamp"] }),
+            json!({ "collection": "Beach level", "new_name": "castle game" }),
         ] {
-            assert!(!run("library_edit_project", args.clone()).ok, "{args}");
+            assert!(!run("library_edit_collection", args.clone()).ok, "{args}");
         }
-        assert_eq!(in_project("Beach level"), ["Furniture/General/Lamp"]);
+        assert_eq!(in_collection("Beach level"), ["Furniture/General/Lamp"]);
         assert_eq!(names().len(), 3);
 
-        // Projects follow an asset that moves, is saved again or comes back from the trash.
+        // Collections follow an asset that moves, is saved again or comes back from the trash.
         assert!(run("library_move_asset", json!({ "asset": "Lamp", "section": "Lights", "name": "Desk lamp" })).ok);
         assert!(run("library_save_asset", json!({
             "name": "desk LAMP", "section": "Lights", "group": "Lamp", "overwrite": true, "thumbnail": false
         })).ok);
-        assert_eq!(in_project("Beach level"), ["Lights/General/Desk lamp"]);
+        assert_eq!(in_collection("Beach level"), ["Lights/General/Desk lamp"]);
         let info = find_asset(&root, "Desk lamp").unwrap();
         delete_asset(&root, &info).unwrap();
-        assert!(in_project("Beach level").is_empty());
+        assert!(in_collection("Beach level").is_empty());
         for entry in fs::read_dir(root.join(TRASH_DIR)).unwrap().flatten() {
             let file = entry.file_name().into_string().unwrap();
             let file = file.split_once("General - ").unwrap().1.to_string();
             fs::rename(entry.path(), root.join("Lights/General").join(file)).unwrap();
         }
-        assert_eq!(in_project("Beach level"), ["Lights/General/Desk lamp"]);
+        assert_eq!(in_collection("Beach level"), ["Lights/General/Desk lamp"]);
 
         // An asset copied in without its summary gets a complete one.
         fs::remove_file(meta_path(&info)).unwrap();
-        assert!(run("library_edit_project", json!({ "project": "Beach level", "add": ["Desk lamp"] })).ok);
+        assert!(run("library_edit_collection", json!({ "collection": "Beach level", "add": ["Desk lamp"] })).ok);
         let info = find_asset(&root, "Desk lamp").unwrap();
         assert_eq!((info.parts, info.faces), (1, 6));
 
         let out = root.join("exported");
-        assert!(run("library_export", json!({ "directory": out, "project": "beach level" })).ok);
+        assert!(run("library_export", json!({ "directory": out, "collection": "beach level" })).ok);
         assert!(out.join("beach_level/desk_lamp.glb").exists() && !out.join("furniture").exists());
-        assert!(!run("library_export", json!({ "directory": out, "project": "Nope" })).ok);
+        assert!(!run("library_export", json!({ "directory": out, "collection": "Nope" })).ok);
 
-        assert!(run("library_edit_project", json!({ "project": "beach level", "new_name": "Harbour" })).ok);
-        assert_eq!(in_project("Harbour"), ["Lights/General/Desk lamp"]);
-        assert!(run("library_edit_project", json!({ "project": "Harbour", "remove": ["Desk lamp"] })).ok);
+        assert!(run("library_edit_collection", json!({ "collection": "beach level", "new_name": "Harbour" })).ok);
+        assert_eq!(in_collection("Harbour"), ["Lights/General/Desk lamp"]);
+        assert!(run("library_edit_collection", json!({ "collection": "Harbour", "remove": ["Desk lamp"] })).ok);
         assert_eq!(names(), [("Castle game".into(), 1), ("Empty one".into(), 0), ("Harbour".into(), 0)]);
-        assert!(run("library_delete_project", json!({ "project": "castle game" })).ok);
+        assert!(run("library_delete_collection", json!({ "collection": "castle game" })).ok);
         assert_eq!(names().len(), 2);
-        assert!(find_asset(&root, "Oak chair").is_ok(), "assets outlive their project");
+        assert!(find_asset(&root, "Oak chair").is_ok(), "assets outlive their collection");
 
         // A damaged list is reported and never written over.
-        fs::write(root.join(PROJECTS_FILE), b"not json").unwrap();
-        assert!(!run("library_edit_project", json!({ "project": "New one" })).ok);
-        assert_eq!(fs::read(root.join(PROJECTS_FILE)).unwrap(), b"not json");
+        fs::write(root.join(COLLECTIONS_FILE), b"not json").unwrap();
+        assert!(!run("library_edit_collection", json!({ "collection": "New one" })).ok);
+        assert_eq!(fs::read(root.join(COLLECTIONS_FILE)).unwrap(), b"not json");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn projects_have_folders() {
+    fn collections_have_folders() {
         let root = temp_root("folders");
         crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
         let mut scene = chair_scene();
@@ -1749,62 +1754,62 @@ mod tests {
             assert!(response.ok, "{tool} {args}: {}", response.message);
             response.data
         };
-        let places = |name: &str| find_asset(&root, name).unwrap().projects;
+        let places = |name: &str| find_asset(&root, name).unwrap().collections;
         let tree = || -> Vec<String> {
-            projects(&root, &list(&root)).iter().map(|p| format!("{} {}", p.name, p.assets)).collect()
+            collections(&root, &list(&root)).iter().map(|p| format!("{} {}", p.name, p.assets)).collect()
         };
 
         // A folder is made with the ones above it, and a name is only taken in one folder.
         for place in ["Castle game/Props/Lighting", "Castle game / Props", "Beach level"] {
-            ok("library_save_asset", json!({ "name": "Torch", "group": "Lamp", "project": place, "thumbnail": false }));
+            ok("library_save_asset", json!({ "name": "Torch", "group": "Lamp", "collection": place, "thumbnail": false }));
         }
         assert_eq!(tree(), ["Beach level 1", "Castle game 2", "Castle game/Props 2", "Castle game/Props/Lighting 1"]);
-        let again = json!({ "name": "torch", "group": "Lamp", "project": "castle game/props", "thumbnail": false });
+        let again = json!({ "name": "torch", "group": "Lamp", "collection": "castle game/props", "thumbnail": false });
         assert!(!accepted_without_overwrite(&root, &again), "a taken name needs overwrite");
         let props = "Castle game/Props/Torch";
         assert_eq!(places(props), ["Castle game/Props"]);
 
-        // Moving inside a project keeps its other projects; the freed name can be used again.
-        ok("library_edit_project", json!({ "project": "Beach level/Night", "add": [props] }));
-        ok("library_edit_project", json!({ "project": "castle GAME/Weapons", "add": [props] }));
+        // Moving inside a collection keeps its other collections; the freed name can be used again.
+        ok("library_edit_collection", json!({ "collection": "Beach level/Night", "add": [props] }));
+        ok("library_edit_collection", json!({ "collection": "castle GAME/Weapons", "add": [props] }));
         assert_eq!(places(props), ["Beach level/Night", "Castle game/Weapons"]);
-        let second = ok("library_save_asset", json!({ "name": "Torch", "group": "Lamp", "project": "Castle game/Props", "thumbnail": false }));
+        let second = ok("library_save_asset", json!({ "name": "Torch", "group": "Lamp", "collection": "Castle game/Props", "thumbnail": false }));
         assert_eq!(second["asset"], json!("Castle game/Props 2/Torch"));
         assert_eq!(places(props), ["Beach level/Night", "Castle game/Weapons"], "the moved one is not replaced");
 
-        // A filter includes the folders below; export writes the project's folders.
-        let listed = ok("library_list", json!({ "project": "castle game/props" }));
+        // A filter includes the folders below; export writes the collection's folders.
+        let listed = ok("library_list", json!({ "collection": "castle game/props" }));
         assert_eq!(listed["sections"][0]["subsections"].as_array().unwrap().len(), 2);
         let out = root.join("exported");
-        ok("library_export", json!({ "directory": out, "project": "Castle game" }));
+        ok("library_export", json!({ "directory": out, "collection": "Castle game" }));
         for file in ["weapons/torch.glb", "props/torch.glb", "props/lighting/torch.glb"] {
             assert!(out.join("castle_game").join(file).exists(), "{file}");
         }
 
         // Renaming a folder keeps what is below it; a sibling's name is refused.
-        ok("library_edit_project", json!({ "project": "Castle game/Props", "new_name": "Items" }));
+        ok("library_edit_collection", json!({ "collection": "Castle game/Props", "new_name": "Items" }));
         assert_eq!(places("Castle game/Props - Lighting/Torch"), ["Castle game/Items/Lighting"]);
-        assert!(rename_project(&root, "Castle game/Items", "weapons").is_err());
-        assert!(rename_project(&root, "Castle game/Items", "a/b").is_err());
-        ok("library_edit_project", json!({ "project": "Castle game", "new_name": "Fortress" }));
+        assert!(rename_collection(&root, "Castle game/Items", "weapons").is_err());
+        assert!(rename_collection(&root, "Castle game/Items", "a/b").is_err());
+        ok("library_edit_collection", json!({ "collection": "Castle game", "new_name": "Fortress" }));
         assert_eq!(places(props), ["Beach level/Night", "Fortress/Weapons"]);
 
-        // Taken out of a folder an asset is in the project; a deleted folder leaves its assets above.
-        ok("library_edit_project", json!({ "project": "Fortress/Weapons", "remove": [props] }));
+        // Taken out of a folder an asset is in the collection; a deleted folder leaves its assets above.
+        ok("library_edit_collection", json!({ "collection": "Fortress/Weapons", "remove": [props] }));
         assert_eq!(places(props), ["Beach level/Night", "Fortress"]);
-        ok("library_delete_project", json!({ "project": "Fortress/Items/Lighting" }));
+        ok("library_delete_collection", json!({ "collection": "Fortress/Items/Lighting" }));
         assert_eq!(places("Castle game/Props - Lighting/Torch"), ["Fortress/Items"]);
-        ok("library_delete_project", json!({ "project": "Fortress" }));
+        ok("library_delete_collection", json!({ "collection": "Fortress" }));
         assert_eq!(tree(), ["Beach level 2", "Beach level/Night 1"]);
         assert_eq!(list(&root).iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets).count(), 4);
-        assert!(create_project(&root, "a/b/c/d/e/f/g/h/i").is_err() && create_project(&root, "a//b").is_err());
+        assert!(create_collection(&root, "a/b/c/d/e/f/g/h/i").is_err() && create_collection(&root, "a//b").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
     /// Whether saving with `args` would be accepted, without the scene the other calls share.
     fn accepted_without_overwrite(root: &Path, args: &Value) -> bool {
-        let project = clean_project_path(args["project"].as_str().unwrap()).unwrap();
-        let (section, subsection, taken) = place_for(&list(root), args["name"].as_str().unwrap(), &project);
+        let collection = clean_collection_path(args["collection"].as_str().unwrap()).unwrap();
+        let (section, subsection, taken) = place_for(&list(root), args["name"].as_str().unwrap(), &collection);
         assert!(taken);
         save_asset(root, &chair_scene(), &[2], options(&section, &subsection, args["name"].as_str().unwrap())).is_ok()
     }

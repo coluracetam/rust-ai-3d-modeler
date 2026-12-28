@@ -122,8 +122,8 @@
       <li><a href="#library_move_asset">library_move_asset</a></li>
       <li><a href="#library_delete_asset">library_delete_asset</a></li>
       <li><a href="#library_delete_section">library_delete_section</a></li>
-      <li><a href="#library_edit_project">library_edit_project</a></li>
-      <li><a href="#library_delete_project">library_delete_project</a></li>
+      <li><a href="#library_edit_collection">library_edit_collection</a></li>
+      <li><a href="#library_delete_collection">library_delete_collection</a></li>
     </ul>
     <p>The app itself</p>
     <ul>
@@ -868,11 +868,11 @@
 <section id="asset-library">
 <h2>Asset library</h2>
 <h3 id="library_list"><code>library_list</code></h3>
-<p>List the asset library: reusable models shared by every scene. The user sees it as library projects with their assets; on disk, assets are filed as sections &gt; subsections &gt; assets. Each asset reports its 'asset' reference (Section/Subsection/Name), part and face counts, size, thumbnail path and the library projects it is in. A library project is a named collection of assets, not a saved scene. It can have folders, written as a path: 'Castle game/Props/Lighting'.</p>
+<p>List the asset library: reusable models shared by every scene. It has collections, such as one for each game, and a collection has folders and assets. A folder is written as a path: 'Castle game/Props/Lighting'. Each asset reports the collections it is in, part and face counts, size, thumbnail path and its 'asset' reference (Section/Subsection/Name), which says where its files are kept on disk. The user does not see sections.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>project</code></td><td>text</td><td>Only list assets in this library project, or in a folder of it: 'Castle game/Props'.</td></tr>
+<tr><td><code>collection</code></td><td>text</td><td>Only list assets in this collection, or in a folder of it: 'Castle game/Props'.</td></tr>
 <tr><td><code>search</code></td><td>text</td><td>Only list assets whose name, description or tags contain this text.</td></tr>
 <tr><td><code>section</code></td><td>text</td><td>Only list this section.</td></tr>
 </tbody></table></div>
@@ -885,13 +885,13 @@
 <tbody>
 <tr><td><code>name</code> <b>needed</b></td><td>text</td><td>Asset name, e.g. 'Oak chair'.</td></tr>
 <tr><td><code>all</code></td><td>true or false</td><td>Save the whole model: every visible part, as one asset.</td></tr>
+<tr><td><code>collection</code></td><td>text</td><td>Put the asset in this collection, or in a folder of it: 'Castle game/Props'. Created if missing.</td></tr>
 <tr><td><code>description</code></td><td>text</td><td>Optional note shown in the library.</td></tr>
 <tr><td><code>group</code></td><td>text</td><td>Save every part named 'Group/…', e.g. 'Chair'.</td></tr>
 <tr><td><code>names</code></td><td>list of texts</td><td>Parts to save, by name.</td></tr>
 <tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Parts to save, by id.</td></tr>
 <tr><td><code>overwrite</code></td><td>true or false</td><td>Replace an asset with the same name (default false).</td></tr>
-<tr><td><code>project</code></td><td>text</td><td>Also put the asset in this library project, or in a folder of it: 'Castle game/Props'. Created if missing.</td></tr>
-<tr><td><code>section</code></td><td>text</td><td>Library section, e.g. 'Furniture' (default: the project's name, or 'General'. Best left out when you give a project). Created if missing.</td></tr>
+<tr><td><code>section</code></td><td>text</td><td>Where the files go on disk, e.g. 'Furniture' (default: the collection's name, or 'General'). Best left out: the user sees collections, not sections.</td></tr>
 <tr><td><code>subsection</code></td><td>text</td><td>Subsection inside the section, e.g. 'Chairs' (default 'General'). Created if missing.</td></tr>
 <tr><td><code>tags</code></td><td>list of texts</td><td>Optional search tags.</td></tr>
 <tr><td><code>thumbnail</code></td><td>true or false</td><td>Render a thumbnail (default true).</td></tr>
@@ -907,7 +907,7 @@
 <tr><td><code>scale</code></td><td>number</td><td>Uniform scale factor (default 1).</td></tr>
 </tbody></table></div>
 <h3 id="library_export"><code>library_export</code></h3>
-<p>Export library assets as .glb files for Godot or Blender into 'directory', one file per asset under section/subsection folders. For Godot, point it inside the project (e.g. &lt;project&gt;/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given section / subsection / project) is exported.</p>
+<p>Export library assets as .glb files for Godot or Blender into 'directory', one file per asset. A collection is written with its own folders, anything else under section/subsection folders. For Godot, point it inside the project (e.g. &lt;project&gt;/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given collection / section / subsection) is exported.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -915,10 +915,10 @@
 <tr><td><code>asset</code></td><td>text</td><td>Export only this asset: 'Section/Subsection/Name', or a unique name.</td></tr>
 <tr><td><code>assets</code></td><td>list of texts</td><td>Exact asset references to export in one request. Use instead of asset, section or subsection.</td></tr>
 <tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake each asset's colours into one texture embedded in its .glb (UVs and a base colour texture instead of vertex colours), so painted detail survives a small max_triangles. Hidden faces are dropped.</td></tr>
+<tr><td><code>collection</code></td><td>text</td><td>Export only the assets in this collection, or in a folder of it, into the collection's own folders: castle_game/props/torch.glb.</td></tr>
 <tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Godot only: collision nodes the importer turns into a StaticBody3D. Default none.</td></tr>
 <tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed.</td></tr>
 <tr><td><code>merge</code></td><td>true or false</td><td>Join parts that share a material (default true for godot, false for blender).</td></tr>
-<tr><td><code>project</code></td><td>text</td><td>Export only the assets in this library project, or in a folder of it, into the project's own folders: castle_game/props/torch.glb.</td></tr>
 <tr><td><code>scale</code></td><td>number</td><td>Uniform scale (default 1).</td></tr>
 <tr><td><code>section</code></td><td>text</td><td>Export only this section.</td></tr>
 <tr><td><code>subsection</code></td><td>text</td><td>Export only this subsection.</td></tr>
@@ -926,7 +926,7 @@
 <tr><td><code>texture_size</code></td><td>whole number</td><td>Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller one is written when it holds all the detail.</td></tr>
 </tbody></table></div>
 <h3 id="library_create_section"><code>library_create_section</code></h3>
-<p>Create a library section, or a subsection inside it.</p>
+<p>Create a section, or a subsection inside it: a place on disk for the files of assets. To group assets for the user, use library_edit_collection.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -934,7 +934,7 @@
 <tr><td><code>subsection</code></td><td>text</td><td>Subsection to create inside the section.</td></tr>
 </tbody></table></div>
 <h3 id="library_move_asset"><code>library_move_asset</code></h3>
-<p>Move a library asset to another section/subsection and/or rename it. Omitted fields keep their current value.</p>
+<p>Rename a library asset, and/or move its files to another section/subsection. It stays in its collections; library_edit_collection changes those. Omitted fields keep their current value.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -960,23 +960,23 @@
 <tr><td><code>section</code> <b>needed</b></td><td>text</td><td>Section name.</td></tr>
 <tr><td><code>subsection</code></td><td>text</td><td>Delete only this subsection.</td></tr>
 </tbody></table></div>
-<h3 id="library_edit_project"><code>library_edit_project</code></h3>
-<p>Create a library project, put assets in it, take assets out, or rename it. A library project is a named collection of assets, such as everything for one game; it is not a saved scene. Give it folders to keep a larger project in order, such as 'Castle game/Props/Lighting'. An asset can be in several projects, but in one folder of each: adding it to another folder moves it.</p>
+<h3 id="library_edit_collection"><code>library_edit_collection</code></h3>
+<p>Create a collection in the asset library, put assets in it, take assets out, or rename it. A collection holds the assets that belong together, such as everything for one game. Give it folders to keep a larger one in order, such as 'Castle game/Props/Lighting'. An asset can be in several collections, but in one folder of each: adding it to another folder moves it.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>project</code> <b>needed</b></td><td>text</td><td>Project, or a folder in it: 'Castle game/Props'. Created if missing, unless you pass remove or new_name.</td></tr>
+<tr><td><code>collection</code> <b>needed</b></td><td>text</td><td>Collection, or a folder in it: 'Castle game/Props'. Created if missing, unless you pass remove or new_name.</td></tr>
 <tr><td><code>add</code></td><td>list of texts</td><td>Assets to put in it: 'Section/Subsection/Name', or just the name when it is unique.</td></tr>
-<tr><td><code>new_name</code></td><td>text</td><td>New name for the project, or for the last folder of the path.</td></tr>
-<tr><td><code>remove</code></td><td>list of texts</td><td>Assets to take out of it. They stay in the library, and out of a folder they stay in the project.</td></tr>
+<tr><td><code>new_name</code></td><td>text</td><td>New name for the collection, or for the last folder of the path.</td></tr>
+<tr><td><code>remove</code></td><td>list of texts</td><td>Assets to take out of it. They stay in the library, and out of a folder they stay in the collection.</td></tr>
 </tbody></table></div>
-<h3 id="library_delete_project"><code>library_delete_project</code></h3>
-<p>Delete a library project, whose assets stay in the library, or a folder of it, whose assets move up one level. Only do this when the user asks.</p>
+<h3 id="library_delete_collection"><code>library_delete_collection</code></h3>
+<p>Delete a collection, whose assets stay in the library, or a folder of it, whose assets move up one level. Only do this when the user asks.</p>
 <p><b>Undo does not bring this back.</b></p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>project</code> <b>needed</b></td><td>text</td><td>Project, or a folder in it: 'Castle game/Props'.</td></tr>
+<tr><td><code>collection</code> <b>needed</b></td><td>text</td><td>Collection, or a folder in it: 'Castle game/Props'.</td></tr>
 </tbody></table></div>
 </section>
 
