@@ -176,3 +176,51 @@ fn projects_from_before_still_open() {
     scene.validate().unwrap();
     assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
 }
+
+/// The answer once held every marked face several times over, with a hash for each: 130 KB for one
+/// comment on a sphere, which is more than most agents can read.
+#[test]
+fn a_comment_on_a_dense_part_stays_short() {
+    let mut e = Editor::new();
+    let ball = e.scene.add_mesh_object("Ball", Mesh::sphere(1.0, 48, 48), [0.5; 3]);
+    let id = e.scene.objects[ball].id;
+    let mark = |e: &mut Editor, faces: std::ops::Range<usize>, text: &str| {
+        e.scene.clear_all_selections();
+        e.scene.selected_object = Some(ball);
+        e.scene.objects[ball].mesh.selected_faces = faces.collect();
+        e.scene.add_comment_for_selection(text, 0.3).unwrap().id
+    };
+    let large = mark(&mut e, 0..1800, "Make this rougher");
+    let small = mark(&mut e, 2000..2100, "And this darker");
+
+    let comments = ok(&mut e, "get_comments", json!({}));
+    let info = ok(&mut e, "get_scene_info", json!({}));
+    let focused = ok(&mut e, "select_comment_region", json!({ "comment_id": large }));
+    for (what, answer) in [("get_comments", &comments), ("get_scene_info", &info), ("select_comment_region", &focused)] {
+        let text = crate::mcp_content::compact(answer.clone());
+        assert!(text.len() < 8_000, "{what}: {} bytes", text.len());
+        assert!(!text.contains("face_signatures") && !text.contains("topology_hash"), "{what}");
+    }
+
+    let place = |id: u64| &comments["comments"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["targets"][0];
+    assert_eq!(place(small)["selected_faces"].as_array().unwrap().len(), 100);
+    assert_eq!(place(small)["selected_faces_left_out"], Value::Null);
+    assert_eq!(place(large)["selected_faces_count"], 1800);
+    assert_eq!(place(large)["selected_faces"], Value::Null);
+
+    // What the answer says instead is true: the region is selected, and its faces can be listed.
+    assert!(place(large)["selected_faces_left_out"].as_str().unwrap().contains("query_geometry"));
+    assert_eq!(e.scene.objects[ball].mesh.selected_faces, (0..1800).collect());
+    let listed = ok(&mut e, "query_geometry", json!({ "object_id": id, "max_faces": 2000 }));
+    assert_eq!(listed["faces"].as_array().unwrap().len(), 1800);
+}
+
+#[test]
+fn moving_the_camera_answers_with_the_camera_only() {
+    let mut e = Editor::new();
+    let view = ok(&mut e, "set_camera_and_viewport", json!({ "yaw_deg": 90, "distance": 7.5, "shading": "clay" }));
+    assert_eq!((&view["camera"]["yaw_deg"], &view["camera"]["distance"]), (&json!(90.0), &json!(7.5)));
+    assert_eq!(view["objects"], Value::Null);
+    // It is the same description as in the whole scene.
+    assert_eq!(ok(&mut e, "get_scene_info", json!({}))["camera"], view["camera"]);
+}

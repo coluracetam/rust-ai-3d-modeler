@@ -56,6 +56,7 @@ use crate::renderer::{Renderer3D, ViewportShading};
 use crate::scene::Scene;
 use crate::ui::{SmartSelectMode, UiState, draw_ui, update_pending_anchor_from_selection};
 use glam::{Vec2, Vec3};
+use std::io::IsTerminal;
 use std::sync::{Arc, mpsc};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -1987,10 +1988,14 @@ fn main() {
                             )
                         })
                     });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&resp).unwrap_or_default()
-                    );
+                    let mut answer = serde_json::json!(resp);
+                    mcp_content::shorten_numbers(&mut answer);
+                    // Laid out for a person at a terminal, on one line for an agent or a script.
+                    if std::io::stdout().is_terminal() {
+                        println!("{answer:#}");
+                    } else {
+                        println!("{answer}");
+                    }
                 }
                 Err(e) => {
                     eprintln!("Invalid --cmd JSON: {e}");

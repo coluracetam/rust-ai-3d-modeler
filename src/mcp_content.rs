@@ -51,6 +51,32 @@ pub fn tools_with_hints() -> Value {
     tools
 }
 
+/// An answer as text for an agent, which pays for every character it reads: on one line, with
+/// numbers no longer than they have to be.
+pub fn compact(mut answer: Value) -> String {
+    shorten_numbers(&mut answer);
+    answer.to_string()
+}
+
+/// Writes the 32-bit numbers of the scene the way they were given: 0.78, where JSON's 64 bits make
+/// 0.7799999713897705 of it. Both are the same number to the app.
+pub fn shorten_numbers(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(shorten_numbers),
+        Value::Object(fields) => fields.values_mut().for_each(shorten_numbers),
+        Value::Number(number) if number.is_f64() => {
+            let wide = number.as_f64().unwrap_or_default();
+            let narrow = wide as f32;
+            if f64::from(narrow) == wide
+                && let Some(short) = narrow.to_string().parse().ok().and_then(serde_json::Number::from_f64)
+            {
+                *number = short;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Longest side of a picture sent to an agent. Models shrink larger ones, so more only costs time.
 const MAX_PICTURE_SIDE: u32 = 1568;
 /// Pictures sent with one batch; the files of the others are still there.
@@ -127,6 +153,23 @@ mod tests {
         let png = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
         let image = image::load_from_memory(&png).unwrap();
         (image.width(), image.height())
+    }
+
+    #[test]
+    fn numbers_are_short_and_stay_the_same_number() {
+        let given = [0.78f32, 0.85, -3.4, 8.2, 1.0, 0.0, 1e-7, 1e9, 123456.79, f32::MIN_POSITIVE, f32::MAX, 1.0 / 3.0];
+        let answer = json!({ "data": { "given": given, "share": 0.842f64, "third": 1.0f64 / 3.0, "id": u64::MAX, "text": "0.7799999713897705" } });
+        let text = compact(answer);
+        assert!(text.starts_with(r#"{"data":{"given":[0.78,0.85,-3.4,8.2,1.0,0.0,"#), "{text}");
+
+        let read: Value = serde_json::from_str(&text).unwrap();
+        let back: Vec<f32> = serde_json::from_value(read["data"]["given"].clone()).unwrap();
+        assert_eq!(back, given);
+        // Numbers with more than 32 bits, whole numbers and text are not touched.
+        assert_eq!(read["data"]["share"], 0.842);
+        assert_eq!(read["data"]["third"], 1.0 / 3.0);
+        assert_eq!(read["data"]["id"], u64::MAX);
+        assert_eq!(read["data"]["text"], "0.7799999713897705");
     }
 
     #[test]
