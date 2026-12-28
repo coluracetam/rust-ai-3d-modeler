@@ -3348,7 +3348,12 @@ fn library_group_heading(
             ui.label(RichText::new(icon::CARET_RIGHT).size(11.0).color(SUBTLE));
         }
         ui.label(semibold(place_name(place), 15.0));
-        ui.label(small_muted(plural(count, "asset", "assets")));
+        // The list on the left also counts what is in the folders.
+        match (count, has_folders(&state.library.projects, place)) {
+            (0, true) => {}
+            (_, true) => _ = ui.label(small_muted(plural(count, "asset", "assets") + " here")),
+            _ => _ = ui.label(small_muted(plural(count, "asset", "assets"))),
+        }
         let add = ui
             .button(icon_text(icon::PLUS, "Add assets"))
             .on_hover_text(if is_folder { "Choose which assets are in this folder" } else { "Choose which assets are in this project" });
@@ -3459,7 +3464,7 @@ fn library_picker(ctx: &egui::Context, state: &mut UiState, root: &std::path::Pa
             // Opaque: it lies over the names and pictures of other cards.
             overlay_frame().fill(CARD_HI).show(ui, |ui| {
                 ui.set_width(250.0);
-                let list = egui::ScrollArea::vertical().max_height(260.0);
+                let list = egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]);
                 match (&picker.of, asset) {
                     (PickerFor::Project(project), _) => {
                         truncated(ui, semibold(format!("Assets in “{}”", place_label(project)), 13.5), project);
@@ -4527,7 +4532,10 @@ fn draw_library_view(
             .order(egui::Order::Tooltip)
             .interactable(false)
             .fixed_pos(pos + egui::vec2(14.0, 10.0))
-            .show(ctx, |ui| overlay_frame().show(ui, |ui| ui.label(semibold(&drag.name, 13.5))));
+            .show(ctx, |ui| {
+                // The area is as wide as the last name that was dragged.
+                overlay_frame().show(ui, |ui| ui.add(egui::Label::new(semibold(&drag.name, 13.5)).extend()))
+            });
     }
 
     if rescan {
@@ -7324,6 +7332,10 @@ mod library_view_tests {
         let heading = *place(&texts, "Castle game").iter().find(|p| p.x > 340.0).unwrap();
         drag(&mut state, picture(&texts), heading + egui::vec2(600.0, 60.0));
         assert_eq!(in_project("Lamp"), ["Castle game"]);
+        // A heading counts only its own assets, and says so when there are folders below it.
+        let texts = frame(&mut state, vec![]);
+        assert_eq!(place(&texts, "2 assets here").len(), 1, "the lamp and the torch");
+        assert_eq!(place(&texts, "0 assets").len(), 1, "the empty folder");
         // Dropped nowhere, it stays.
         let texts = frame(&mut state, vec![]);
         drag(&mut state, picture(&texts), egui::pos2(5.0, 5.0));
