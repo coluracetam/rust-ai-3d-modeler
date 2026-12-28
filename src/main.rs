@@ -11,6 +11,7 @@ pub mod codec;
 mod copy_tests;
 pub mod camera;
 pub mod gizmo;
+mod groups;
 pub mod gltf;
 #[cfg(test)]
 mod guide;

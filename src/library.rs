@@ -944,7 +944,7 @@ pub fn save_export_prefs(root: &Path, prefs: &ExportPrefs) {
 }
 
 /// A group name not used by any part yet: `Chair`, then `Chair 2`, `Chair 3`…
-fn unique_group(scene: &Scene, base: &str) -> String {
+pub fn unique_group(scene: &Scene, base: &str) -> String {
     let taken = |candidate: &str| {
         let prefix = format!("{}/", candidate.to_lowercase());
         scene.objects.iter().any(|o| {

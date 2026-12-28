@@ -365,7 +365,11 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
         let id = args[key].as_u64()?;
         scene.objects.iter().find(|o| o.id == id).map(|o| short(&o.name))
     };
-    let part = || by_id("object_id").or_else(|| named("name")).unwrap_or_else(|| "the selected part".into());
+    let several = || args["object_ids"].as_array().map(|ids| format!("{} parts", ids.len()));
+    let part = || {
+        let one = by_id("object_id").or_else(|| named("name"));
+        one.or_else(|| named("group")).or_else(several).unwrap_or_else(|| "the selected part".into())
+    };
     let new = |kind: &str| named("name").unwrap_or_else(|| kind.to_string());
     let about = args["comment_id"].as_u64().map(|id| format!(" #{id:02}"));
     let (phase, text) = match tool {

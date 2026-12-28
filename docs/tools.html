@@ -300,7 +300,8 @@
 <tr><td><code>cell_height</code></td><td>whole number</td><td>Size of one picture in pixels. Usually 640 by 480.</td></tr>
 <tr><td><code>cell_width</code></td><td>whole number</td><td>Size of one picture in pixels. Usually 640 by 480.</td></tr>
 <tr><td><code>comment_id</code></td><td>whole number</td><td>The number of the comment.</td></tr>
-<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim the camera so this fills the image: the whole scene, the current selection, one part (object_id/name) or a comment's region (comment_id).</td></tr>
+<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim the camera so this fills the image: the whole scene, the current selection, one part (object_id/name) or group, or a comment's region (comment_id). Naming a part or a group is enough for frame=object.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Frame every part named 'Group/…'.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 <tr><td><code>orthographic</code></td><td>true or false</td><td>Without perspective. Off by default.</td></tr>
@@ -316,7 +317,8 @@
 <tbody>
 <tr><td><code>comment_id</code></td><td>whole number</td><td>The number of the comment.</td></tr>
 <tr><td><code>distance</code></td><td>number</td><td>Optional camera orbit distance override.</td></tr>
-<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim and zoom the camera so this fills the image (keeps the current viewing direction; yaw_deg/pitch_deg still apply): the whole scene, the current selection, one part (object_id/name) or a comment's region (comment_id). Use frame=comment for a close-up of what the user asked about.</td></tr>
+<tr><td><code>frame</code></td><td><code>scene</code>, <code>selection</code>, <code>object</code>, <code>comment</code></td><td>Aim and zoom the camera so this fills the image (keeps the current viewing direction; yaw_deg/pitch_deg still apply): the whole scene, the current selection, one part (object_id/name) or group, or a comment's region (comment_id). Use frame=comment for a close-up of what the user asked about. Naming a part or a group is enough for frame=object.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Frame every part named 'Group/…'.</td></tr>
 <tr><td><code>height</code></td><td>whole number from 16 to 4096</td><td>Image height in pixels (default 640).</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
@@ -497,40 +499,49 @@
 <section id="place-and-copy-parts">
 <h2>Place and copy parts</h2>
 <h3 id="transform_object"><code>transform_object</code></h3>
-<p>Move, rotate, scale, rename, or toggle visibility of a scene object (by object_id, name, or currently selected object).</p>
+<p>Move, rotate, scale, rename, or toggle visibility of a scene object (by object_id, name, or currently selected object), or of several as one body: pass group (every part named 'Group/…', such as a chair or an inserted library asset) or object_ids. Several parts turn and scale around <code>pivot</code>, so use this instead of working out a new place for each part.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
+<tr><td><code>group</code></td><td>text</td><td>Change every part named 'Group/…' together.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>Target object name (optional).</td></tr>
-<tr><td><code>new_name</code></td><td>text</td><td>Rename the object.</td></tr>
+<tr><td><code>new_name</code></td><td>text</td><td>Rename the object, or the group.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>Target object ID (optional, defaults to selected object).</td></tr>
-<tr><td><code>position</code></td><td>3 numbers</td><td>Absolute position [x, y, z].</td></tr>
-<tr><td><code>rotate_delta_deg</code></td><td>3 numbers</td><td>Relative Euler rotation offset in degrees.</td></tr>
-<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Absolute Euler rotation [rx, ry, rz] in degrees.</td></tr>
-<tr><td><code>scale</code></td><td>3 numbers</td><td>Scale [sx, sy, sz].</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Change these parts together, by id.</td></tr>
+<tr><td><code>pivot</code></td><td>3 numbers</td><td>With group or object_ids: the point [x, y, z] they turn and scale around, such as a hinge. Default: the centre of their base.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Absolute position [x, y, z]. With group or object_ids: where their pivot goes.</td></tr>
+<tr><td><code>rotate_delta_deg</code></td><td>3 numbers</td><td>Relative Euler rotation offset in degrees. With group or object_ids: the turn around the world axes.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Absolute Euler rotation [rx, ry, rz] in degrees. One part only.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Scale [sx, sy, sz]. With group or object_ids: how many times larger they get, [1, 1, 1] for no change.</td></tr>
 <tr><td><code>translate_delta</code></td><td>3 numbers</td><td>Relative translation offset [dx, dy, dz].</td></tr>
 <tr><td><code>visible</code></td><td>true or false</td><td>Show or hide object.</td></tr>
 </tbody></table></div>
 <h3 id="align_object"><code>align_object</code></h3>
-<p>Move a part so its bounding box lines up with another part's (world axes). Per axis give one of: min, center, max (align that side), after / before (place it just outside the target's far / near side, e.g. y=after stacks it on top), or ground (rest on 0, no target needed). <code>gap</code> adds clearance.</p>
+<p>Move a part so its bounding box lines up with another part's (world axes). Per axis give one of: min, center, max (align that side), after / before (place it just outside the target's far / near side, e.g. y=after stacks it on top), or ground (rest on 0, no target needed). <code>gap</code> adds clearance. Pass group or object_ids to move several parts as one, and target_group to line up with a whole group, e.g. a lamp on a table.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>gap</code></td><td>number</td><td>Space to leave, 0 by default.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Move every part named 'Group/…' together.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Move these parts together, by id.</td></tr>
+<tr><td><code>target_group</code></td><td>text</td><td>Line up with the box around this whole group instead of one part.</td></tr>
 <tr><td><code>target_object_id</code></td><td>whole number</td><td>The part to line up with, by its number. Not needed for <code>ground</code>.</td></tr>
 <tr><td><code>x</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
 <tr><td><code>y</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
 <tr><td><code>z</code></td><td><code>min</code>, <code>center</code>, <code>max</code>, <code>before</code>, <code>after</code>, <code>ground</code></td><td>What to do along this axis. Left out, it stays where it is.</td></tr>
 </tbody></table></div>
 <h3 id="duplicate_object"><code>duplicate_object</code></h3>
-<p>Duplicate the selected or specified object.</p>
+<p>Duplicate the selected or specified object, or several together. A copy of the group 'Chair' becomes the group 'Chair 2', with the same part names in it.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
+<tr><td><code>group</code></td><td>text</td><td>Copy every part named 'Group/…'.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Copy these parts, by id.</td></tr>
+<tr><td><code>offset</code></td><td>3 numbers</td><td>Where the copy goes, seen from the original [dx, dy, dz]. Default [0.6, 0, 0.6] for one part, and beside the original along X for several.</td></tr>
 </tbody></table></div>
 <h3 id="mirror_object"><code>mirror_object</code></h3>
 <p>Mirror a part across the plane through its local origin normal to <code>axis</code>. merge=true (default) adds the reflected half to the same mesh (build half a symmetric part, then mirror; the wall between the halves is removed and faces that are symmetric already are not doubled); merge=false creates a separate mirrored part.</p>
@@ -693,7 +704,7 @@
 <section id="colour-and-texture">
 <h2>Colour and texture</h2>
 <h3 id="set_material"><code>set_material</code></h3>
-<p>Update an object's PBR material, tri-planar procedural 3D shader pattern, emissive glow, or bake mesh Ambient Occlusion (AO), curvature edge wear, height gradients, and upward-facing moss/snow/weathering coats.</p>
+<p>Update an object's PBR material, tri-planar procedural 3D shader pattern, emissive glow, or bake mesh Ambient Occlusion (AO), curvature edge wear, height gradients, and upward-facing moss/snow/weathering coats. Pass group or object_ids to change several parts in one go.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -706,9 +717,11 @@
 <tr><td><code>emission_strength</code></td><td>number</td><td>Emissive glow intensity in 0.0..5.0 (0 = no glow).</td></tr>
 <tr><td><code>flat_shading</code></td><td>true or false</td><td>True for faceted low-poly shading, false for smooth normals with sharp edges (see sharp_angle_deg).</td></tr>
 <tr><td><code>gradient_blend</code></td><td>number</td><td>Vertical gradient blend factor in 0.0..1.0 (default 0.35).</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Change every part named 'Group/…', each by itself: a gradient runs from the bottom to the top of each part.</td></tr>
 <tr><td><code>metallic</code></td><td>number</td><td>Metallic factor in 0.0..1.0.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Change these parts, by id.</td></tr>
 <tr><td><code>pattern</code></td><td><code>none</code>, <code>checker</code>, <code>bricks</code>, <code>stone_blocks</code>, <code>wood_grain</code>, <code>marble</code>, <code>hex_grid</code>, <code>rune_circuit</code></td><td>Tri-planar 3D procedural texture shader pattern.</td></tr>
 <tr><td><code>reset_vertex_colors</code></td><td>true or false</td><td>Reset per-vertex colors to pure white before baking/painting.</td></tr>
 <tr><td><code>roughness</code></td><td>number</td><td>Surface roughness in 0.05..1.0.</td></tr>
