@@ -616,12 +616,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_list",
-            "description": "List the asset library: reusable models shared by every scene. The user sees it as library projects with their assets; on disk, assets are filed as sections > subsections > assets. Each asset reports its 'asset' reference (Section/Subsection/Name), part and face counts, size, thumbnail path and the library projects it is in. A library project is a named collection of assets, not a saved scene. It can have folders, written as a path: 'Castle game/Props/Lighting'.",
+            "description": "List the asset library: reusable models shared by every scene. It has collections, such as one for each game, and a collection has folders and assets. A folder is written as a path: 'Castle game/Props/Lighting'. Each asset reports the collections it is in, part and face counts, size, thumbnail path and its 'asset' reference (Section/Subsection/Name), which says where its files are kept on disk. The user does not see sections.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "section": { "type": "string", "description": "Only list this section." },
-                    "project": { "type": "string", "description": "Only list assets in this library project, or in a folder of it: 'Castle game/Props'." },
+                    "collection": { "type": "string", "description": "Only list assets in this collection, or in a folder of it: 'Castle game/Props'." },
                     "search": { "type": "string", "description": "Only list assets whose name, description or tags contain this text." }
                 }
             }
@@ -638,7 +638,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Asset name, e.g. 'Oak chair'." },
-                    "section": { "type": "string", "description": "Library section, e.g. 'Furniture' (default: the project's name, or 'General'. Best left out when you give a project). Created if missing." },
+                    "section": { "type": "string", "description": "Where the files go on disk, e.g. 'Furniture' (default: the collection's name, or 'General'). Best left out: the user sees collections, not sections." },
                     "subsection": { "type": "string", "description": "Subsection inside the section, e.g. 'Chairs' (default 'General'). Created if missing." },
                     "all": { "type": "boolean", "description": "Save the whole model: every visible part, as one asset." },
                     "object_ids": { "type": "array", "items": { "type": "integer" }, "description": "Parts to save, by id." },
@@ -646,7 +646,7 @@ fn tool_definitions() -> Value {
                     "group": { "type": "string", "description": "Save every part named 'Group/…', e.g. 'Chair'." },
                     "description": { "type": "string", "description": "Optional note shown in the library." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional search tags." },
-                    "project": { "type": "string", "description": "Also put the asset in this library project, or in a folder of it: 'Castle game/Props'. Created if missing." },
+                    "collection": { "type": "string", "description": "Put the asset in this collection, or in a folder of it: 'Castle game/Props'. Created if missing." },
                     "overwrite": { "type": "boolean", "description": "Replace an asset with the same name (default false)." },
                     "thumbnail": { "type": "boolean", "description": "Render a thumbnail (default true)." }
                 },
@@ -669,7 +669,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_export",
-            "description": "Export library assets as .glb files for Godot or Blender into 'directory', one file per asset under section/subsection folders. For Godot, point it inside the project (e.g. <project>/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given section / subsection / project) is exported.",
+            "description": "Export library assets as .glb files for Godot or Blender into 'directory', one file per asset. A collection is written with its own folders, anything else under section/subsection folders. For Godot, point it inside the project (e.g. <project>/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given collection / section / subsection) is exported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -678,7 +678,7 @@ fn tool_definitions() -> Value {
                     "assets": { "type": "array", "items": { "type": "string" }, "description": "Exact asset references to export in one request. Use instead of asset, section or subsection." },
                     "section": { "type": "string", "description": "Export only this section." },
                     "subsection": { "type": "string", "description": "Export only this subsection." },
-                    "project": { "type": "string", "description": "Export only the assets in this library project, or in a folder of it, into the project's own folders: castle_game/props/torch.glb." },
+                    "collection": { "type": "string", "description": "Export only the assets in this collection, or in a folder of it, into the collection's own folders: castle_game/props/torch.glb." },
                     "target": { "type": "string", "enum": ["godot", "blender"], "description": "godot (default): snake_case files, merged parts, optional collision. blender: original names, every part its own object." },
                     "collision": { "type": "string", "enum": ["none", "box", "convex", "part_boxes", "mesh"], "description": "Godot only: collision nodes the importer turns into a StaticBody3D. Default none." },
                     "merge": { "type": "boolean", "description": "Join parts that share a material (default true for godot, false for blender)." },
@@ -692,7 +692,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_create_section",
-            "description": "Create a library section, or a subsection inside it.",
+            "description": "Create a section, or a subsection inside it: a place on disk for the files of assets. To group assets for the user, use library_edit_collection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -704,7 +704,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_move_asset",
-            "description": "Move a library asset to another section/subsection and/or rename it. Omitted fields keep their current value.",
+            "description": "Rename a library asset, and/or move its files to another section/subsection. It stays in its collections; library_edit_collection changes those. Omitted fields keep their current value.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -740,28 +740,28 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "library_edit_project",
-            "description": "Create a library project, put assets in it, take assets out, or rename it. A library project is a named collection of assets, such as everything for one game; it is not a saved scene. Give it folders to keep a larger project in order, such as 'Castle game/Props/Lighting'. An asset can be in several projects, but in one folder of each: adding it to another folder moves it.",
+            "name": "library_edit_collection",
+            "description": "Create a collection in the asset library, put assets in it, take assets out, or rename it. A collection holds the assets that belong together, such as everything for one game. Give it folders to keep a larger one in order, such as 'Castle game/Props/Lighting'. An asset can be in several collections, but in one folder of each: adding it to another folder moves it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Project, or a folder in it: 'Castle game/Props'. Created if missing, unless you pass remove or new_name." },
+                    "collection": { "type": "string", "description": "Collection, or a folder in it: 'Castle game/Props'. Created if missing, unless you pass remove or new_name." },
                     "add": { "type": "array", "items": { "type": "string" }, "description": "Assets to put in it: 'Section/Subsection/Name', or just the name when it is unique." },
-                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Assets to take out of it. They stay in the library, and out of a folder they stay in the project." },
-                    "new_name": { "type": "string", "description": "New name for the project, or for the last folder of the path." }
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Assets to take out of it. They stay in the library, and out of a folder they stay in the collection." },
+                    "new_name": { "type": "string", "description": "New name for the collection, or for the last folder of the path." }
                 },
-                "required": ["project"]
+                "required": ["collection"]
             }
         },
         {
-            "name": "library_delete_project",
-            "description": "Delete a library project, whose assets stay in the library, or a folder of it, whose assets move up one level. Only do this when the user asks.",
+            "name": "library_delete_collection",
+            "description": "Delete a collection, whose assets stay in the library, or a folder of it, whose assets move up one level. Only do this when the user asks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Project, or a folder in it: 'Castle game/Props'." }
+                    "collection": { "type": "string", "description": "Collection, or a folder in it: 'Castle game/Props'." }
                 },
-                "required": ["project"]
+                "required": ["collection"]
             }
         }
     ])

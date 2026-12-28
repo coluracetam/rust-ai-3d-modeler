@@ -2,7 +2,7 @@
 
 ### 📖 [Read the Spatial Studio manual](https://coluracetam.github.io/rust-ai-3d-modeler/)
 
-Everything the app does, step by step and with clips: installing it, connecting your agent, selecting, commenting, reviewing, the asset library with its projects and folders, saving and export. It also lists [every button and field](https://coluracetam.github.io/rust-ai-3d-modeler/controls.html) and [every agent tool](https://coluracetam.github.io/rust-ai-3d-modeler/tools.html).
+Everything the app does, step by step and with clips: installing it, connecting your agent, selecting, commenting, reviewing, the asset library with its collections and folders, saving and export. It also lists [every button and field](https://coluracetam.github.io/rust-ai-3d-modeler/controls.html) and [every agent tool](https://coluracetam.github.io/rust-ai-3d-modeler/tools.html).
 
 ---
 
@@ -136,35 +136,33 @@ You can turn, pan and zoom while comparing. Then decide:
 
 ![Asking for yellow tulips and a smaller vase, watching the agent rebuild them, comparing again and accepting](docs/images/guide/comment-request-changes.gif)
 
-## Asset library: projects and folders
+## Asset library: collections and folders
 
-Save models you want to use again, group them by game, and export all the models of a game together. Every scene and every agent shares the library. The manual explains [all of it](https://coluracetam.github.io/rust-ai-3d-modeler/#library), with the details left out here.
+The library has collections, and a collection has folders and assets. Save models you want to use again, make a collection for each game, and export all the models of a game together. Every scene and every agent shares the library. The manual explains [all of it](https://coluracetam.github.io/rust-ai-3d-modeler/#library), with the details left out here.
 
 ```text
 Asset library
-├── Castle game              a project
+├── Castle game              a collection
 │   ├── Buildings            a folder
 │   │   └── Watchtower       an asset
 │   └── Props
 │       ├── Barrel
 │       └── Lighting         a folder in a folder
 │           └── Torch
-└── Not in a project         assets you have not sorted yet
+└── Not in a collection      assets you have not sorted yet
 ```
-
-A library project is a collection of assets, not a saved scene.
 
 ### Save a model and use it again
 
-Select some parts, open the **Library** tab and click **Save model to library**. Give the asset a name, a project and, if you like, a folder. **Add** puts a copy where you last clicked.
+Select some parts, open the **Library** tab and click **Save model to library**. Give the asset a name, a collection and, if you like, a folder. **Library** in the top bar, or `Ctrl+L`, shows everything you have, and **Add** puts a copy where you last clicked.
 
-![Saving a lamp to the folder Lighting of the project Living room, then adding an armchair from the library to the scene](docs/images/guide/library.gif)
+![Saving a lamp to the folder Lighting of the collection Living room, then adding an armchair from the library to the scene](docs/images/guide/library.gif)
 
-### Make a project
+### Make a collection
 
-Click the plus beside **Projects**, then choose its assets from a list of everything you have.
+Click the plus beside **Collections**, then choose its assets from a list of everything you have.
 
-![Making the project Castle game and switching on a barrel, a torch, a chest, a tower and a crate](docs/images/guide/library-project.gif)
+![Making the collection Castle game and switching on a barrel, a torch, a chest, a tower and a crate](docs/images/guide/library-collection.gif)
 
 ### Sort it into folders
 
@@ -172,21 +170,21 @@ Click the plus beside **Projects**, then choose its assets from a list of everyt
 
 ![Making the folders Buildings, Props and Lighting, then dragging five assets into them](docs/images/guide/library-folders.gif)
 
-### Use one asset in several projects
+### Use one asset in several collections
 
-The stack on a card lists your projects and their folders. The asset is shared, not copied, and has one place in each project.
+The stack on a card lists your collections and their folders. The asset is shared, not copied, and has one place in each collection.
 
-![Switching on the project Beach level for a wooden crate, choosing its folder Props, and starting a new project from a palm tree](docs/images/guide/library-share.gif)
+![Switching on the collection Beach level for a wooden crate, choosing its folder Props, and starting a new collection with a palm tree](docs/images/guide/library-share.gif)
 
 ### Rename and delete
 
-Choose a project or folder, then use the pencil or the bin beside its name. Assets are never deleted with it: from a folder they move up one level, and from a project they stay in the library.
+Choose a collection or folder, then use the pencil or the bin beside its name. Assets are never deleted with it: from a folder they move up one level, and from a collection they stay in the library.
 
-![Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the project Living room and finding its assets under Not in a project](docs/images/guide/library-tidy.gif)
+![Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the collection Living room and finding its assets under Not in a collection](docs/images/guide/library-tidy.gif)
 
 ### Export to Godot or Blender
 
-Choose a project and click **Export**. Each asset becomes its own `.glb` in the project's own folders, such as `castle_game/props/lighting/torch.glb`.
+Choose a collection and click **Export**. Each asset becomes its own `.glb` in the collection's own folders, such as `castle_game/props/lighting/torch.glb`.
 
 ![Exporting the five assets of Castle game into a Godot project](docs/images/guide/library-export.gif)
 
@@ -194,9 +192,9 @@ Choose a project and click **Export**. Each asset becomes its own `.glb` in the 
 
 ## Spatial Studio review workspace
 
-The studio has a single slim header (project menu, command search, undo/redo, save), a searchable scene outliner with Parts/Inspect/Saved tabs and per-part colour swatches, and separate Comments and Revisions tabs. Viewport tools float over the 3D view: a vertical tool strip (selection modes, measure, fly, frame, shortcuts), a context bar with the active tool's options, view controls (shading, edges, grid, ghosting, section plane, camera), an orientation gizmo you can click to look along an axis, and a selection chip with grow / shrink / comment / clear. Selected parts glow with a teal rim and selected faces are tinted and outlined. The viewport has a studio backdrop and a soft contact shadow. Icons come from Phosphor (`egui-phosphor`); typography uses embedded Fira Sans (licence in `assets/fonts/OFL.txt`).
+The studio has a single slim header (project menu, library, command search, undo/redo, save), a searchable scene outliner with Parts/Inspect/Saved tabs and per-part colour swatches, and separate Comments and Revisions tabs. Viewport tools float over the 3D view: a vertical tool strip (selection modes, measure, fly, frame, shortcuts), a context bar with the active tool's options, view controls (shading, edges, grid, ghosting, section plane, camera), an orientation gizmo you can click to look along an axis, and a selection chip with grow / shrink / comment / clear. Selected parts glow with a teal rim and selected faces are tinted and outlined. The viewport has a studio backdrop and a soft contact shadow. Icons come from Phosphor (`egui-phosphor`); typography uses embedded Fira Sans (licence in `assets/fonts/OFL.txt`).
 
-- **Command palette:** `Ctrl+K` (`⌘K` on a Mac, where `⌘` replaces `Ctrl` in the shortcuts for commands, saving, projects and undo; or the search box in the header) runs any command by name: selection modes, views, shading, overlays, save/open/export, send to agent, and more.
+- **Command palette:** `Ctrl+K` (`⌘K` on a Mac, where `⌘` replaces `Ctrl` in the shortcuts for commands, saving, projects, the library and undo; or the search box in the header) runs any command by name: selection modes, views, shading, overlays, save/open/export, send to agent, and more.
 
 - **Projects:** Project → Save/Open uses `.spatial.json` files containing geometry, comments, camera, saved selections/views, and revision history. Bulk geometry arrays are stored as compressed base64 blocks inside the JSON, finished revisions keep only the parts they changed, and only the two most recent reviewed revisions keep geometry (older ones keep their summary). Older projects are migrated on load: a 331 MB project became 34 MB and loads about ten times faster. Saves are atomic and retain a `.bak` copy. Named projects also write `.autosave` recovery files; Project → Recover autosave restores one. `Ctrl/Cmd+S` saves.
 - **Writing feedback** — Press `M` or click **New comment**. Choose **Selection** to follow the current selection or **Whole scene** to leave an unpinned comment. Drop reference images on the window, enter an **Image path**, or take a viewport **Snapshot**. Use `Ctrl/Cmd+Enter` to activate the primary action.
@@ -413,13 +411,13 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 | `undo` / `redo` | Step backward or forward through the undo history | *(none)* |
 | `list_projects` / `new_project` / `open_project` / `save_project` | Projects live in the projects folder (`~/.local/share/rust_modeler/projects` on Unix, `%LOCALAPPDATA%\rust_modeler\projects` on Windows). List them, start one by name (`save: true` creates its file at once), or switch (`save_current: true` saves the one being left first) | `name?: string`, `path?: string`, `save?: bool`, `save_current?: bool`, `recover?: bool` |
 | `delete_object` | Delete a part, or several as one undo step (for example a whole inserted asset) | `object_id?: int`, `name?: string`, `object_ids?: [int]`, `group?: string` |
-| `library_list` | List the asset library (sections > subsections > assets), with the library projects and folders each asset is in | `section?: string`, `project?: string`, `search?: string` |
+| `library_list` | List the asset library: its collections and folders, and every asset with the ones it is in | `collection?: string`, `section?: string`, `search?: string` |
 | `library_show` | Open the full library view in the GUI | *(none)* |
-| `library_save_asset` | Save the whole model (`all: true`) or chosen parts as one reusable asset; without `all` / `object_ids` / `names` / `group` the current selection is saved | `name: string`, `section?: string`, `subsection?: string`, `all?: bool`, `object_ids?: [int]`, `names?: [string]`, `group?: string`, `description?`, `tags?: [string]`, `project?: string`, `overwrite?: bool`, `thumbnail?: bool` |
+| `library_save_asset` | Save the whole model (`all: true`) or chosen parts as one reusable asset; without `all` / `object_ids` / `names` / `group` the current selection is saved | `name: string`, `section?: string`, `subsection?: string`, `all?: bool`, `object_ids?: [int]`, `names?: [string]`, `group?: string`, `description?`, `tags?: [string]`, `collection?: string`, `overwrite?: bool`, `thumbnail?: bool` |
 | `library_insert_asset` | Add a copy of an asset to the scene, base centre at `position` | `asset: string` (`Section/Subsection/Name` or a unique name), `position?: [x,y,z]`, `rotation_y_deg?: float`, `scale?: float` |
-| `library_export` | Export library assets as `.glb` files for Godot (snake_case names, merged parts, optional collision; reports each `res://` path) or Blender (original names, separate parts) | `directory: string`, `asset?: string`, `section?`, `subsection?`, `project?`, `target?: string` (`godot` \| `blender`), `collision?: string`, `merge?: bool`, `max_triangles?: int`, `bake_texture?: bool`, `texture_size?: int`, `scale?: float` |
-| `library_create_section` / `library_delete_section` | Create a section or subsection; delete an empty one | `section: string`, `subsection?: string` |
-| `library_edit_project` / `library_delete_project` | Create or rename a library project (a named collection of assets, not a saved scene) or a folder in it (`Castle game/Props`) and add, move or remove assets; delete one, keeping its assets | `project: string`, `add?: [string]`, `remove?: [string]`, `new_name?: string` |
+| `library_export` | Export library assets as `.glb` files for Godot (snake_case names, merged parts, optional collision; reports each `res://` path) or Blender (original names, separate parts) | `directory: string`, `asset?: string`, `collection?`, `section?`, `subsection?`, `target?: string` (`godot` \| `blender`), `collision?: string`, `merge?: bool`, `max_triangles?: int`, `bake_texture?: bool`, `texture_size?: int`, `scale?: float` |
+| `library_create_section` / `library_delete_section` | Create a section or subsection, a place on disk for the files of assets; delete an empty one | `section: string`, `subsection?: string` |
+| `library_edit_collection` / `library_delete_collection` | Create or rename a collection or a folder in it (`Castle game/Props`) and add, move or remove assets; delete one, keeping its assets | `collection: string`, `add?: [string]`, `remove?: [string]`, `new_name?: string` |
 | `library_move_asset` / `library_delete_asset` | Move or rename an asset; delete moves it to the library's `.trash` folder | `asset: string`, `section?`, `subsection?`, `name?` |
 
 ---
