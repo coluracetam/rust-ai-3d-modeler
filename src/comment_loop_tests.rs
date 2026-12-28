@@ -161,22 +161,6 @@ fn one_revision_answers_several_comments() {
     assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
 }
 
-#[test]
-fn projects_from_before_still_open() {
-    let (mut e, ids, _) = with_comments(&["Taller"]);
-    let id = ok(&mut e, "begin_revision", json!({"label": "Taller", "comment_id": ids[0]}))["revision_id"].clone();
-    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Done"}));
-    let mut old = serde_json::to_value(&e.scene).unwrap();
-    old["revisions"][0].as_object_mut().unwrap().remove("at");
-    let comment = old["comments"][0].as_object_mut().unwrap();
-    comment.remove("at");
-    comment["replies"][0].as_object_mut().unwrap().remove("at");
-    assert!(old["revisions"][0].get("also_answers").is_none(), "only written when it is needed");
-    let mut scene: Scene = serde_json::from_value(old).unwrap();
-    scene.validate().unwrap();
-    assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
-}
-
 /// A batch left one step per command. Sixty of them filled the whole history, and the user could
 /// not get back to the scene they had before.
 #[test]
@@ -226,4 +210,20 @@ fn a_batch_in_a_revision_is_taken_back_with_the_revision() {
     assert_eq!(e.history.undo_id(), steps, "no step of its own");
     ok(&mut e, "cancel_revision", json!({ "revision_id": revision }));
     assert_eq!(e.scene.objects.len(), 1);
+}
+
+#[test]
+fn projects_from_before_still_open() {
+    let (mut e, ids, _) = with_comments(&["Taller"]);
+    let id = ok(&mut e, "begin_revision", json!({"label": "Taller", "comment_id": ids[0]}))["revision_id"].clone();
+    ok(&mut e, "finish_revision", json!({"revision_id": id, "summary": "Done"}));
+    let mut old = serde_json::to_value(&e.scene).unwrap();
+    old["revisions"][0].as_object_mut().unwrap().remove("at");
+    let comment = old["comments"][0].as_object_mut().unwrap();
+    comment.remove("at");
+    comment["replies"][0].as_object_mut().unwrap().remove("at");
+    assert!(old["revisions"][0].get("also_answers").is_none(), "only written when it is needed");
+    let mut scene: Scene = serde_json::from_value(old).unwrap();
+    scene.validate().unwrap();
+    assert!(scene.revisions[0].answers(ids[0]) && scene.comments[0].at == 0);
 }

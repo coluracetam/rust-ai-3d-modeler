@@ -985,7 +985,7 @@
 <h3 id="launch_gui_window"><code>launch_gui_window</code></h3>
 <p>Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen.</p>
 <h3 id="batch"><code>batch</code></h3>
-<p>Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. The whole batch is one undo step. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
+<p>Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -993,7 +993,7 @@
 <tr><td><code>stop_on_error</code></td><td>true or false</td><td>Take everything back when one fails. On by default.</td></tr>
 </tbody></table></div>
 <h3 id="undo"><code>undo</code></h3>
-<p>Undo the last modeling/sculpting action.</p>
+<p>Undo the last modeling/sculpting action. A whole batch counts as one.</p>
 <h3 id="redo"><code>redo</code></h3>
 <p>Redo the previously undone action.</p>
 <h3 id="cancel_operation"><code>cancel_operation</code></h3>
