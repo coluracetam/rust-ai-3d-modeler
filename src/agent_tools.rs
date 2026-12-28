@@ -684,7 +684,7 @@ pub fn dispatch(
                 .map(|(_, o)| object_report(o))
                 .collect();
             let mut overlaps = Vec::new();
-            let mut isolated = Vec::new();
+            let mut floating = Vec::new();
             if single.is_none() {
                 let boxes: Vec<(usize, (Vec3, Vec3))> = scene
                     .objects
@@ -700,15 +700,11 @@ pub fn dispatch(
                     .unwrap_or(1.0);
                 let touch = scene_size * 0.002;
                 for (n, (i, a)) in boxes.iter().enumerate() {
-                    let mut touches_any = boxes.len() <= 1;
                     for (m, (j, b)) in boxes.iter().enumerate() {
                         if n == m {
                             continue;
                         }
                         let gap = (a.0 - b.1).max(b.0 - a.1);
-                        if gap.max_element() <= touch {
-                            touches_any = true;
-                        }
                         let depth = -gap.max_element();
                         if m > n && depth > touch && overlaps.len() < 60 {
                             overlaps.push(json!({
@@ -720,10 +716,8 @@ pub fn dispatch(
                             }));
                         }
                     }
-                    if !touches_any {
-                        isolated.push(json!({"object_id": scene.objects[*i].id, "name": scene.objects[*i].name}));
-                    }
                 }
+                floating = crate::floating::find(scene);
             }
             let problems = reports
                 .iter()
@@ -731,19 +725,19 @@ pub fn dispatch(
                 .count();
             IpcResponse::success(
                 format!(
-                    "Checked {} part(s): {} with issues, {} bounding-box overlaps, {} isolated",
+                    "Checked {} part(s): {} with issues, {} bounding-box overlaps, {} floating",
                     reports.len(),
                     problems,
                     overlaps.len(),
-                    isolated.len()
+                    floating.len()
                 ),
                 json!({
                     "parts": reports,
                     "weight": weight_report(scene, args["triangle_budget"].as_u64().map(|b| b as usize)),
                     "parts_with_issues": problems,
                     "bounding_box_overlaps": overlaps,
-                    "isolated_parts": isolated,
-                    "note": "Overlaps compare bounding boxes, so parts that are meant to interlock are listed too. Isolated parts touch no other part's bounding box (they may be floating).",
+                    "floating_parts": crate::floating::report(scene, &floating),
+                    "note": "Overlaps compare bounding boxes, so parts that are meant to interlock are listed too. Floating parts are compared by their real surfaces: nothing holds them up, neither the ground (y = 0) nor a part that stands on it. `gap` is how far they are from `nearest`; leave them if they are meant to hover.",
                 }),
             )
         }
