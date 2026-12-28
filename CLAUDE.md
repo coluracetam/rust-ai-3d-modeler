@@ -1,4 +1,4 @@
-# CLAUDE.md — Claude Code Guide for `rust_modeler`
+# CLAUDE.md — Claude Code Guide for Anima Engine (`rust_modeler`)
 
 Please read [`AGENTS.md`](AGENTS.md) for the complete architectural documentation, module map, and AI-Driven Spatial Comment workflow.
 

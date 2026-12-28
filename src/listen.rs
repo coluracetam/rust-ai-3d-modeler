@@ -16,7 +16,7 @@ const SIGN_OF_LIFE: Duration = Duration::from_secs(20);
 /// Seconds to wait when the agent does not say. Overrides what is known about its program.
 pub const WAIT_SETTING: &str = "RUST_MODELER_WAIT_SECONDS";
 /// What to say to an agent to get it started; the window offers it to copy.
-pub const START: &str = "Listen for my comments in Spatial Studio and keep listening until I tell you to stop.";
+pub const START: &str = "Listen for my comments in Anima Engine and keep listening until I tell you to stop.";
 
 /// How long to wait before the agent has to ask again. Every time it does costs the user a turn,
 /// so as long as its program allows.
@@ -238,7 +238,7 @@ impl Listener {
             "params": {
                 "progressToken": token,
                 "progress": p.wait.started.elapsed().as_secs(),
-                "message": "Listening for comments in Spatial Studio"
+                "message": "Listening for comments in Anima Engine"
             }
         }))
     }
@@ -270,7 +270,7 @@ pub fn prompts() -> Value {
     json!([{
         "name": "listen",
         "title": "Listen for comments",
-        "description": "Work on the comments you leave in Spatial Studio, and keep listening for more until you say stop"
+        "description": "Work on the comments you leave in Anima Engine, and keep listening for more until you say stop"
     }])
 }
 
@@ -278,7 +278,7 @@ pub fn prompt(name: &str) -> Option<Value> {
     (name == "listen").then(|| {
         let text = format!(
             "{START} Open the window with launch_gui_window if it is not open. Then call wait_for_feedback, \
-             work on what it returns as your instructions for Spatial Studio describe, and call it again with \
+             work on what it returns as your instructions for Anima Engine describe, and call it again with \
              the last feedback_batch. Never end your turn just because a revision is finished or a wait returned \
              nothing."
         );

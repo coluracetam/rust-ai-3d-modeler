@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{fs, io};
 
 /// What an agent needs to know before its first call; the details are in each tool's description.
-pub const INSTRUCTIONS: &str = "Spatial Studio is a 3D modelling app that you control and the user reviews. \
+pub const INSTRUCTIONS: &str = "Anima Engine is a 3D modelling app that you control and the user reviews. \
 Units are metres and +Y is up. \
 To answer the user's feedback: get_comments (or wait_for_feedback to wait for it), select_comment_region for the exact faces they mean, begin_revision with the comment_id, edit, look at the result, finish_revision with a summary. The user then accepts it or asks for changes. \
 Keep listening: the user should not have to send you back to the app after every comment. Once they have asked you to work here or to listen, do not end your turn when a revision is finished, a question is asked or no comment is left. Call wait_for_feedback with the last feedback_batch, work on what it returns, and wait again, until the user tells you to stop or it says window_closed. A wait that returns woke=false is normal: call it again without a word. If your program moves the wait to the background, leave it there; it wakes you. \

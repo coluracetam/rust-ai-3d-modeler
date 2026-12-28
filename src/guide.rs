@@ -238,8 +238,8 @@ fn tools_page() -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Every agent tool · Spatial Studio</title>
-<meta name="description" content="All {count} tools that Spatial Studio gives an AI agent, with everything each one accepts.">
+<title>Every agent tool · Anima Engine</title>
+<meta name="description" content="All {count} tools that Anima Engine gives an AI agent, with everything each one accepts.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="guide/icon.svg" type="image/svg+xml">
 <link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -249,7 +249,7 @@ fn tools_page() -> String {
 <body>
 <a class="skip" href="#content">Skip to the text</a>
 <header class="top">
-  <a class="brand" href="./"><img src="guide/icon.svg" alt="" width="26" height="28">Spatial Studio</a>
+  <a class="brand" href="./"><img src="guide/icon.svg" alt="" width="30" height="30">Anima Engine</a>
   <nav aria-label="Pages">
     <a href="./">Guide</a>
     <a href="controls.html">Every control</a>

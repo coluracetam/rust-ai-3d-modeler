@@ -1,6 +1,6 @@
-# Rust 3D Modeler & Voxel Sculpt Studio MCP Integration
+# Anima Engine MCP Integration
 
-You can directly control the **Rust 3D Modeler** application via the `rust-modeler` MCP server (`rust_modeler --mcp`).
+You can directly control the **Anima Engine** application via the `rust-modeler` MCP server (`rust_modeler --mcp`).
 For full architectural details, module layout, and the AI-driven spatial comment workflow, see [`AGENTS.md`](../../../../AGENTS.md) at the repository root.
 
 ## Available MCP Tools

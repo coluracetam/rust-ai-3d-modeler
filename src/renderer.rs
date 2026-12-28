@@ -227,7 +227,7 @@ impl Renderer3D {
         height: u32,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("3D Studio Shader"),
+            label: Some("Anima Engine Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 

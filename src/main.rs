@@ -21,6 +21,7 @@ mod ipc_transport;
 pub mod library;
 mod listen;
 mod live_merge;
+mod logo;
 pub mod mcp;
 mod mcp_content;
 pub mod mesh;
@@ -1326,7 +1327,8 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         }
 
         let win_attrs = Window::default_attributes()
-            .with_title("Spatial Studio · AI 3D Review")
+            .with_title("Anima Engine · AI 3D Review")
+            .with_window_icon(winit::window::Icon::from_rgba(logo::pixels(64), 64, 64).ok())
             .with_maximized(true)
             // The size it takes when the user restores it.
             .with_inner_size(PhysicalSize::new(1440, 960))
@@ -1911,7 +1913,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--preview-studio") {
         let default_path = std::env::temp_dir()
-            .join("spatial_studio.png")
+            .join("anima_engine.png")
             .to_string_lossy()
             .into_owned();
         let path = args

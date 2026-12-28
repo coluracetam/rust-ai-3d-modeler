@@ -2223,7 +2223,7 @@ fn dispatch(
                 .map(crate::project::expand_home)
                 .unwrap_or_else(|| {
                     std::env::temp_dir()
-                        .join("spatial_studio.png")
+                        .join("anima_engine.png")
                         .to_string_lossy()
                         .into_owned()
                 });

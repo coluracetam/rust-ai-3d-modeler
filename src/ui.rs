@@ -1292,7 +1292,7 @@ struct RowResponse {
     show_comments: bool,
 }
 
-/// The same three facets at logo and swatch scale.
+/// A small cube in the colour of a part.
 fn cube_mark(p: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
     let pt = |x: f32, y: f32| center + egui::vec2(x, y) * size;
     let (l, r) = (pt(-0.88, -0.48), pt(0.88, -0.48));
@@ -1754,9 +1754,9 @@ fn draw_header(
                 let header_center = ui.max_rect().center().x;
                 let compact = ui.available_width() < 1050.0;
                 let narrow = ui.available_width() < 1200.0;
-                let (mark, _) = ui.allocate_exact_size(egui::vec2(28.0, 34.0), egui::Sense::hover());
-                cube_mark(ui.painter(), mark.center(), 14.5, ACCENT);
-                if !compact { ui.label(semibold("Spatial Studio", 17.0)); }
+                let (mark, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                crate::logo::paint(ui, mark);
+                if !compact { ui.label(semibold("Anima Engine", 17.0)); }
                 ui.add_space(4.0);
                 vdivider(ui);
 
