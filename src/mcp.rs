@@ -616,11 +616,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_list",
-            "description": "List the asset library: reusable models shared by every project, organised as sections > subsections > assets. Each asset reports its 'asset' reference (Section/Subsection/Name), part and face counts, size and thumbnail path.",
+            "description": "List the asset library: reusable models shared by every scene. The user sees it as library projects with their assets; on disk, assets are filed as sections > subsections > assets. Each asset reports its 'asset' reference (Section/Subsection/Name), part and face counts, size, thumbnail path and the library projects it is in. A library project is a named collection of assets, not a saved scene. It can have folders, written as a path: 'Castle game/Props/Lighting'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "section": { "type": "string", "description": "Only list this section." },
+                    "project": { "type": "string", "description": "Only list assets in this library project, or in a folder of it: 'Castle game/Props'." },
                     "search": { "type": "string", "description": "Only list assets whose name, description or tags contain this text." }
                 }
             }
@@ -637,7 +638,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Asset name, e.g. 'Oak chair'." },
-                    "section": { "type": "string", "description": "Library section, e.g. 'Furniture'. Created if missing." },
+                    "section": { "type": "string", "description": "Library section, e.g. 'Furniture' (default: the project's name, or 'General'. Best left out when you give a project). Created if missing." },
                     "subsection": { "type": "string", "description": "Subsection inside the section, e.g. 'Chairs' (default 'General'). Created if missing." },
                     "all": { "type": "boolean", "description": "Save the whole model: every visible part, as one asset." },
                     "object_ids": { "type": "array", "items": { "type": "integer" }, "description": "Parts to save, by id." },
@@ -645,10 +646,11 @@ fn tool_definitions() -> Value {
                     "group": { "type": "string", "description": "Save every part named 'Group/…', e.g. 'Chair'." },
                     "description": { "type": "string", "description": "Optional note shown in the library." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional search tags." },
+                    "project": { "type": "string", "description": "Also put the asset in this library project, or in a folder of it: 'Castle game/Props'. Created if missing." },
                     "overwrite": { "type": "boolean", "description": "Replace an asset with the same name (default false)." },
                     "thumbnail": { "type": "boolean", "description": "Render a thumbnail (default true)." }
                 },
-                "required": ["name", "section"]
+                "required": ["name"]
             }
         },
         {
@@ -667,7 +669,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "library_export",
-            "description": "Export library assets as .glb files for Godot or Blender into 'directory', one file per asset under section/subsection folders. For Godot, point it inside the project (e.g. <project>/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given section / subsection) is exported.",
+            "description": "Export library assets as .glb files for Godot or Blender into 'directory', one file per asset under section/subsection folders. For Godot, point it inside the project (e.g. <project>/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given section / subsection / project) is exported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -676,6 +678,7 @@ fn tool_definitions() -> Value {
                     "assets": { "type": "array", "items": { "type": "string" }, "description": "Exact asset references to export in one request. Use instead of asset, section or subsection." },
                     "section": { "type": "string", "description": "Export only this section." },
                     "subsection": { "type": "string", "description": "Export only this subsection." },
+                    "project": { "type": "string", "description": "Export only the assets in this library project, or in a folder of it, into the project's own folders: castle_game/props/torch.glb." },
                     "target": { "type": "string", "enum": ["godot", "blender"], "description": "godot (default): snake_case files, merged parts, optional collision. blender: original names, every part its own object." },
                     "collision": { "type": "string", "enum": ["none", "box", "convex", "part_boxes", "mesh"], "description": "Godot only: collision nodes the importer turns into a StaticBody3D. Default none." },
                     "merge": { "type": "boolean", "description": "Join parts that share a material (default true for godot, false for blender)." },
@@ -734,6 +737,31 @@ fn tool_definitions() -> Value {
                     "subsection": { "type": "string", "description": "Delete only this subsection." }
                 },
                 "required": ["section"]
+            }
+        },
+        {
+            "name": "library_edit_project",
+            "description": "Create a library project, put assets in it, take assets out, or rename it. A library project is a named collection of assets, such as everything for one game; it is not a saved scene. Give it folders to keep a larger project in order, such as 'Castle game/Props/Lighting'. An asset can be in several projects, but in one folder of each: adding it to another folder moves it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project, or a folder in it: 'Castle game/Props'. Created if missing, unless you pass remove or new_name." },
+                    "add": { "type": "array", "items": { "type": "string" }, "description": "Assets to put in it: 'Section/Subsection/Name', or just the name when it is unique." },
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Assets to take out of it. They stay in the library, and out of a folder they stay in the project." },
+                    "new_name": { "type": "string", "description": "New name for the project, or for the last folder of the path." }
+                },
+                "required": ["project"]
+            }
+        },
+        {
+            "name": "library_delete_project",
+            "description": "Delete a library project, whose assets stay in the library, or a folder of it, whose assets move up one level. Only do this when the user asks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Project, or a folder in it: 'Castle game/Props'." }
+                },
+                "required": ["project"]
             }
         }
     ])

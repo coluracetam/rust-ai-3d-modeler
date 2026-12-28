@@ -268,22 +268,41 @@ fn open_projects(state: &mut UiState, focus_new: bool) {
 #[derive(Clone, Default)]
 pub struct LibraryUi {
     pub sections: std::sync::Arc<Vec<crate::library::Section>>,
+    pub projects: std::sync::Arc<Vec<crate::library::AssetProject>>,
     /// When the library folder was last read; `None` forces a rescan.
     pub scanned: Option<std::time::Instant>,
     pub search: String,
-    /// Folded folders: "Section" or "Section/Subsection".
+    /// Projects and folders folded in the Library tab.
     pub collapsed: HashSet<String>,
     /// The full-window library view is open.
     pub open: bool,
     /// Section (and subsection) shown in the full view; `None` shows everything.
     pub filter: Option<(String, Option<String>)>,
+    /// Library project or folder (`Project/Folder`) shown in the full view, or `NO_PROJECT`.
+    /// Never set together with `filter`.
+    pub project: Option<String>,
+    /// Projects and folders whose folders are hidden on the left of the full view.
+    pub nav_folded: HashSet<String>,
+    /// Folder being named: the project or folder it goes in, and the typed name.
+    pub new_subfolder: Option<(String, String)>,
+    /// The sections are listed below the projects in the full view.
+    pub sections_open: bool,
+    /// Name being typed for a new project in the list on the left.
+    pub new_project: Option<String>,
+    /// Project being renamed and its new name.
+    pub rename_project: Option<(String, String)>,
+    /// Project whose delete button was pressed once.
+    pub confirm_delete_project: Option<(String, std::time::Instant)>,
+    /// The open list that puts an asset in projects, or assets in a project.
+    pub picker: Option<LibraryPicker>,
     /// The "save to library" form is open.
     pub save_open: bool,
     /// The form saves the selection instead of the whole model.
     pub save_selection: bool,
     pub asset_name: String,
-    pub section: String,
-    pub subsection: String,
+    /// Library project the saved asset goes in, and the folder there; empty for none.
+    pub save_project: String,
+    pub save_folder: String,
     /// Folder being named: the parent section (None = a new section) and the typed name.
     pub new_folder: Option<(Option<String>, String)>,
     /// Asset whose delete button was pressed once; a second press within a few seconds deletes.
@@ -291,7 +310,54 @@ pub struct LibraryUi {
     /// The export form: `Some(Some(reference))` exports one asset, `Some(None)` every asset
     /// the view is showing.
     pub export_scope: Option<Option<String>>,
+    /// The project whose folders a single exported asset is written into.
+    pub export_project: Option<String>,
     pub export: ExportUi,
+}
+
+/// Stands for the assets that are in no project, where a project's name is expected.
+const NO_PROJECT: &str = "";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickerFor {
+    /// The projects of this asset (`Section/Subsection/Name`), opened from its card.
+    Asset(String),
+    /// The assets of this project or folder, opened from its heading.
+    Project(String),
+}
+
+/// An asset on its way to another project or folder.
+struct AssetDrag {
+    /// `Section/Subsection/Name`.
+    asset: String,
+    name: String,
+    /// The project or folder it was picked up in, when it was shown in one.
+    from: Option<String>,
+}
+
+/// An open list of switches that puts assets in library projects.
+#[derive(Clone)]
+pub struct LibraryPicker {
+    pub of: PickerFor,
+    /// The button it hangs from.
+    pub anchor: egui::Rect,
+    /// Frame it was opened in, whose click must not close it again.
+    pub opened: u64,
+    /// Name being typed for a new project, or the search for an asset.
+    pub draft: String,
+}
+
+impl LibraryUi {
+    /// What the chosen section or project and the search leave visible.
+    fn shows(&self, asset: &crate::library::AssetInfo, search: &str) -> bool {
+        library_matches(asset, search)
+            && self.project.as_ref().is_none_or(|project| {
+                if project == NO_PROJECT { asset.projects.is_empty() } else { asset.in_project(project) }
+            })
+            && self.filter.as_ref().is_none_or(|(section, sub)| {
+                asset.section == *section && sub.as_ref().is_none_or(|sub| asset.subsection == *sub)
+            })
+    }
 }
 
 /// Export choices shared by the library export form and the scene export dialog.
@@ -2409,6 +2475,7 @@ fn folder_row(
     }
     let (pressed, right) = row_buttons(ui, rect, row.id, buttons);
     let p = ui.painter().with_clip_rect(rect);
+    let child = glyph == icon::FOLDER_OPEN;
     let mut x = rect.left() + 6.0 + indent;
     if let Some(collapsed) = collapsed {
         p.text(
@@ -2425,7 +2492,7 @@ fn folder_row(
         egui::Align2::LEFT_CENTER,
         glyph,
         FontId::proportional(15.0),
-        if selected { ACCENT } else if indent > 0.0 { SUBTLE } else { MUTED },
+        if selected { ACCENT } else if child { SUBTLE } else { MUTED },
     );
     let count_text = p.text(
         egui::pos2(right - 6.0, rect.center().y),
@@ -2439,14 +2506,14 @@ fn folder_row(
             egui::pos2(x + 22.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             name,
-            if indent > 0.0 { FontId::proportional(13.0) } else { medium_font(13.5) },
+            if child { FontId::proportional(13.0) } else { medium_font(13.5) },
             TEXT,
         );
     (row.clicked() && pressed.is_none(), pressed)
 }
 
-/// Inline "name a new folder" row. `Some(true)` = create, `Some(false)` = cancel.
-fn new_folder_row(ui: &mut egui::Ui, draft: &mut String, placeholder: &str) -> Option<bool> {
+/// Inline "name a new folder" row with a `verb` button. `Some(true)` = do it, `Some(false)` = cancel.
+fn new_folder_row(ui: &mut egui::Ui, draft: &mut String, placeholder: &str, verb: &str) -> Option<bool> {
     let mut result = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -2454,7 +2521,7 @@ fn new_folder_row(ui: &mut egui::Ui, draft: &mut String, placeholder: &str) -> O
         let field = text_field(ui, draft, placeholder, width);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let ready = !draft.trim().is_empty();
-        if (tool_button(ui, "Create", ready, "Create it", "Type a name first") || (enter && ready))
+        if (tool_button(ui, verb, ready, "Or press Enter", "Type a name first") || (enter && ready))
             && ready
         {
             result = Some(true);
@@ -2481,7 +2548,7 @@ fn library_new_folder(
         return false;
     }
     let placeholder = if parent.is_some() { "Subsection name" } else { "Section name" };
-    match new_folder_row(ui, draft, placeholder) {
+    match new_folder_row(ui, draft, placeholder, "Create") {
         Some(true) => {
             let created = match parent {
                 Some(section) => crate::library::create_section(root, section, Some(draft)),
@@ -2532,9 +2599,55 @@ const RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
 fn library_refresh(ctx: &egui::Context, state: &mut UiState, root: &std::path::Path) {
     ctx.request_repaint_after(RESCAN);
     if state.library.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
-        state.library.sections = std::sync::Arc::new(crate::library::list(root));
+        let sections = crate::library::list(root);
+        let projects = crate::library::projects(root, &sections);
+        // A chosen project can be deleted or renamed by an agent.
+        if let Some(chosen) = &state.library.project
+            && chosen != NO_PROJECT
+        {
+            state.library.project =
+                projects.iter().find(|p| p.name.to_lowercase() == chosen.to_lowercase()).map(|p| p.name.clone());
+        }
+        state.library.sections = std::sync::Arc::new(sections);
+        state.library.projects = std::sync::Arc::new(projects);
         state.library.scanned = Some(std::time::Instant::now());
     }
+}
+
+/// The library as it is shown: every project and folder with the assets directly in it, then the
+/// assets in no project as `NO_PROJECT`, when there are any. An asset in several projects is in
+/// each of them.
+fn library_groups<'a>(
+    sections: &'a [crate::library::Section],
+    projects: &'a [crate::library::AssetProject],
+) -> Vec<(&'a str, Vec<&'a crate::library::AssetInfo>)> {
+    let all = || sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let mut groups: Vec<(&str, Vec<_>)> =
+        projects.iter().map(|p| (p.name.as_str(), all().filter(|a| a.is_at(&p.name)).collect())).collect();
+    let rest: Vec<_> = all().filter(|a| a.projects.is_empty()).collect();
+    if !rest.is_empty() {
+        groups.push((NO_PROJECT, rest));
+    }
+    groups
+}
+
+/// The name of a project or folder without the places above it.
+fn place_name(place: &str) -> &str {
+    place.rsplit('/').next().unwrap_or(place)
+}
+
+/// The places above a folder, from the project down.
+fn places_above(place: &str) -> impl Iterator<Item = &str> {
+    place.match_indices('/').map(|(i, _)| &place[..i])
+}
+
+/// `Castle game/Props` as people read it.
+fn place_label(place: &str) -> String {
+    place.replace('/', " › ")
+}
+
+fn has_folders(projects: &[crate::library::AssetProject], place: &str) -> bool {
+    projects.iter().any(|p| places_above(&p.name).any(|above| above == place))
 }
 
 fn library_matches(asset: &crate::library::AssetInfo, search: &str) -> bool {
@@ -2625,13 +2738,10 @@ fn library_open_save(scene: &Scene, state: &mut UiState) {
     } else {
         String::new()
     };
-    if state.library.section.is_empty() {
-        if let Some(first) = state.library.sections.first() {
-            state.library.section = first.name.clone();
-            state.library.subsection =
-                first.subsections.first().map(|s| s.name.clone()).unwrap_or_default();
-        }
-    }
+    let place = state.library.project.clone().unwrap_or_default();
+    let (project, folder) = place.split_once('/').unwrap_or((&place, ""));
+    state.library.save_project = project.to_string();
+    state.library.save_folder = folder.to_string();
     state.library.save_open = true;
 }
 
@@ -2667,30 +2777,36 @@ fn library_save_form(
         let parts = if state.library.save_selection { &selection } else { &whole };
         let width = ui.available_width();
         text_field(ui, &mut state.library.asset_name, "Asset name, e.g. Oak bookshelf", width - 18.0);
-        let section_names: Vec<String> = sections.iter().map(|s| s.name.clone()).collect();
-        name_with_choices(ui, &mut state.library.section, "Section, e.g. Furniture", &section_names);
-        let typed_section = state.library.section.trim().to_lowercase();
-        let section = sections.iter().find(|s| s.name.to_lowercase() == typed_section);
-        let sub_names: Vec<String> = section
-            .map(|s| s.subsections.iter().map(|sub| sub.name.clone()).collect())
-            .unwrap_or_default();
-        name_with_choices(ui, &mut state.library.subsection, "Subsection, e.g. Bookshelves", &sub_names);
+        let projects = state.library.projects.clone();
+        let project_names: Vec<String> =
+            projects.iter().filter(|p| !p.name.contains('/')).map(|p| p.name.clone()).collect();
+        name_with_choices(ui, &mut state.library.save_project, "Project, e.g. Castle game", &project_names);
+        let mut place = state.library.save_project.trim().to_string();
+        if !place.is_empty() {
+            let folders: Vec<String> = projects
+                .iter()
+                .filter_map(|p| p.name.split_once('/'))
+                .filter(|(project, _)| project.to_lowercase() == place.to_lowercase())
+                .map(|(_, folder)| folder.to_string())
+                .collect();
+            name_with_choices(ui, &mut state.library.save_folder, "Folder (optional), e.g. Props/Lighting", &folders);
+            let folder = state.library.save_folder.trim();
+            if !folder.is_empty() {
+                place = format!("{place}/{folder}");
+            }
+        }
 
         let name = state.library.asset_name.trim().to_string();
-        let typed_sub = state.library.subsection.trim().to_lowercase();
-        let exists = section
-            .and_then(|s| s.subsections.iter().find(|sub| sub.name.to_lowercase() == typed_sub))
-            .is_some_and(|sub| sub.assets.iter().any(|a| a.name.to_lowercase() == name.to_lowercase()));
-        let ready = !parts.is_empty()
-            && !name.is_empty()
-            && !typed_section.is_empty()
-            && !typed_sub.is_empty();
+        // A place that cannot be is reported when it is saved.
+        let known_place = library::clean_project_path(&place).unwrap_or_default();
+        let (section, subsection, exists) = library::place_for(sections, &name, &known_place);
+        let ready = !parts.is_empty() && !name.is_empty();
         if exists {
             ui.label(RichText::new("An asset with this name is already there.").size(12.0).color(WARN));
         }
         ui.horizontal(|ui| {
             let disabled_tip = if !parts.is_empty() {
-                "Fill in the name, section and subsection"
+                "Fill in the name"
             } else if state.library.save_selection {
                 "Select the parts to save"
             } else {
@@ -2705,27 +2821,38 @@ fn library_save_form(
                 state.library.save_open = false;
             }
             if save {
-                let saved = library::save_asset(
-                    root,
-                    scene,
-                    parts,
-                    library::SaveOptions {
-                        section: &state.library.section,
-                        subsection: &state.library.subsection,
-                        name: &state.library.asset_name,
-                        description: "",
-                        tags: Vec::new(),
-                        overwrite: exists,
-                    },
-                );
+                // The project comes first, so a name it cannot have saves nothing.
+                let project = match place.as_str() {
+                    "" => Ok(None),
+                    place => library::create_project(root, place).map(Some),
+                };
+                let saved = project.and_then(|project| {
+                    let info = library::save_asset(
+                        root,
+                        scene,
+                        parts,
+                        library::SaveOptions {
+                            section: &section,
+                            subsection: &subsection,
+                            name: &state.library.asset_name,
+                            description: "",
+                            tags: Vec::new(),
+                            overwrite: exists,
+                        },
+                    )?;
+                    if let Some(project) = &project {
+                        library::set_in_project(&info, project, true)?;
+                    }
+                    Ok((info, project))
+                });
                 match saved {
-                    Ok(info) => {
+                    Ok((info, project)) => {
                         // Without a GPU adapter the asset simply has no picture.
                         let _ = library::render_thumbnail(&info);
                         state.status_message = format!("Saved '{}' to the library", info.reference());
-                        state.library.filter = Some((info.section.clone(), Some(info.subsection.clone())));
-                        state.library.section = info.section;
-                        state.library.subsection = info.subsection;
+                        // Show the asset where it went.
+                        state.library.filter = None;
+                        state.library.project = Some(project.unwrap_or_else(|| NO_PROJECT.into()));
                         state.library.save_open = false;
                         state.library.scanned = None;
                     }
@@ -2837,17 +2964,22 @@ fn library_export_form(
         .flat_map(|section| section.subsections.iter().flat_map(|sub| sub.assets.iter()))
         .filter(|asset| match &scope {
             Some(reference) => asset.reference() == *reference,
-            None => {
-                library_matches(asset, search)
-                    && state.library.filter.as_ref().is_none_or(|(section, sub)| {
-                        asset.section == *section && sub.as_ref().is_none_or(|sub| asset.subsection == *sub)
-                    })
-            }
+            None => state.library.shows(asset, search),
         })
         .collect();
+    let project = match &scope {
+        Some(_) => state.library.export_project.clone(),
+        None => state.library.project.clone(),
+    };
+    let project = project.filter(|p| p != NO_PROJECT);
     card().show(ui, |ui| {
         let title = match (&scope, assets.as_slice()) {
             (Some(_), [asset]) => format!("Export “{}”", asset.name),
+            _ if project.is_some() => format!(
+                "Export “{}” · {}",
+                place_label(project.as_deref().unwrap_or_default()),
+                plural(assets.len(), "asset", "assets")
+            ),
             _ => format!("Export {}", plural(assets.len(), "asset", "assets")),
         };
         eyebrow(ui, &title);
@@ -2873,11 +3005,14 @@ fn library_export_form(
             godot_folder_note(ui, &directory);
         }
         export_options(ui, export, godot, "library_export_collision");
-        ui.label(small_muted(if godot {
-            "One .glb per asset in section/subsection folders. Godot imports them when its window gets focus, and re-imports after every export."
+        ui.label(small_muted(if project.is_some() {
+            "One .glb per asset, in the same folders as in the project."
         } else {
-            "One .glb per asset in Section/Subsection folders."
+            "One .glb per asset in section/subsection folders. Choose a project first to export it with its own folders."
         }));
+        if godot {
+            ui.label(small_muted("Godot imports them when its window gets focus, and re-imports after every export."));
+        }
         let ready = !assets.is_empty() && !directory.is_empty() && state.busy_operation.is_none();
         let mut run = false;
         let mut cancel = false;
@@ -2897,9 +3032,10 @@ fn library_export_form(
                 scale: 1.0,
                 max_triangles: export.max_triangles(),
                 bake_texture: export.bake_texture(),
+                project: project.clone(),
             };
             let path = std::path::Path::new(&directory);
-            if let Err(e) = library::check_export_paths(assets.iter().copied(), path, options.target) {
+            if let Err(e) = library::check_export_paths(assets.iter().copied(), path, options.target, project.as_deref()) {
                 state.last_error = Some(e);
                 return;
             }
@@ -2917,6 +3053,7 @@ fn library_export_form(
             let references: Vec<String> = assets.iter().map(|asset| asset.reference()).collect();
             action(state, "library_export", serde_json::json!({
                 "assets": references,
+                "project": project,
                 "directory": directory,
                 "target": options.target.name(),
                 "collision": options.collision.name(),
@@ -2949,6 +3086,9 @@ fn library_asset_tip(ui: &mut egui::Ui, asset: &crate::library::AssetInfo) {
     )));
     if !asset.tags.is_empty() {
         ui.label(small_muted(asset.tags.join(", ")));
+    }
+    if !asset.projects.is_empty() {
+        ui.label(small_muted(format!("In {}", place_label(&asset.projects.join(", ")))));
     }
     ui.label(small_muted("Add puts a copy in the current scene. Open starts a new project with it."));
 }
@@ -3020,6 +3160,388 @@ fn paint_thumbnail(ui: &egui::Ui, state: &mut UiState, asset: &crate::library::A
     }
 }
 
+/// Heading of a list in the library view's navigation, with a button that adds to the list.
+/// Returns true when it was pressed.
+fn nav_heading(ui: &mut egui::Ui, text: &str, glyph: &str, tip: &str) -> bool {
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+    let heading = egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.top() + 5.0), rect.max);
+    eyebrow(&mut ui.new_child(egui::UiBuilder::new().max_rect(heading)), text);
+    row_buttons(ui, rect, row.id, &[(glyph, tip, SUBTLE)]).0.is_some()
+}
+
+/// The field that names a new library project. Returns true when it was made.
+fn library_new_project(ui: &mut egui::Ui, state: &mut UiState, root: &std::path::Path) -> bool {
+    let Some(draft) = &mut state.library.new_project else {
+        return false;
+    };
+    match new_folder_row(ui, draft, "Project name", "Create") {
+        Some(true) => match crate::library::create_project(root, draft) {
+            Ok(name) => {
+                state.library.new_project = None;
+                state.library.filter = None;
+                state.library.project = Some(name);
+                return true;
+            }
+            Err(e) => state.last_error = Some(e),
+        },
+        Some(false) => state.library.new_project = None,
+        None => {}
+    }
+    false
+}
+
+/// Takes the asset that is dropped on `rect`, which is outlined while one hangs over it.
+fn library_drop(ui: &egui::Ui, rect: egui::Rect, place: &str) -> Option<std::sync::Arc<AssetDrag>> {
+    let drag = egui::DragAndDrop::payload::<AssetDrag>(ui.ctx())?;
+    let over = ui.input(|i| i.pointer.latest_pos()).is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos));
+    if !over || drag.from.as_deref() == Some(place) {
+        return None;
+    }
+    ui.painter().rect_stroke(rect, 8, egui::Stroke::new(1.5_f32, ACCENT), egui::StrokeKind::Inside);
+    ui.input(|i| i.pointer.any_released()).then_some(drag)
+}
+
+/// Puts a dropped asset in `place`. Within a project it moves; another project is added to the
+/// ones it is in. On `NO_PROJECT` it leaves the project it was picked up in.
+fn library_drop_asset(state: &mut UiState, drag: &AssetDrag, place: &str) -> bool {
+    let sections = state.library.sections.clone();
+    let mut assets = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let Some(asset) = assets.find(|a| a.reference() == drag.asset) else {
+        return false;
+    };
+    let (place, member) = match &drag.from {
+        _ if place != NO_PROJECT => (place, true),
+        Some(from) if from != NO_PROJECT => (crate::library::project_of(from), false),
+        _ => return false,
+    };
+    library_switch(state, asset, place, member)
+}
+
+/// Puts an asset in a project or folder, or takes it out, and says so. Returns true.
+fn library_switch(state: &mut UiState, asset: &crate::library::AssetInfo, place: &str, member: bool) -> bool {
+    match crate::library::set_in_project(asset, place, member) {
+        Ok(()) if member => state.status_message = format!("Put '{}' in {}", asset.name, place_label(place)),
+        Ok(()) => state.status_message = format!("Took '{}' out of {}", asset.name, place_label(place)),
+        Err(e) => state.last_error = Some(e),
+    }
+    true
+}
+
+/// The library projects and their folders in the library view's navigation. Assets can be dropped
+/// on them. Returns true when the library changed.
+fn library_project_list(ui: &mut egui::Ui, state: &mut UiState, root: &std::path::Path) -> bool {
+    let projects = state.library.projects.clone();
+    if nav_heading(ui, "Projects", icon::PLUS, "New project") {
+        state.library.new_project = Some(String::new());
+    }
+    let mut changed = library_new_project(ui, state, root);
+    if projects.is_empty() && state.library.new_project.is_none() {
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(small_muted("Make one to group your assets."));
+        });
+    }
+    let row_rect = |ui: &egui::Ui| {
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 28.0))
+    };
+    let mut dropped = None;
+    let any_folders = projects.iter().any(|p| p.name.contains('/'));
+    // Rows without a caret line up with the ones that have it.
+    let caret = if any_folders { 18.0 } else { 0.0 };
+    for project in projects.iter() {
+        let place = project.name.as_str();
+        if places_above(place).any(|above| state.library.nav_folded.contains(above)) {
+            continue;
+        }
+        let depth = places_above(place).count();
+        let folded = has_folders(&projects, place).then(|| state.library.nav_folded.contains(place));
+        let indent = 16.0 * depth as f32 + if folded.is_some() { 0.0 } else { caret };
+        let selected = state.library.project.as_deref() == Some(place);
+        let glyph = if depth == 0 { icon::STACK } else { icon::FOLDER_OPEN };
+        let rect = row_rect(ui);
+        let (clicked, _) = folder_row(ui, indent, folded, selected, glyph, place_name(place), project.assets, &[]);
+        let on_caret = folded.is_some()
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| pos.x < rect.left() + indent + 22.0);
+        if clicked && on_caret {
+            if !state.library.nav_folded.remove(place) {
+                state.library.nav_folded.insert(place.to_string());
+            }
+        } else if clicked {
+            state.library.filter = None;
+            state.library.project = Some(place.to_string());
+        }
+        if let Some(drag) = library_drop(ui, rect, place) {
+            dropped = Some((drag, place));
+        }
+    }
+    let rest = state.library.sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let rest = rest.filter(|a| a.projects.is_empty()).count();
+    let selected = state.library.project.as_deref() == Some(NO_PROJECT);
+    if rest > 0 || selected || egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
+        let rect = row_rect(ui);
+        if folder_row(ui, caret, None, selected, icon::FOLDER, "Not in a project", rest, &[]).0 {
+            state.library.filter = None;
+            state.library.project = Some(NO_PROJECT.into());
+        }
+        if let Some(drag) = library_drop(ui, rect, NO_PROJECT) {
+            dropped = Some((drag, NO_PROJECT));
+        }
+    }
+    if let Some((drag, place)) = dropped {
+        changed |= library_drop_asset(state, &drag, place);
+    }
+    changed
+}
+
+/// The heading of a project or folder above its assets, with what can be done with it. Returns
+/// true when the library changed.
+fn library_group_heading(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    root: &std::path::Path,
+    place: &str,
+    count: usize,
+) -> bool {
+    use crate::library;
+    let mut changed = false;
+    if place == NO_PROJECT {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(icon::FOLDER).size(16.0).color(SUBTLE));
+            ui.label(semibold("Not in a project", 15.0));
+            ui.label(small_muted(plural(count, "asset", "assets")));
+        });
+        return false;
+    }
+    let is_folder = place.contains('/');
+    let form = |ui: &mut egui::Ui, draft: &mut String, placeholder: &str, verb: &str| {
+        ui.scope(|ui| {
+            ui.set_max_width(380.0);
+            new_folder_row(ui, draft, placeholder, verb)
+        })
+        .inner
+    };
+    if let Some((of, draft)) = &mut state.library.rename_project
+        && of == place
+    {
+        match form(ui, draft, "New name", "Rename") {
+            Some(true) => match library::rename_project(root, place, draft) {
+                Ok(renamed) => {
+                    state.library.rename_project = None;
+                    state.library.project = Some(renamed);
+                    changed = true;
+                }
+                Err(e) => state.last_error = Some(e),
+            },
+            Some(false) => state.library.rename_project = None,
+            None => {}
+        }
+        return changed;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new(if is_folder { icon::FOLDER_OPEN } else { icon::STACK }).size(16.0).color(ACCENT),
+        );
+        for above in places_above(place) {
+            ui.label(RichText::new(place_name(above)).size(15.0).color(MUTED));
+            ui.label(RichText::new(icon::CARET_RIGHT).size(11.0).color(SUBTLE));
+        }
+        ui.label(semibold(place_name(place), 15.0));
+        // The list on the left also counts what is in the folders.
+        match (count, has_folders(&state.library.projects, place)) {
+            (0, true) => {}
+            (_, true) => _ = ui.label(small_muted(plural(count, "asset", "assets") + " here")),
+            _ => _ = ui.label(small_muted(plural(count, "asset", "assets"))),
+        }
+        let add = ui
+            .button(icon_text(icon::PLUS, "Add assets"))
+            .on_hover_text(if is_folder { "Choose which assets are in this folder" } else { "Choose which assets are in this project" });
+        if add.clicked() {
+            toggle_library_picker(ui, state, PickerFor::Project(place.into()), add.rect);
+        }
+        if ui
+            .button(icon_text(icon::FOLDER_PLUS, "New folder"))
+            .on_hover_text("Make a folder in here")
+            .clicked()
+        {
+            state.library.new_subfolder = Some((place.to_string(), String::new()));
+        }
+        // Only for the chosen one, so a list of many stays calm.
+        if state.library.project.as_deref() != Some(place) {
+            return;
+        }
+        let (rename, delete) = if is_folder {
+            ("Rename this folder", "Delete this folder. Its assets move up one level")
+        } else {
+            ("Rename this project", "Delete this project. Its assets stay in the library")
+        };
+        if icon_button(ui, icon::PENCIL_LINE, rename, false, true).clicked() {
+            state.library.rename_project = Some((place.to_string(), place_name(place).to_string()));
+        }
+        let armed = state
+            .library
+            .confirm_delete_project
+            .as_ref()
+            .is_some_and(|(name, at)| name == place && at.elapsed().as_secs_f32() < 4.0);
+        if armed {
+            if ui.button(RichText::new("Click again to delete").color(DANGER)).on_hover_text(delete).clicked() {
+                state.library.confirm_delete_project = None;
+                match library::delete_project(root, place) {
+                    Ok(_) => {
+                        state.status_message = format!("Deleted {}", place_label(place));
+                        state.library.project = place.rsplit_once('/').map(|(above, _)| above.to_string());
+                    }
+                    Err(e) => state.last_error = Some(e),
+                }
+                changed = true;
+            }
+        } else if icon_button(ui, icon::TRASH, delete, false, true).clicked() {
+            state.library.confirm_delete_project = Some((place.to_string(), std::time::Instant::now()));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(4));
+        }
+    });
+    if let Some((of, draft)) = &mut state.library.new_subfolder
+        && of == place
+    {
+        match form(ui, draft, "Folder name", "Create") {
+            Some(true) => match library::create_project(root, &format!("{place}/{draft}")) {
+                Ok(_) => {
+                    state.library.new_subfolder = None;
+                    state.library.nav_folded.remove(place);
+                    changed = true;
+                }
+                Err(e) => state.last_error = Some(e),
+            },
+            Some(false) => state.library.new_subfolder = None,
+            None => {}
+        }
+    }
+    changed
+}
+
+/// Opens the list for `of` below `anchor`, or closes it when it is the open one.
+fn toggle_library_picker(ui: &egui::Ui, state: &mut UiState, of: PickerFor, anchor: egui::Rect) {
+    let open = state.library.picker.take().is_some_and(|p| p.of == of);
+    state.library.picker = (!open).then(|| LibraryPicker {
+        of,
+        anchor,
+        opened: ui.ctx().cumulative_pass_nr(),
+        draft: String::new(),
+    });
+}
+
+/// The open list of switches: the projects of one asset with a field for a new one, or the assets
+/// of one project with a search field. Returns true when the library changed.
+fn library_picker(ctx: &egui::Context, state: &mut UiState, root: &std::path::Path) -> bool {
+    use crate::library;
+    let Some(mut picker) = state.library.picker.take() else {
+        return false;
+    };
+    let sections = state.library.sections.clone();
+    let projects = state.library.projects.clone();
+    let assets: Vec<&library::AssetInfo> =
+        sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets).collect();
+    // What it belongs to can be moved or deleted while it is open.
+    let asset = match &picker.of {
+        PickerFor::Asset(reference) => assets.iter().copied().find(|a| a.reference() == *reference),
+        PickerFor::Project(_) => None,
+    };
+    let there = match &picker.of {
+        PickerFor::Asset(_) => asset.is_some(),
+        PickerFor::Project(name) => projects.iter().any(|p| p.name == *name),
+    };
+    if !there {
+        return false;
+    }
+    let mut change: Option<(&library::AssetInfo, String, bool)> = None;
+    let mut close = false;
+    let area = egui::Area::new("library_picker".into())
+        .order(egui::Order::Foreground)
+        .fixed_pos(picker.anchor.left_bottom() + egui::vec2(0.0, 6.0))
+        .constrain_to(ctx.screen_rect().shrink(8.0))
+        .show(ctx, |ui| {
+            // Opaque: it lies over the names and pictures of other cards.
+            overlay_frame().fill(CARD_HI).show(ui, |ui| {
+                ui.set_width(250.0);
+                let list = egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]);
+                match (&picker.of, asset) {
+                    (PickerFor::Project(project), _) => {
+                        truncated(ui, semibold(format!("Assets in “{}”", place_label(project)), 13.5), project);
+                        search_field(ui, &mut picker.draft, "Search assets…");
+                        let search = picker.draft.trim().to_lowercase();
+                        let found: Vec<_> = assets.iter().filter(|a| library_matches(a, &search)).collect();
+                        if found.is_empty() {
+                            ui.label(small_muted(if assets.is_empty() {
+                                "Your library is empty"
+                            } else {
+                                "No assets match your search."
+                            }));
+                        }
+                        list.show(ui, |ui| {
+                            for asset in found {
+                                // A folder has its own; a project also the ones in its folders.
+                                let mut member =
+                                    if project.contains('/') { asset.is_at(project) } else { asset.in_project(project) };
+                                if toggle(ui, &mut member, &asset.name).on_hover_text(asset.reference()).changed() {
+                                    change = Some((asset, project.clone(), member));
+                                }
+                            }
+                        });
+                    }
+                    (PickerFor::Asset(_), Some(asset)) => {
+                        truncated(ui, semibold(format!("Add “{}” to", asset.name), 13.5), &asset.name);
+                        list.show(ui, |ui| {
+                            for project in projects.iter() {
+                                let place = project.name.as_str();
+                                let depth = places_above(place).count();
+                                // The folders of a project follow once the asset is in it.
+                                if depth > 0 && !asset.in_project(library::project_of(place)) {
+                                    continue;
+                                }
+                                let mut member = if depth > 0 { asset.is_at(place) } else { asset.in_project(place) };
+                                ui.horizontal(|ui| {
+                                    ui.add_space(20.0 * depth as f32);
+                                    if toggle(ui, &mut member, place_name(place)).changed() {
+                                        change = Some((asset, place.to_string(), member));
+                                    }
+                                });
+                            }
+                        });
+                        match new_folder_row(ui, &mut picker.draft, "New project", "Create") {
+                            Some(true) => match library::create_project(root, &picker.draft) {
+                                Ok(name) => {
+                                    picker.draft.clear();
+                                    change = Some((asset, name, true));
+                                }
+                                Err(e) => state.last_error = Some(e),
+                            },
+                            Some(false) => close = true,
+                            None => {}
+                        }
+                    }
+                    (PickerFor::Asset(_), None) => {}
+                }
+            });
+        });
+    // Its button scrolls away from above it.
+    let scrolled = ctx.input(|i| {
+        i.raw_scroll_delta != egui::Vec2::ZERO
+            && i.pointer.hover_pos().is_some_and(|pos| !area.response.rect.contains(pos))
+    });
+    if picker.opened != ctx.cumulative_pass_nr() && (scrolled || area.response.clicked_elsewhere()) {
+        close = true;
+    }
+    if !close {
+        state.library.picker = Some(picker);
+    }
+    let Some((asset, project, member)) = change else {
+        return false;
+    };
+    library_switch(state, asset, &project, member)
+}
+
+/// The Library tab: every project with its assets, to add them to the scene.
 fn scene_library_tab(
     ui: &mut egui::Ui,
     scene: &Scene,
@@ -3059,12 +3581,12 @@ fn scene_library_tab(
         ui.allocate_ui(egui::vec2(w, 32.0), |ui| {
             search_field(ui, &mut state.library.search, "Search assets…");
         });
-        if icon_button(ui, icon::FOLDER_PLUS, "New section", false, true).clicked() {
-            state.library.new_folder = Some((None, String::new()));
+        if icon_button(ui, icon::PLUS, "New project", false, true).clicked() {
+            state.library.new_project = Some(String::new());
         }
     });
-    let mut rescan = library_new_folder(ui, state, &root, None);
-
+    let mut rescan = library_new_project(ui, state, &root);
+    let projects = state.library.projects.clone();
     let search = state.library.search.trim().to_lowercase();
     let insert_at = library_insert_point(scene, camera);
     let mut shown = 0;
@@ -3073,96 +3595,62 @@ fn scene_library_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for section in sections.iter() {
-                let total: usize = section
-                    .subsections
-                    .iter()
-                    .map(|s| s.assets.iter().filter(|a| library_matches(a, &search)).count())
-                    .sum();
-                if !search.is_empty() && total == 0 {
+            for (project, mut assets) in library_groups(&sections, &projects) {
+                assets.retain(|a| library_matches(a, &search));
+                if !search.is_empty() && assets.is_empty() {
                     continue;
                 }
-                let empty = section.subsections.iter().all(|s| s.assets.is_empty());
-                let folded = search.is_empty() && state.library.collapsed.contains(&section.name);
-                let mut buttons = vec![(icon::FOLDER_PLUS, "New subsection", SUBTLE)];
-                if empty {
-                    buttons.push((icon::TRASH, "Delete this empty section", SUBTLE));
+                // A search leaves places out, so the ones it shows say where they are.
+                let searching = !search.is_empty();
+                if !searching && places_above(project).any(|above| state.library.collapsed.contains(above)) {
+                    continue;
                 }
-                let glyph = if folded { icon::FOLDER } else { icon::FOLDER_OPEN };
-                let (clicked, pressed) =
-                    folder_row(ui, 0.0, Some(folded), false, glyph, &section.name, total, &buttons);
-                if clicked && !state.library.collapsed.remove(&section.name) {
-                    state.library.collapsed.insert(section.name.clone());
-                }
-                match pressed {
-                    Some(0) => {
-                        state.library.collapsed.remove(&section.name);
-                        state.library.new_folder = Some((Some(section.name.clone()), String::new()));
-                    }
-                    Some(_) => {
-                        if let Err(e) = library::delete_section(&root, &section.name, None) {
-                            state.last_error = Some(e);
-                        }
-                        rescan = true;
-                    }
-                    None => {}
+                let folded = !searching && state.library.collapsed.contains(project);
+                let depth = if searching { 0 } else { places_above(project).count() };
+                let glyph = match project {
+                    NO_PROJECT => icon::FOLDER,
+                    _ if project.contains('/') => icon::FOLDER_OPEN,
+                    _ => icon::STACK,
+                };
+                let name = match project {
+                    NO_PROJECT => "Not in a project".to_string(),
+                    _ if searching => place_label(project),
+                    _ => place_name(project).to_string(),
+                };
+                let below = projects.iter().find(|p| p.name == project).map_or(assets.len(), |p| p.assets);
+                let count = if searching { assets.len() } else { below };
+                let (clicked, _) =
+                    folder_row(ui, 16.0 * depth as f32, Some(folded), false, glyph, &name, count, &[]);
+                if clicked && !state.library.collapsed.remove(project) {
+                    state.library.collapsed.insert(project.to_string());
                 }
                 if folded {
                     continue;
                 }
-                rescan |= library_new_folder(ui, state, &root, Some(&section.name));
-                if section.subsections.is_empty() && search.is_empty() {
+                if assets.is_empty() && !has_folders(&projects, project) {
                     ui.horizontal(|ui| {
                         ui.add_space(30.0);
-                        ui.label(small_muted("No subsections yet."));
+                        ui.label(small_muted("No assets here yet."));
                     });
                 }
-                for sub in &section.subsections {
-                    let assets: Vec<&library::AssetInfo> =
-                        sub.assets.iter().filter(|a| library_matches(a, &search)).collect();
-                    if !search.is_empty() && assets.is_empty() {
-                        continue;
-                    }
-                    let key = format!("{}/{}", section.name, sub.name);
-                    let folded = search.is_empty() && state.library.collapsed.contains(&key);
-                    let buttons: &[(&str, &str, Color32)] = if sub.assets.is_empty() {
-                        &[(icon::TRASH, "Delete this empty subsection", SUBTLE)]
-                    } else {
-                        &[]
-                    };
-                    let glyph = if folded { icon::FOLDER } else { icon::FOLDER_OPEN };
-                    let (clicked, pressed) =
-                        folder_row(ui, 16.0, Some(folded), false, glyph, &sub.name, assets.len(), buttons);
-                    if clicked && !state.library.collapsed.remove(&key) {
-                        state.library.collapsed.insert(key);
-                    }
-                    if pressed.is_some() {
-                        if let Err(e) = library::delete_section(&root, &section.name, Some(&sub.name)) {
-                            state.last_error = Some(e);
-                        }
-                        rescan = true;
-                    }
-                    if folded {
-                        continue;
-                    }
-                    for asset in assets {
-                        shown += 1;
-                        rescan |= library_asset_row(ui, state, &root, asset, insert_at, comparing);
-                    }
+                for asset in assets {
+                    shown += 1;
+                    rescan |= library_asset_row(ui, state, &root, asset, insert_at, comparing);
                 }
             }
-            if shown == 0 && sections.is_empty() {
-                ui.add_space(12.0);
-                ui.label(small_muted(
-                    "Your library is empty. Save this model as an asset, or ask your agent to build some. Assets stay available in every project.",
-                ));
-            } else if shown == 0 && !search.is_empty() {
+            if shown == 0 && !search.is_empty() {
                 ui.add_space(12.0);
                 ui.label(small_muted("No assets match your search."));
+            } else if shown == 0 && projects.is_empty() {
+                ui.add_space(12.0);
+                ui.label(small_muted(
+                    "Your library is empty. Save this model as an asset, or ask your agent to build some. Assets stay available in every scene.",
+                ));
             }
         });
     if rescan {
         state.library.scanned = None;
+        ui.ctx().request_repaint();
     }
 }
 
@@ -3220,18 +3708,28 @@ fn library_asset_row(
 
 const LIBRARY_CARD: egui::Vec2 = egui::vec2(216.0, 244.0);
 
-/// One asset in the library view: a large preview with its name, counts and actions.
+/// One asset in the library view: a large preview with its name, counts and actions. It can be
+/// dragged from the project or folder it is shown in, `place`, to another one.
 /// Returns true when the library changed.
 fn library_asset_card(
     ui: &mut egui::Ui,
     state: &mut UiState,
     root: &std::path::Path,
     asset: &crate::library::AssetInfo,
+    place: Option<&str>,
     insert_at: InsertSpot,
     comparing: bool,
 ) -> bool {
     let (delete, armed) = library_delete_button(state, &asset.reference());
-    let (rect, card) = ui.allocate_exact_size(LIBRARY_CARD, egui::Sense::click());
+    let (rect, card) = ui.allocate_exact_size(LIBRARY_CARD, egui::Sense::click_and_drag());
+    if card.drag_started() {
+        card.dnd_set_drag_payload(AssetDrag {
+            asset: asset.reference(),
+            name: asset.name.clone(),
+            from: place.map(str::to_string),
+        });
+        state.library.picker = None;
+    }
     let hovered = ui.rect_contains_pointer(rect);
     ui.painter().rect(
         rect,
@@ -3259,7 +3757,7 @@ fn library_asset_card(
         SUBTLE,
     );
     let strip = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 28.0), inner.max);
-    let add_rect = egui::Rect::from_min_size(strip.min, egui::vec2(72.0, 28.0));
+    let add_rect = egui::Rect::from_min_size(strip.min, egui::vec2(62.0, 28.0));
     let add = ui
         .interact(add_rect, card.id.with("add"), if comparing { egui::Sense::hover() } else { egui::Sense::click() })
         .on_hover_text(if comparing {
@@ -3269,8 +3767,8 @@ fn library_asset_card(
         });
     // "Open" starts a new project holding just this asset; the current project is saved first.
     let open_rect = egui::Rect::from_min_size(
-        egui::pos2(add_rect.right() + 6.0, strip.top()),
-        egui::vec2(64.0, 28.0),
+        egui::pos2(add_rect.right() + 4.0, strip.top()),
+        egui::vec2(52.0, 28.0),
     );
     let open = ui
         .interact(open_rect, card.id.with("open"), if comparing { egui::Sense::hover() } else { egui::Sense::click() })
@@ -3316,18 +3814,28 @@ fn library_asset_card(
         medium_font(12.5),
         tint,
     );
-    let (pressed, _) = row_buttons(
+    let in_projects = if asset.projects.is_empty() { SUBTLE } else { ACCENT };
+    let (pressed, buttons_left) = row_buttons(
         ui,
         strip,
         card.id,
-        &[(icon::EXPORT, "Export for Godot or Blender", SUBTLE), delete],
+        &[
+            (icon::STACK, "Add to a project", in_projects),
+            (icon::EXPORT, "Export for Godot or Blender", SUBTLE),
+            delete,
+        ],
     );
     card.on_hover_ui(|ui| library_asset_tip(ui, asset));
     let add = add.clicked();
     if pressed == Some(0) {
-        library_open_export(state, root, Some(asset.reference()));
+        let anchor = egui::Rect::from_min_size(egui::pos2(buttons_left, strip.top()), egui::vec2(26.0, 28.0));
+        toggle_library_picker(ui, state, PickerFor::Asset(asset.reference()), anchor);
     }
-    library_asset_actions(ui, state, root, asset, insert_at, comparing, add, pressed == Some(1), armed)
+    if pressed == Some(1) {
+        library_open_export(state, root, Some(asset.reference()));
+        state.library.export_project = place.map(|p| crate::library::project_of(p).to_string());
+    }
+    library_asset_actions(ui, state, root, asset, insert_at, comparing, add, pressed == Some(2), armed)
 }
 
 fn draw_toast(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState, undo_id: Option<u64>) {
@@ -3733,7 +4241,8 @@ fn draw_library_view(
                 egui::Stroke::new(1.0_f32, BORDER),
                 egui::StrokeKind::Inside,
             );
-            close |= scrim.clicked();
+            // With an asset's projects open, a click beside them closes only that list.
+            close |= scrim.clicked() && state.library.picker.is_none();
 
             let inner = panel.shrink(18.0);
             let mut top = ui.new_child(
@@ -3743,7 +4252,11 @@ fn draw_library_view(
             );
             top.label(RichText::new(icon::BOOKS).size(22.0).color(ACCENT));
             top.heading("Asset library");
-            top.label(small_muted(plural(total, "asset", "assets")));
+            top.label(small_muted(format!(
+                "{} · {}",
+                plural(state.library.projects.iter().filter(|p| !p.name.contains('/')).count(), "project", "projects"),
+                plural(total, "asset", "assets")
+            )));
             top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close |= icon_button(ui, icon::X, "Close  ·  Esc", false, true).clicked();
                 if primary(ui, &icon_text(icon::PLUS, "Save current model"), !scene.objects.is_empty())
@@ -3791,24 +4304,47 @@ fn draw_library_view(
                 .auto_shrink([false, false])
                 .show(&mut nav, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let (clicked, pressed) = folder_row(
+                    let (clicked, _) = folder_row(
                         ui,
                         0.0,
                         None,
-                        state.library.filter.is_none(),
+                        state.library.filter.is_none() && state.library.project.is_none(),
                         icon::SQUARES_FOUR,
                         "All assets",
                         total,
-                        &[(icon::FOLDER_PLUS, "New section", SUBTLE)],
+                        &[],
                     );
                     if clicked {
                         state.library.filter = None;
+                        state.library.project = None;
+                    }
+                    ui.add_space(8.0);
+                    rescan |= library_project_list(ui, state, &root);
+                    ui.add_space(8.0);
+                    // Folders on disk, a second way to sort: out of the way until asked for.
+                    let open = state.library.sections_open || state.library.filter.is_some();
+                    let (clicked, pressed) = folder_row(
+                        ui,
+                        0.0,
+                        Some(!open),
+                        false,
+                        icon::FOLDERS,
+                        "Browse by section",
+                        sections.len(),
+                        &[(icon::FOLDER_PLUS, "New section", SUBTLE)],
+                    );
+                    if clicked {
+                        state.library.sections_open = !open;
+                        if open {
+                            state.library.filter = None;
+                        }
                     }
                     if pressed.is_some() {
+                        state.library.sections_open = true;
                         state.library.new_folder = Some((None, String::new()));
                     }
                     rescan |= library_new_folder(ui, state, &root, None);
-                    ui.add_space(6.0);
+                    let sections = if open { &sections[..] } else { &[] };
                     for section in sections.iter() {
                         let count: usize = section.subsections.iter().map(|s| s.assets.len()).sum();
                         let selected = state.library.filter == Some((section.name.clone(), None));
@@ -3820,6 +4356,7 @@ fn draw_library_view(
                             folder_row(ui, 0.0, None, selected, icon::FOLDER, &section.name, count, &buttons);
                         if clicked {
                             state.library.filter = Some((section.name.clone(), None));
+                            state.library.project = None;
                         }
                         match pressed {
                             Some(0) => {
@@ -3853,6 +4390,7 @@ fn draw_library_view(
                             );
                             if clicked {
                                 state.library.filter = filter;
+                                state.library.project = None;
                             }
                             if pressed.is_some() {
                                 if let Err(e) = library::delete_section(&root, &section.name, Some(&sub.name)) {
@@ -3889,8 +4427,46 @@ fn draw_library_view(
                         ui.add_space(10.0);
                     }
                     let mut shown = 0;
+                    let projects = state.library.projects.clone();
+                    let mut groups = if state.library.filter.is_some() {
+                        Vec::new()
+                    } else {
+                        library_groups(&sections, &projects)
+                    };
+                    if let Some(chosen) = &state.library.project {
+                        groups.retain(|(place, _)| {
+                            place == chosen || (chosen != NO_PROJECT && library::is_within(place, chosen))
+                        });
+                    }
+                    for (project, mut assets) in groups {
+                        assets.retain(|a| library_matches(a, &search));
+                        if assets.is_empty() && !search.is_empty() {
+                            continue;
+                        }
+                        let top = ui.cursor().min;
+                        rescan |= library_group_heading(ui, state, &root, project, assets.len());
+                        if assets.is_empty() {
+                            if !has_folders(&projects, project) {
+                                ui.label(small_muted("No assets here yet. Drag some here, or use Add assets."));
+                            }
+                            shown += 1;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            for asset in assets {
+                                shown += 1;
+                                rescan |= library_asset_card(ui, state, &root, asset, Some(project), insert_at, comparing);
+                            }
+                        });
+                        // The whole group takes what is dropped on it.
+                        let bottom = egui::pos2(ui.max_rect().right() - 12.0, ui.cursor().min.y);
+                        if let Some(drag) = library_drop(ui, egui::Rect::from_min_max(top, bottom).expand(4.0), project) {
+                            rescan |= library_drop_asset(state, &drag, project);
+                        }
+                        ui.add_space(14.0);
+                    }
                     for section in sections.iter() {
-                        if state.library.filter.as_ref().is_some_and(|(name, _)| *name != section.name) {
+                        if state.library.filter.as_ref().is_none_or(|(name, _)| *name != section.name) {
                             continue;
                         }
                         for sub in &section.subsections {
@@ -3903,8 +4479,8 @@ fn draw_library_view(
                                 continue;
                             }
                             let assets: Vec<&library::AssetInfo> =
-                                sub.assets.iter().filter(|a| library_matches(a, &search)).collect();
-                            if assets.is_empty() && (!search.is_empty() || state.library.filter.is_none()) {
+                                sub.assets.iter().filter(|a| state.library.shows(a, &search)).collect();
+                            if assets.is_empty() && !search.is_empty() {
                                 continue;
                             }
                             ui.horizontal(|ui| {
@@ -3920,7 +4496,7 @@ fn draw_library_view(
                                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                                 for asset in assets {
                                     shown += 1;
-                                    rescan |= library_asset_card(ui, state, &root, asset, insert_at, comparing);
+                                    rescan |= library_asset_card(ui, state, &root, asset, None, insert_at, comparing);
                                 }
                             });
                             ui.add_space(14.0);
@@ -3938,6 +4514,8 @@ fn draw_library_view(
                                 "Save the current model as an asset, or ask your agent to build some.\nAssets stay available in every project."
                             } else if !search.is_empty() {
                                 "No assets match your search."
+                            } else if state.library.project.is_some() {
+                                "Every asset is in a project."
                             } else {
                                 "This section has no assets yet."
                             }));
@@ -3945,13 +4523,32 @@ fn draw_library_view(
                     }
                 });
         });
+    rescan |= library_picker(ctx, state, &root);
+    if let Some(drag) = egui::DragAndDrop::payload::<AssetDrag>(ctx)
+        && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+    {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        egui::Area::new("library_drag".into())
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pos + egui::vec2(14.0, 10.0))
+            .show(ctx, |ui| {
+                // The area is as wide as the last name that was dragged.
+                overlay_frame().show(ui, |ui| ui.add(egui::Label::new(semibold(&drag.name, 13.5)).extend()))
+            });
+    }
 
     if rescan {
         state.library.scanned = None;
+        ctx.request_repaint();
     }
     if escape {
         // The palette draws above this view and takes Escape itself.
         if state.palette_open {
+        } else if state.library.picker.take().is_some() {
+        } else if state.library.new_project.take().is_some() {
+        } else if state.library.new_subfolder.take().is_some() {
+        } else if state.library.rename_project.take().is_some() {
         } else if state.library.new_folder.take().is_some() {
         } else if state.library.save_open {
             state.library.save_open = false;
@@ -3962,6 +4559,9 @@ fn draw_library_view(
     }
     if close {
         state.library.open = false;
+    }
+    if !state.library.open {
+        state.library.picker = None;
     }
 }
 
@@ -6555,6 +7155,204 @@ mod tests {
 mod library_view_tests {
     use super::*;
     use crate::mesh::Mesh;
+
+    /// Puts an asset in a new library project with the mouse and keyboard, as a user does.
+    #[test]
+    fn an_asset_is_added_to_a_project_from_its_card() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_library_clicks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Lamp", Mesh::cube(1.0), [0.6, 0.4, 0.2]);
+        library_open_save(&scene, &mut UiState::default());
+        for name in ["Lamp", "Stool"] {
+            crate::library::save_asset(&root, &scene, &[0], crate::library::SaveOptions {
+                section: "Furniture",
+                subsection: "Small",
+                name,
+                description: "",
+                tags: Vec::new(),
+                overwrite: false,
+            }).unwrap();
+        }
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let camera = OrbitCamera::default();
+        let time = std::cell::Cell::new(0.0);
+        // Runs one frame and returns every text on screen with its place.
+        let frame = |state: &mut UiState, events: Vec<egui::Event>| -> Vec<(String, egui::Pos2)> {
+            time.set(time.get() + 0.5);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                time: Some(time.get()),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| draw_library_view(ctx, &scene, &camera, state, false));
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let press = |state: &mut UiState, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(state, vec![egui::Event::PointerMoved(pos)]);
+            frame(state, vec![button(true)]);
+            frame(state, vec![button(false)]);
+            frame(state, vec![])
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let place = |texts: &[(String, egui::Pos2)], text: &str| -> Vec<egui::Pos2> {
+            texts.iter().filter(|(t, _)| t == text).map(|(_, pos)| *pos).collect()
+        };
+        let in_project = |asset: &str| crate::library::find_asset(&root, asset).unwrap().projects;
+        // The projects buttons of the cards: the stacks in line with an export button.
+        let card_buttons = |texts: &[(String, egui::Pos2)]| -> Vec<egui::Pos2> {
+            let exports = place(texts, icon::EXPORT);
+            let mut stacks = place(texts, icon::STACK);
+            stacks.retain(|s| exports.iter().any(|e| (e.y - s.y).abs() < 3.0 && (e.x - s.x - 26.0).abs() < 3.0));
+            stacks
+        };
+
+        let mut state = UiState::default();
+        state.library.open = true;
+        frame(&mut state, vec![]);
+        let texts = frame(&mut state, vec![]);
+        // With no project yet, the only stacks are on the two cards.
+        let cards = card_buttons(&texts);
+        assert_eq!((cards.len(), place(&texts, icon::STACK).len()), (2, 2));
+
+        let texts = press(&mut state, cards[0]);
+        press(&mut state, place(&texts, "New project")[0]);
+        frame(&mut state, vec![egui::Event::Text("Castle game".into())]);
+        frame(&mut state, vec![key(egui::Key::Enter)]);
+        let texts = frame(&mut state, vec![]);
+        assert_eq!(state.last_error, None);
+        assert_eq!(in_project("Lamp"), ["Castle game"]);
+        assert!(in_project("Stool").is_empty());
+        assert_eq!(state.library.projects[0].assets, 1, "the list on the left is up to date at once");
+
+        // The name is in the list on the left, above its assets and, drawn last, on the switch.
+        let names = place(&texts, "Castle game");
+        assert_eq!(names.len(), 3);
+        press(&mut state, names[2]);
+        assert!(in_project("Lamp").is_empty());
+        press(&mut state, names[2]);
+        assert_eq!(in_project("Lamp"), ["Castle game"]);
+        frame(&mut state, vec![key(egui::Key::Escape)]);
+        assert!(state.library.picker.is_none() && state.library.open, "Escape closes only the list");
+
+        // The lamp is now with its project, above the stool that is in none.
+        let texts = frame(&mut state, vec![]);
+        let cards = card_buttons(&texts);
+        assert_eq!(cards.len(), 2);
+        let heading = |text: &str| place(&texts, text).last().unwrap().y;
+        assert!(heading("Castle game") < cards[0].y && cards[0].y < heading("Not in a project"));
+        // A click beside the list closes only the list, and another card's button moves it there.
+        for beside in [egui::pos2(5.0, 5.0), cards[0]] {
+            press(&mut state, cards[0]);
+            assert!(state.library.picker.is_some());
+            press(&mut state, beside);
+            assert!(state.library.picker.is_none() && state.library.open, "{beside:?}");
+        }
+        press(&mut state, cards[0]);
+        press(&mut state, cards[1]);
+        assert_eq!(state.library.picker.as_ref().unwrap().of, PickerFor::Asset("Furniture/Small/Stool".into()));
+        frame(&mut state, vec![key(egui::Key::Escape)]);
+
+        // Choosing the project shows its assets only; from there it takes others.
+        let texts = press(&mut state, names[0]);
+        assert_eq!(state.library.project.as_deref(), Some("Castle game"));
+        assert!(!place(&texts, "Lamp").is_empty() && place(&texts, "Stool").is_empty());
+        let add = |texts: &[(String, egui::Pos2)]| texts.iter().find(|(t, _)| t.contains("Add assets")).unwrap().1;
+        let texts = press(&mut state, add(&texts));
+        press(&mut state, *place(&texts, "Stool").last().unwrap());
+        assert_eq!(in_project("Stool"), ["Castle game"]);
+        press(&mut state, *place(&texts, "Stool").last().unwrap());
+        assert!(in_project("Stool").is_empty());
+        frame(&mut state, vec![key(egui::Key::Escape)]);
+
+        // A new asset goes into the project that is shown, without a section to think of.
+        library_open_save(&scene, &mut state);
+        assert_eq!(state.library.save_project, "Castle game");
+        state.library.asset_name = "Torch".into();
+        let texts = frame(&mut state, vec![]);
+        press(&mut state, place(&texts, "Save to library")[0]);
+        assert_eq!(state.last_error, None);
+        assert_eq!(in_project("Castle game/General/Torch"), ["Castle game"]);
+        assert_eq!(state.library.project.as_deref(), Some("Castle game"));
+
+        // A folder is made inside the project, and an asset is dragged into it and back.
+        let button = |texts: &[(String, egui::Pos2)], name: &str| texts.iter().find(|(t, _)| t.contains(name)).unwrap().1;
+        let texts = frame(&mut state, vec![]);
+        press(&mut state, button(&texts, "New folder"));
+        let texts = frame(&mut state, vec![]);
+        press(&mut state, place(&texts, "Folder name")[0]);
+        frame(&mut state, vec![egui::Event::Text("Props".into())]);
+        frame(&mut state, vec![key(egui::Key::Enter)]);
+        assert_eq!(state.last_error, None);
+        let texts = frame(&mut state, vec![]);
+        let drag = |state: &mut UiState, from: egui::Pos2, to: egui::Pos2| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(state, vec![egui::Event::PointerMoved(from)]);
+            frame(state, vec![button(from, true)]);
+            frame(state, vec![egui::Event::PointerMoved(from + egui::vec2(12.0, 12.0))]);
+            let texts = frame(state, vec![egui::Event::PointerMoved(to)]);
+            frame(state, vec![button(to, false)]);
+            frame(state, vec![]);
+            texts
+        };
+        let picture = |texts: &[(String, egui::Pos2)]| place(texts, "Lamp")[0] - egui::vec2(0.0, 60.0);
+        let (row, lamp) = (place(&texts, "Props")[0], picture(&texts));
+        let hanging = drag(&mut state, lamp, row);
+        assert_eq!(place(&hanging, "Lamp").len(), 2, "its name follows the mouse");
+        assert_eq!(in_project("Lamp"), ["Castle game/Props"]);
+        // On the group itself, beside its cards.
+        let texts = frame(&mut state, vec![]);
+        let heading = *place(&texts, "Castle game").iter().find(|p| p.x > 340.0).unwrap();
+        drag(&mut state, picture(&texts), heading + egui::vec2(600.0, 60.0));
+        assert_eq!(in_project("Lamp"), ["Castle game"]);
+        // A heading counts only its own assets, and says so when there are folders below it.
+        let texts = frame(&mut state, vec![]);
+        assert_eq!(place(&texts, "2 assets here").len(), 1, "the lamp and the torch");
+        assert_eq!(place(&texts, "0 assets").len(), 1, "the empty folder");
+        // Dropped nowhere, it stays.
+        let texts = frame(&mut state, vec![]);
+        drag(&mut state, picture(&texts), egui::pos2(5.0, 5.0));
+        assert_eq!(in_project("Lamp"), ["Castle game"]);
+        assert!(state.library.open);
+
+        // Two clicks delete the project and keep the assets.
+        let texts = frame(&mut state, vec![]);
+        let row = heading.y;
+        let bin = *place(&texts, icon::TRASH).iter().find(|p| (p.y - row).abs() < 8.0).unwrap();
+        let texts = press(&mut state, bin);
+        assert_eq!(state.library.projects.len(), 2);
+        press(&mut state, button(&texts, "Click again to delete"));
+        assert!(state.library.projects.is_empty() && state.library.project.is_none());
+        assert!(in_project("Lamp").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Lays out the library view and the Library tab for a few frames: empty, with assets,
     /// with the save form open, filtered and searched.

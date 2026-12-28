@@ -37,6 +37,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     ("Asset library", "", &[
         "library_list", "library_show", "library_save_asset", "library_insert_asset", "library_export",
         "library_create_section", "library_move_asset", "library_delete_asset", "library_delete_section",
+        "library_edit_project", "library_delete_project",
     ]),
     ("The app itself", "", &["launch_gui_window", "batch", "undo", "redo", "cancel_operation"]),
 ];
