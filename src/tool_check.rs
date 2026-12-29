@@ -1,8 +1,8 @@
 //! Checks a tool call before it runs, so a mistake in it is an error and not a surprise.
 //!
 //! The rules are the schemas agents already get from `tools/list` (`mcp::mcp_tool_definitions`):
-//! an argument the tool does not have, a value of the wrong kind, or a part that does not exist is
-//! refused with a message that says what to change. Option names (`enum`) are left to the
+//! an argument the tool does not have, one it needs that is missing, a value of the wrong kind, or
+//! a part that does not exist is refused with a message that says what to change. Option names (`enum`) are left to the
 //! handlers, which know older spellings too. An argument set to `null` counts as left out.
 use crate::scene::Scene;
 use serde_json::{Map, Value};
@@ -29,13 +29,14 @@ fn schemas() -> &'static HashMap<String, Value> {
             .into_iter()
             .filter_map(|mut tool| {
                 let name = tool["name"].as_str()?.to_string();
-                Some((name, tool["inputSchema"]["properties"].take()))
+                Some((name, tool["inputSchema"].take()))
             })
             .collect()
     })
 }
 
-/// Refuses a call that names an unknown argument, a value of the wrong kind or a missing part.
+/// Refuses a call that names an unknown argument, leaves out one the tool needs, or has a value of
+/// the wrong kind or a missing part.
 /// Tools without a schema (commands of the app itself) are not checked.
 pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
     check_args(tool, args)?;
@@ -43,7 +44,8 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
         "texture_and_bake" => "set_material",
         other => other,
     };
-    if let Some(properties) = schemas().get(listed).filter(|p| !p["object_id"].is_null()) {
+    let properties = schemas().get(listed).map(|schema| &schema["properties"]);
+    if let Some(properties) = properties.filter(|p| !p["object_id"].is_null()) {
         if crate::groups::given(args) {
             crate::groups::check(scene, args)?;
         } else {
@@ -60,16 +62,16 @@ pub fn check_args(tool: &str, args: &Value) -> Result<(), String> {
         "focus_comment" => "select_comment_region",
         other => other,
     };
-    let Some(properties) = schemas().get(tool) else {
+    let Some(schema) = schemas().get(tool) else {
         return Ok(());
     };
+    let none = Map::new();
     let given = match args {
-        Value::Null => return Ok(()),
+        Value::Null => &none,
         Value::Object(given) => given,
         other => return Err(format!("The arguments of {tool} must be an object, got {}", show(other))),
     };
-    let none = Map::new();
-    let properties = properties.as_object().unwrap_or(&none);
+    let properties = schema["properties"].as_object().unwrap_or(&none);
     for (key, value) in given.iter().filter(|(_, v)| !v.is_null()) {
         if let Some(spec) = properties.get(key) {
             check_value(spec, value).map_err(|(place, problem)| format!("`{key}{place}` {problem}"))?;
@@ -85,7 +87,30 @@ pub fn check_args(tool: &str, args: &Value) -> Result<(), String> {
             });
         }
     }
+    let has = |key: &str| given.get(key).is_some_and(|v| !v.is_null());
+    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        // The older name of `comment_id`, where a tool still takes it.
+        if !has(key) && !(key == "comment_id" && has("id")) {
+            return Err(format!("{tool} needs `{key}`{}", what_fits(&properties[key])));
+        }
+    }
     Ok(())
+}
+
+/// The values an argument takes, to go after its name.
+fn what_fits(spec: &Value) -> String {
+    if let Some(options) = spec["enum"].as_array() {
+        let options: Vec<&str> = options.iter().filter_map(Value::as_str).collect();
+        return format!(", one of: {}", options.join(", "));
+    }
+    let kind = match spec["type"].as_str() {
+        Some("string") => "text",
+        Some("integer") => "a whole number",
+        Some("number") => "a number",
+        Some("array") => "a list",
+        _ => return String::new(),
+    };
+    format!(" ({kind})")
 }
 
 /// What is wrong with a value, and where inside it (`[3][1]`, or empty for the value itself).
@@ -323,10 +348,27 @@ mod tests {
     }
 
     /// Arguments that let a tool get as far as reading its options.
+    /// Some value that fits, with what an object needs and nothing more.
+    fn sample(spec: &Value) -> Value {
+        match spec["type"].as_str() {
+            _ if spec["enum"].is_array() => spec["enum"][0].clone(),
+            Some("object") => {
+                let needed = spec["required"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                needed.map(|key| (key.to_string(), sample(&spec["properties"][key]))).collect::<Map<_, _>>().into()
+            }
+            Some("array") => vec![sample(&spec["items"]); 3].into(),
+            Some("string") => json!("Sample"),
+            Some("boolean") => json!(true),
+            _ => json!(2),
+        }
+    }
+
+    /// A call with everything the tool needs, and what it needs to get to its options.
     fn sample_args(tool: &str, scene: &Scene) -> Value {
         let other = scene.objects[0].id;
         let file = std::env::temp_dir().join("rust_modeler_never_written.glb");
-        match tool {
+        let mut args = sample(&schemas()[tool]);
+        let special = match tool {
             "boolean" => json!({"tool_object_id": other}),
             "align_object" => json!({"target_object_id": other}),
             "deform_object" => json!({"mode": "bend"}),
@@ -337,13 +379,16 @@ mod tests {
             "export_model" => json!({"path": file}),
             "library_export" => json!({"directory": std::env::temp_dir()}),
             _ => json!({}),
-        }
+        };
+        args.as_object_mut().unwrap().extend(special.as_object().unwrap().clone());
+        args
     }
 
     #[test]
     fn a_part_that_does_not_exist_is_never_replaced_by_the_selected_one() {
         let mut tools = 0;
-        for (tool, properties) in schemas() {
+        for (tool, schema) in schemas() {
+            let properties = &schema["properties"];
             if properties["object_id"].is_null() {
                 continue;
             }
@@ -404,7 +449,9 @@ mod tests {
         let id = e.history.undo_id();
         assert!(e.call("undo", json!({"history_id": id})).ok);
         for tool in ["save_project", "open_project", "new_project"] {
-            check_args(tool, &json!({"thumbnail": true})).unwrap();
+            let mut args = sample_args(tool, &e.scene);
+            args["thumbnail"] = json!(true);
+            check_args(tool, &args).unwrap();
         }
         // Nested object schemas (such as batch commands) validate keys and required fields,
         // and enum-constrained integers still reject fractional numbers.
@@ -434,9 +481,33 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_argument_is_named_before_anything_happens() {
+        let mut needed = 0;
+        for (tool, schema) in schemas() {
+            for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                needed += 1;
+                let mut e = Editor::new();
+                let mut args = sample_args(tool, &e.scene);
+                args.as_object_mut().unwrap().remove(key);
+                let before = e.state();
+                let message = e.refused(tool, args);
+                assert!(message.contains(&format!("{tool} needs `{key}`")), "{tool} without {key}: {message}");
+                assert!(e.state() == before, "{tool} without {key} changed the scene");
+            }
+        }
+        assert!(needed > 30, "{needed}");
+        // It says what fits, takes null for left out, and knows the older name of `comment_id`.
+        let cut = Editor::new().refused("boolean", json!({"object_id": 1, "tool_object_id": 2, "operation": null}));
+        assert!(cut.ends_with("needs `operation`, one of: union, subtract, intersect"), "{cut}");
+        assert!(check_args("add_primitive", &Value::Null).unwrap_err().contains("`shape`"));
+        check_args("resolve_comment", &json!({"id": 1})).unwrap();
+    }
+
+    #[test]
     fn every_option_refuses_a_value_it_does_not_have() {
         let (mut options, mut accepted) = (0, Vec::new());
-        for (tool, properties) in schemas() {
+        for (tool, schema) in schemas() {
+            let properties = &schema["properties"];
             for (key, spec) in properties.as_object().into_iter().flatten() {
                 if spec["type"] != "string" || spec["enum"].is_null() || tool == "update_comment" {
                     continue;

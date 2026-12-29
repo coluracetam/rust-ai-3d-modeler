@@ -48,6 +48,15 @@ impl IpcResponse {
     }
 }
 
+/// The revision a call is about: the one it names, or the one in progress. There is only ever one.
+fn open_revision(scene: &Scene, args: &serde_json::Value) -> Result<u64, String> {
+    let in_progress = || scene.revisions.iter().find(|r| r.status == crate::review::RevisionStatus::InProgress);
+    args["revision_id"]
+        .as_u64()
+        .or_else(|| in_progress().map(|r| r.id))
+        .ok_or_else(|| "No revision is in progress; begin_revision starts one".into())
+}
+
 pub(crate) fn parse_vec3(v: &Value, default: Vec3) -> Vec3 {
     if let Some(arr) = v.as_array() {
         if arr.len() >= 3 {
@@ -877,10 +886,10 @@ fn dispatch(
             }
         }
         "finish_revision" => {
-            let id = args
-                .get("revision_id")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let id = match open_revision(scene, args) {
+                Ok(id) => id,
+                Err(e) => return IpcResponse::error(e),
+            };
             let screenshots = args
                 .get("screenshots")
                 .and_then(|v| v.as_array())
@@ -926,10 +935,11 @@ fn dispatch(
             }
         }
         "accept_revision" | "revert_revision" | "cancel_revision" => {
-            let id = args
-                .get("revision_id")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            // A verdict always names its revision: `tool_check` asks for it.
+            let id = match open_revision(scene, args) {
+                Ok(id) => id,
+                Err(e) => return IpcResponse::error(e),
+            };
             if let Some(r) = scene.revisions.iter().find(|r| r.id == id) {
                 if req.tool == "cancel_revision" && r.status == crate::review::RevisionStatus::ReadyForReview {
                     return IpcResponse::error(
@@ -978,12 +988,11 @@ fn dispatch(
             if args.get("live").and_then(|v| v.as_bool()).unwrap_or(false) {
                 scene.preview_revision = None;
             } else {
-                let id = args
-                    .get("revision_id")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let Some(id) = args["revision_id"].as_u64() else {
+                    return IpcResponse::error("preview_revision needs `revision_id`, or live=true to go back to the scene");
+                };
                 let Some(revision) = scene.revisions.iter().find(|r| r.id == id) else {
-                    return IpcResponse::error("Revision not found");
+                    return IpcResponse::error(crate::review::no_revision(id));
                 };
                 if !revision.can_compare() {
                     return IpcResponse::error(

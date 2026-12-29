@@ -348,3 +348,22 @@ fn moving_the_camera_answers_with_the_camera_only() {
     // It is the same description as in the whole scene.
     assert_eq!(ok(&mut e, "get_scene_info", json!({}))["camera"], view["camera"]);
 }
+
+#[test]
+fn the_revision_in_progress_needs_no_id() {
+    let mut e = Editor::new();
+    for (tool, args) in [("finish_revision", json!({"summary": "Done"})), ("cancel_revision", json!({}))] {
+        let none = e.call(tool, args.clone());
+        assert!(!none.ok && none.message.contains("No revision is in progress"), "{}", none.message);
+        let id = ok(&mut e, "begin_revision", json!({"label": "Taller"}))["revision_id"].clone();
+        assert_eq!(ok(&mut e, tool, args)["revision_id"], id);
+        if tool == "finish_revision" {
+            // The user's verdict is about one that is named.
+            let vague = e.call("accept_revision", json!({}));
+            assert!(!vague.ok && vague.message.contains("needs `revision_id`"), "{}", vague.message);
+            let wrong = e.call("accept_revision", json!({"revision_id": 99}));
+            assert!(!wrong.ok && wrong.message.contains("No revision has the id 99"), "{}", wrong.message);
+            ok(&mut e, "accept_revision", json!({ "revision_id": id }));
+        }
+    }
+}

@@ -259,6 +259,10 @@ impl Revision {
     }
 }
 
+pub fn no_revision(id: u64) -> String {
+    format!("No revision has the id {id}. get_revisions lists them")
+}
+
 impl Scene {
     /// The revision that is being worked on or waits for the user, if it answers this comment.
     pub fn pending_revision_for(&self, comment: u64) -> Option<&Revision> {
@@ -356,7 +360,7 @@ impl Scene {
             .revisions
             .iter_mut()
             .find(|r| r.id == id)
-            .ok_or("Revision not found")?;
+            .ok_or_else(|| no_revision(id))?;
         if revision.status != RevisionStatus::InProgress {
             return Err("Revision is not in progress".into());
         }
@@ -385,7 +389,7 @@ impl Scene {
             .revisions
             .iter()
             .find(|r| r.id == id)
-            .ok_or("Revision not found")?;
+            .ok_or_else(|| no_revision(id))?;
         if !matches!(
             revision.status,
             RevisionStatus::InProgress | RevisionStatus::ReadyForReview
@@ -451,7 +455,7 @@ impl Scene {
             .revisions
             .iter()
             .find(|r| r.id == id)
-            .ok_or("Revision not found")?
+            .ok_or_else(|| no_revision(id))?
             .status;
         if status == RevisionStatus::InProgress {
             return Err("Finish the revision before requesting changes".into());
