@@ -159,7 +159,7 @@
 <tr><td><code>timeout_seconds</code></td><td>number</td><td>Maximum wait, at most 3600. Leave it out: the default is what your program allows.</td></tr>
 </tbody></table></div>
 <h3 id="get_comments"><code>get_comments</code></h3>
-<p>Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices.</p>
+<p>Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>

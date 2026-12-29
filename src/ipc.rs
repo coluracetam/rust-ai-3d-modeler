@@ -3,7 +3,7 @@ use crate::history::UndoHistory;
 use crate::io;
 use crate::mesh::{EditElementMode, Mesh};
 use crate::renderer::{ViewportShading, render_scene_headless_to_png};
-use crate::scene::{InteractionMode, ProceduralPattern, Scene};
+use crate::scene::{CommentTargetSection, InteractionMode, ProceduralPattern, Scene, SpatialComment};
 use crate::ui::UiState;
 use crate::voxel::{
     SculptBrush, SculptSettings, VoxelBrushOp, VoxelGrid, VoxelMeshingMode, apply_sculpt_stroke,
@@ -107,6 +107,102 @@ pub(crate) fn resolve_object_index(scene: &Scene, args: &Value) -> Option<usize>
     scene.selected_object
 }
 
+/// Faces listed for one comment or selection. A brush over a dense part marks thousands, and an
+/// answer with all of them is longer than most agents can read.
+const MOST_FACES_LISTED: usize = 256;
+
+/// Marked places as agents get them: without the hashes that only this app can use, and with
+/// `too_many` in place of face lists past `MOST_FACES_LISTED`.
+fn places_for_agent(places: &[CommentTargetSection], too_many: &str) -> Vec<Value> {
+    let mut left = MOST_FACES_LISTED;
+    places
+        .iter()
+        .map(|place| {
+            let count = place.selected_faces.len();
+            let mut out = json!({
+                "object_id": place.object_id,
+                "object_name": place.object_name,
+                "label": place.label,
+                "world_anchor": place.world_anchor.to_array(),
+                "local_anchor": place.local_anchor.to_array(),
+                "surface_normal": place.surface_normal.to_array(),
+                "local_bounds_min": place.local_bounds_min.to_array(),
+                "local_bounds_max": place.local_bounds_max.to_array(),
+                "selected_faces_count": count,
+            });
+            if count <= left {
+                left -= count;
+                out["selected_faces"] = json!(place.selected_faces);
+            } else {
+                out["selected_faces_left_out"] = json!(too_many);
+            }
+            out
+        })
+        .collect()
+}
+
+/// The places of a comment, for `get_comments`, `select_comment_region` and `get_scene_info`.
+fn comment_places(places: &[CommentTargetSection]) -> Vec<Value> {
+    places_for_agent(places, "Too many to list. select_comment_region selects them; query_geometry then lists them")
+}
+
+/// A comment as agents get it.
+fn comment_for_agent(scene: &Scene, c: &SpatialComment) -> Value {
+    let resolved = scene.resolved_targets(c);
+    let first = resolved.first();
+    let object_id = first.map_or(c.object_id, |t| t.object_id);
+    let object_name = match resolved.len() {
+        0 => c.object_name.clone(),
+        1 => resolved[0].object_name.clone(),
+        n => {
+            let names: Vec<&str> = resolved.iter().map(|t| t.object_name.as_str()).collect();
+            format!("{n} Parts ({})", names.join(", "))
+        }
+    };
+    let selected_faces: &[usize] = match first {
+        Some(t) => &t.selected_faces,
+        None if c.volume.is_some() => &[],
+        None => &c.selected_faces,
+    };
+    let local_anchor = first.map_or(c.local_anchor, |t| t.local_anchor);
+    let surface_normal = first.map_or(c.surface_normal, |t| t.surface_normal);
+    let local_bounds_min = first.map_or(c.local_bounds_min, |t| t.local_bounds_min);
+    let local_bounds_max = first.map_or(c.local_bounds_max, |t| t.local_bounds_max);
+    json!({
+        "id": c.id,
+        "is_general": c.is_general || (c.object_id == 0 && c.volume.is_none()),
+        "volume": c.volume.as_ref().map(|v| json!({
+            "label": v.label,
+            "center": v.center.to_array(),
+            "size": (v.half_extents * 2.0).to_array(),
+            "min": v.min().to_array(),
+            "max": v.max().to_array(),
+            "space": "world",
+            "contains_geometry": !resolved.is_empty(),
+        })),
+        "object_id": object_id,
+        "object_name": object_name,
+        "comment": c.comment,
+        "world_anchor": scene.current_comment_anchor(c).to_array(),
+        "local_anchor": local_anchor.to_array(),
+        "surface_normal": surface_normal.to_array(),
+        "selection_radius": c.selection_radius,
+        "selected_faces_count": selected_faces.len(),
+        "local_bounds_min": local_bounds_min.to_array(),
+        "local_bounds_max": local_bounds_max.to_array(),
+        "targets_count": resolved.len(),
+        "targets": comment_places(&resolved),
+        "status": c.status,
+        "needs_reattachment": scene.comment_needs_reattachment(c),
+        "replies": c.replies,
+        "resolved": c.resolved,
+        "agent_reply": c.agent_reply,
+        "awaits_agent": c.awaits_agent(),
+        "draft": c.draft,
+        "attachments": c.attachments,
+    })
+}
+
 pub fn summarize_scene(
     scene: &Scene,
     camera: &OrbitCamera,
@@ -185,7 +281,7 @@ pub fn summarize_scene(
                 "local_bounds_min": c.local_bounds_min.to_array(),
                 "local_bounds_max": c.local_bounds_max.to_array(),
                 "targets_count": targets.len().max(if c.is_general || c.volume.is_some() { 0 } else { 1 }),
-                "targets": targets,
+                "targets": comment_places(&targets),
                 "resolved": c.resolved,
                 "agent_reply": c.agent_reply,
             })
@@ -218,10 +314,11 @@ pub fn summarize_scene(
             })),
             "selected_section_bounds": bounds_info,
             "selected_sections_count": current_targets.len(),
-            "selected_sections": current_targets,
+            "selected_sections": places_for_agent(&current_targets, "Too many to list. query_geometry lists the selected faces"),
         })
     });
 
+    let view = describe_view(camera, shading, show_wireframe, show_grid);
     json!({
         "mode": scene.mode.label(),
         "selected_object_index": scene.selected_object,
@@ -237,6 +334,14 @@ pub fn summarize_scene(
         "display_units": scene.units,
         "project_path": scene.project_path,
         "revision_count": scene.revisions.len(),
+        "camera": view["camera"],
+        "viewport": view["viewport"],
+    })
+}
+
+/// The camera and how the viewport draws.
+fn describe_view(camera: &OrbitCamera, shading: ViewportShading, show_wireframe: bool, show_grid: bool) -> Value {
+    json!({
         "camera": {
             "target": camera.target.to_array(),
             "distance": camera.distance,
@@ -2017,10 +2122,9 @@ fn dispatch(
             (*shading, *show_wireframe, *show_grid) = view;
             scene.mode = mode;
 
-            IpcResponse::success(
-                "Updated camera and viewport settings",
-                summarize_scene(scene, camera, *shading, *show_wireframe, *show_grid),
-            )
+            let mut view = describe_view(camera, *shading, *show_wireframe, *show_grid);
+            view["mode"] = json!(scene.mode.label());
+            IpcResponse::success("Updated camera and viewport settings", view)
         }
 
         "undo" => {
@@ -2362,60 +2466,7 @@ fn dispatch(
                 .iter()
                 .filter(|c| include_resolved || !c.resolved)
                 .filter(|c| include_drafts || !c.draft)
-                .map(|c| {
-                    let resolved = scene.resolved_targets(c);
-                    let first = resolved.first();
-                    let object_id = first.map_or(c.object_id, |t| t.object_id);
-                    let object_name = match resolved.len() {
-                        0 => c.object_name.clone(),
-                        1 => resolved[0].object_name.clone(),
-                        n => {
-                            let names: Vec<&str> = resolved.iter().map(|t| t.object_name.as_str()).collect();
-                            format!("{n} Parts ({})", names.join(", "))
-                        }
-                    };
-                    let selected_faces = first
-                        .map(|t| t.selected_faces.clone())
-                        .unwrap_or_else(|| if c.volume.is_some() { Vec::new() } else { c.selected_faces.clone() });
-                    let local_anchor = first.map_or(c.local_anchor, |t| t.local_anchor);
-                    let surface_normal = first.map_or(c.surface_normal, |t| t.surface_normal);
-                    let local_bounds_min = first.map_or(c.local_bounds_min, |t| t.local_bounds_min);
-                    let local_bounds_max = first.map_or(c.local_bounds_max, |t| t.local_bounds_max);
-                    json!({
-                        "id": c.id,
-                        "is_general": c.is_general || (c.object_id == 0 && c.volume.is_none()),
-                        "volume": c.volume.as_ref().map(|v| json!({
-                            "label": v.label,
-                            "center": v.center.to_array(),
-                            "size": (v.half_extents * 2.0).to_array(),
-                            "min": v.min().to_array(),
-                            "max": v.max().to_array(),
-                            "space": "world",
-                            "contains_geometry": !resolved.is_empty(),
-                        })),
-                        "object_id": object_id,
-                        "object_name": object_name,
-                        "comment": c.comment,
-                        "world_anchor": scene.current_comment_anchor(c).to_array(),
-                        "local_anchor": local_anchor.to_array(),
-                        "surface_normal": surface_normal.to_array(),
-                        "selection_radius": c.selection_radius,
-                        "selected_faces_count": selected_faces.len(),
-                        "selected_faces": selected_faces,
-                        "local_bounds_min": local_bounds_min.to_array(),
-                        "local_bounds_max": local_bounds_max.to_array(),
-                        "targets_count": resolved.len(),
-                        "targets": resolved,
-                        "status": c.status,
-                        "needs_reattachment": scene.comment_needs_reattachment(c),
-                        "replies": c.replies,
-                        "resolved": c.resolved,
-                        "agent_reply": c.agent_reply,
-                        "awaits_agent": c.awaits_agent(),
-                        "draft": c.draft,
-                        "attachments": c.attachments,
-                    })
-                })
+                .map(|c| comment_for_agent(scene, c))
                 .collect();
 
             IpcResponse::success(
@@ -2588,7 +2639,7 @@ fn dispatch(
                 {
                     camera.target = wp;
                 }
-                let comment = scene.comments.iter().find(|c| c.id == cid).cloned();
+                let comment = scene.comments.iter().find(|c| c.id == cid).map(|c| comment_for_agent(scene, c));
                 ui_state.status_message = format!("AI focused Comment #{cid}");
                 IpcResponse::success(
                     format!(

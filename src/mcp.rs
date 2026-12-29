@@ -533,7 +533,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_comments",
-            "description": "Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices.",
+            "description": "Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -931,8 +931,7 @@ fn tool_result(id: &Value, tool: &str, response: &IpcResponse, next: Option<Stri
     if let Some(next) = next {
         payload["next"] = json!(next);
     }
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| response.message.clone());
-    let mut content = vec![json!({ "type": "text", "text": text })];
+    let mut content = vec![json!({ "type": "text", "text": crate::mcp_content::compact(payload) })];
     content.extend(crate::mcp_content::pictures(tool, response));
     json!({
         "jsonrpc": "2.0",
