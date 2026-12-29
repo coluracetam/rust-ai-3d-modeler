@@ -879,6 +879,13 @@ pub fn check_mesh(mesh: &Mesh) -> MeshReport {
             *directed.entry((a, b)).or_default() += 1;
         }
     }
+    // Neighbours that face the same way run along their edge in opposite directions. Where solid
+    // pieces touch, more than two faces share it, and as many run one way as the other.
+    let flipped = |a, b| {
+        let along = |a, b| directed.get(&(a, b)).copied().unwrap_or(0);
+        let (there, back) = (along(a, b), along(b, a));
+        there.abs_diff(back) > (there + back) % 2
+    };
     let boundary = edges.values().filter(|&&c| c == 1).count();
     let non_manifold = edges.values().filter(|&&c| c > 2).count();
     let mut probe = mesh.clone();
@@ -894,7 +901,7 @@ pub fn check_mesh(mesh: &Mesh) -> MeshReport {
         signed_volume: volume,
         watertight,
         inside_out: watertight && volume < 0.0,
-        inconsistent_edges: directed.values().filter(|&&c| c > 1).count(),
+        inconsistent_edges: edges.keys().filter(|&&(a, b)| flipped(a, b)).count(),
     }
 }
 
@@ -905,6 +912,23 @@ mod tests {
     fn closed(mesh: &Mesh) -> bool {
         let r = check_mesh(mesh);
         r.watertight && !r.inside_out && r.inconsistent_edges == 0
+    }
+
+    #[test]
+    fn solids_that_touch_are_not_called_flipped() {
+        // Two boxes against each other, then four around one edge.
+        for spots in [&[[0.0, 0.0], [1.0, 0.0]][..], &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]] {
+            let moves: Vec<_> = spots.iter().map(|&[x, z]| glam::Mat4::from_translation(Vec3::new(x, 0.0, z))).collect();
+            let mut mesh = crate::modeling::join_copies(&Mesh::cube(1.0), &moves);
+            let report = check_mesh(&mesh);
+            assert!(report.non_manifold_edges > 0 && report.inconsistent_edges == 0, "{report:?}");
+            // One flipped side is still found, also on the edges where the boxes meet.
+            for face in 0..mesh.faces.len() {
+                mesh.faces[face].reverse();
+                assert_eq!(check_mesh(&mesh).inconsistent_edges, 4, "side {face}");
+                mesh.faces[face].reverse();
+            }
+        }
     }
 
     #[test]
