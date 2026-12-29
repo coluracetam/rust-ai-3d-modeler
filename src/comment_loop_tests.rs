@@ -340,16 +340,6 @@ fn a_comment_on_a_dense_part_stays_short() {
 }
 
 #[test]
-fn moving_the_camera_answers_with_the_camera_only() {
-    let mut e = Editor::new();
-    let view = ok(&mut e, "set_camera_and_viewport", json!({ "yaw_deg": 90, "distance": 7.5, "shading": "clay" }));
-    assert_eq!((&view["camera"]["yaw_deg"], &view["camera"]["distance"]), (&json!(90.0), &json!(7.5)));
-    assert_eq!(view["objects"], Value::Null);
-    // It is the same description as in the whole scene.
-    assert_eq!(ok(&mut e, "get_scene_info", json!({}))["camera"], view["camera"]);
-}
-
-#[test]
 fn a_scene_with_many_parts_stays_readable() {
     let mut e = Editor::new();
     let add = |from: usize, to: usize| {
@@ -411,4 +401,14 @@ fn a_scene_with_many_parts_stays_readable() {
     assert_eq!((listed.len(), &listed[0]["object_id"], &checked["parts_with_issues"]), (1, &id, &json!(1)), "{listed:?}");
     assert_eq!(checked["parts_left_out"], "719 without issues");
     assert!(size(&checked) < 20_000, "{} characters", size(&checked));
+}
+
+#[test]
+fn moving_the_camera_answers_with_the_camera_only() {
+    let mut e = Editor::new();
+    let view = ok(&mut e, "set_camera_and_viewport", json!({ "yaw_deg": 90, "distance": 7.5, "shading": "clay" }));
+    assert_eq!((&view["camera"]["yaw_deg"], &view["camera"]["distance"]), (&json!(90.0), &json!(7.5)));
+    assert_eq!(view["objects"], Value::Null);
+    // It is the same description as in the whole scene.
+    assert_eq!(ok(&mut e, "get_scene_info", json!({}))["camera"], view["camera"]);
 }
