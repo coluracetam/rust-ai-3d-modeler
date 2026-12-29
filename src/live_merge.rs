@@ -38,7 +38,14 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
             }
         }
     }
-    live.objects = result.objects;
+    let clicked = live.pending_anchor != base.pending_anchor;
+    let before = std::mem::replace(&mut live.objects, result.objects);
+    if clicked {
+        live.carry_anchor(&before);
+    } else {
+        // The command has carried it already, or picked another place.
+        live.pending_anchor = result.pending_anchor;
+    }
     live.selected_object = selected.and_then(|id| live.objects.iter().position(|o| o.id == id));
     live.next_id = live.next_id.max(result.next_id);
     if selection_changed || result.region_labels != base.region_labels {
@@ -198,6 +205,7 @@ mod tests {
     use crate::mesh::Mesh;
     use crate::project;
     use crate::scene::{CommentStatus, Scene};
+    use glam::Vec3;
     use serde_json::{Value, json};
 
     fn scene() -> Scene {
@@ -298,6 +306,99 @@ mod tests {
         assert_eq!(comments[2], (written + 1, "From the agent", 0));
         assert_eq!(comments.len(), 3);
         assert_eq!(app.scene.add_general_comment("Next").id, written + 2);
+    }
+
+    /// The user clicked the +X side of the part, a little off its middle, with no faces selected.
+    fn click_side(app: &mut crate::ModelerApp) {
+        let o = &mut app.scene.objects[0];
+        o.mesh.clear_selection();
+        let (local, model) = (Vec3::new(1.0, 0.25, 0.5), o.transform.matrix());
+        app.scene.pending_anchor = Some((o.id, model.transform_point3(local), local, model.transform_vector3(Vec3::X).normalize()));
+    }
+
+    /// Where the user's next comment on the part would point, and the side it names.
+    fn next_comment(app: &mut crate::ModelerApp) -> (Vec3, Vec3) {
+        let target = &app.scene.add_comment_for_selection("Round this side", 0.3).unwrap().targets[0];
+        (target.world_anchor, target.surface_normal)
+    }
+
+    #[track_caller]
+    fn assert_near((at, facing): (Vec3, Vec3), (place, side): (Vec3, Vec3)) {
+        assert!(at.distance(place) < 1e-4 && facing.distance(side) < 1e-4, "{at} facing {facing}, not {place} facing {side}");
+    }
+
+    /// Long commands reset the place to the middle of the part, facing up.
+    #[test]
+    fn a_command_in_the_window_leaves_the_clicked_place() {
+        let clicked = (Vec3::new(1.0, 0.25, 0.5), Vec3::X);
+        let turned = (Vec3::new(0.5, 3.25, -1.0), Vec3::NEG_Z);
+        let turn = json!({"tool": "transform_object", "args": {"name": "Review part", "position": [0, 3, 0], "rotation_deg": [0, 90, 0]}});
+        for (tool, args, place) in [
+            ("set_material", json!({"name": "Review part", "color": [1, 0, 0]}), clicked),
+            ("check_mesh", json!({}), clicked),
+            ("batch", json!({"commands": [turn, {"tool": "set_material", "args": {"name": "Review part", "color": [1, 0, 0]}}]}), turned),
+        ] {
+            // Before the command, and while it runs.
+            let mut app = window(scene());
+            click_side(&mut app);
+            assert!(run_in_window(&mut app, tool, args.clone()).ok);
+            assert_near(next_comment(&mut app), place);
+            let mut app = window(scene());
+            assert!(run_while(&mut app, tool, args, click_side).ok);
+            assert_near(next_comment(&mut app), place);
+        }
+    }
+
+    /// The part got another shape, so the place goes to the surface that is there now.
+    #[test]
+    fn the_clicked_place_follows_the_surface() {
+        let cut = |app: &mut crate::ModelerApp| {
+            app.scene.add_mesh_object("Cutter", Mesh::cube(2.0), [0.5; 3]);
+            app.scene.objects[1].transform.translation.x = 1.6;
+            app.scene.selected_object = Some(0);
+        };
+        let args = json!({"object_id": 1, "tool_object_id": 2, "operation": "subtract"});
+        let place = (Vec3::new(0.6, 0.25, 0.5), Vec3::X);
+        let mut app = window(scene());
+        cut(&mut app);
+        click_side(&mut app);
+        assert!(run_in_window(&mut app, "boolean", args.clone()).ok);
+        assert_near(next_comment(&mut app), place);
+        let mut app = window(scene());
+        cut(&mut app);
+        assert!(run_while(&mut app, "boolean", args.clone(), click_side).ok);
+        assert_near(next_comment(&mut app), place);
+
+        // A part picked as a whole keeps the place in its middle.
+        let mut app = window(scene());
+        cut(&mut app);
+        app.scene.objects[0].mesh.clear_selection();
+        app.scene.pending_anchor = Some((1, Vec3::ZERO, Vec3::ZERO, Vec3::Y));
+        assert!(run_in_window(&mut app, "boolean", args).ok);
+        assert_near(next_comment(&mut app), (Vec3::new(-0.2, 0.0, 0.0), Vec3::Y));
+    }
+
+    /// Selected faces say where the place is, also when the command selected them.
+    #[test]
+    fn the_place_stays_in_the_middle_of_the_selected_faces() {
+        let mut app = window(scene());
+        crate::ui::update_pending_anchor_from_selection(&mut app.scene);
+        let middle = |app: &crate::ModelerApp| {
+            let o = &app.scene.objects[0];
+            let (center, ..) = o.mesh.selected_faces_bounds_and_normal().unwrap();
+            assert_eq!(app.scene.pending_anchor.map(|a| (a.0, a.2)), Some((o.id, center)));
+            center
+        };
+        let before = middle(&app);
+        let done = run_in_window(&mut app, "batch", json!({"commands": [
+            {"tool": "select_faces", "args": {"object_id": 1, "mode": "indices", "faces": [0]}},
+        ]}));
+        assert!(done.ok, "{}", done.message);
+        assert_ne!(middle(&app), before);
+
+        // And it goes with its part.
+        assert!(run_in_window(&mut app, "batch", json!({"commands": [{"tool": "delete_object", "args": {"object_id": 1}}]})).ok);
+        assert_eq!(app.scene.pending_anchor, None);
     }
 
     #[test]

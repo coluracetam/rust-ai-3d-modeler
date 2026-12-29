@@ -359,7 +359,10 @@ impl ModelerApp {
             self.ui_state.hover_preview_obj_id = None;
             self.ui_state.hover_preview_seed_face = None;
             self.ui_state.target_sections = None;
-            ui::update_pending_anchor_from_selection(&mut self.scene);
+            // The middle of the selected faces; without any, the place the user clicked stays.
+            if self.scene.active_object().is_some_and(|o| !o.mesh.selected_faces.is_empty()) {
+                ui::update_pending_anchor_from_selection(&mut self.scene);
+            }
             self.saver.request();
         }
         if result.response.ok {

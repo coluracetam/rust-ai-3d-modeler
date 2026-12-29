@@ -1359,6 +1359,41 @@ impl Scene {
         }
     }
 
+    /// Keeps the place the user clicked (`pending_anchor`) on its part when the part has moved,
+    /// turned or got another shape since `before`, and forgets it when the part is gone.
+    pub fn carry_anchor(&mut self, before: &[SceneObject]) {
+        let Some((id, _, mut local, normal)) = self.pending_anchor else { return };
+        let Some(now) = self.objects.iter().find(|o| o.id == id) else {
+            self.pending_anchor = None;
+            return;
+        };
+        let Some(then) = before.iter().find(|o| o.id == id) else { return };
+        let (from, to) = (then.transform.matrix(), now.transform.matrix());
+        let reshaped = then.mesh.geometry_stamp() != now.mesh.geometry_stamp();
+        if from == to && !reshaped {
+            return;
+        }
+        let mut own = from.transpose().transform_vector3(normal).normalize_or_zero();
+        if reshaped {
+            let (min, max) = then.mesh.bounds();
+            let on_surface = then
+                .mesh
+                .nearest_surface(local, own)
+                .is_some_and(|(point, _)| point.distance(local) <= 0.01 * min.distance(max));
+            match now.mesh.nearest_surface(local, own).filter(|_| on_surface) {
+                Some(place) => (local, own) = place,
+                // It stood for the part as a whole.
+                None => {
+                    let (min, max) = now.mesh.bounds();
+                    local = (min + max) * 0.5;
+                    own = to.transpose().transform_vector3(Vec3::Y);
+                }
+            }
+        }
+        let normal = to.inverse().transpose().transform_vector3(own).normalize_or_zero();
+        self.pending_anchor = Some((id, to.transform_point3(local), local, normal));
+    }
+
     /// Clears face/vertex/edge selections across all objects in the scene.
     pub fn clear_all_selections(&mut self) {
         for obj in &mut self.objects {
