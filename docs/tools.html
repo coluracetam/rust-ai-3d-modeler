@@ -837,11 +837,11 @@
 <tr><td><code>save_current</code></td><td>true or false</td><td>Save the current project before leaving it.</td></tr>
 </tbody></table></div>
 <h3 id="save_project"><code>save_project</code></h3>
-<p>Save the full project, camera, comments, selections and revisions atomically with a backup.</p>
+<p>Save the full project, camera, comments, selections and revisions atomically with a backup. Leave out path to save to the file the project already has, or, for a project that was never saved, to a new file in the projects folder named after the project. The answer gives the path.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>path</code></td><td>text</td><td>The file to write. The one it already has if left out.</td></tr>
+<tr><td><code>path</code></td><td>text</td><td>The file to write. If left out, the one it already has, or a new one in the projects folder.</td></tr>
 </tbody></table></div>
 <h3 id="list_projects"><code>list_projects</code></h3>
 <p>List the projects in the projects folder and other project files recently opened or saved, most recently changed first, with the path of the project that is open now.</p>

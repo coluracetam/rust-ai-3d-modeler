@@ -580,6 +580,15 @@ pub fn delete_project(dir: &Path, info: &ProjectInfo) -> Result<(), String> {
     Ok(())
 }
 
+/// Saves a project that has no file yet to a new one in the projects folder, named after its title.
+pub fn create_file(scene: &mut Scene, camera: &OrbitCamera) -> Result<String, String> {
+    // Older projects can have titles that aren't valid filenames.
+    let name = clean_project_name(&scene.project_name).unwrap_or_else(|_| "Untitled project".into());
+    let path = create_project(&projects_dir(), &name, scene, camera)?;
+    scene.project_path = Some(path.clone());
+    Ok(path)
+}
+
 /// Saves the project being left so switching never loses work: to its own file, or, when it
 /// has content but was never saved, to a new file in the projects folder. Returns that file.
 pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail: bool) -> Result<Option<String>, String> {
@@ -593,11 +602,7 @@ pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail:
             && scene.revisions.is_empty()
             && scene.saved_selections.is_empty()
             && scene.saved_views.is_empty() => return Ok(None),
-        None => {
-            // Older projects can have titles that aren't valid filenames.
-            let name = clean_project_name(&scene.project_name).unwrap_or_else(|_| "Untitled project".into());
-            create_project(&projects_dir(), &name, scene, camera)?
-        }
+        None => create_file(scene, camera)?,
     };
     scene.project_path = Some(text.clone());
     remember_recent(&projects_dir(), &text);
@@ -611,6 +616,52 @@ pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail:
 mod tests {
     use super::*;
     use crate::mesh::Mesh;
+
+    #[test]
+    fn a_new_project_can_be_saved_without_naming_a_file() {
+        use crate::ipc::{IpcRequest, execute_ipc_command};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("rust_modeler_first_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        set_test_folder("RUST_MODELER_PROJECTS", &dir);
+        let save = |scene: &mut Scene, args: serde_json::Value| {
+            let request = IpcRequest { tool: "save_project".into(), args };
+            let (mut camera, mut history) = (OrbitCamera::default(), crate::history::UndoHistory::default());
+            let (ui, shading) = (&mut crate::ui::UiState::default(), &mut crate::renderer::ViewportShading::StudioLit);
+            execute_ipc_command(&request, scene, &mut camera, &mut history, ui, shading, &mut false, &mut true)
+        };
+        let castle = || {
+            let mut scene = Scene::empty();
+            scene.project_name = "Castle".into();
+            scene.add_mesh_object("Gate", Mesh::cube(1.0), [0.5; 3]);
+            scene
+        };
+
+        // It goes to the projects folder, which does not exist yet, under its own name.
+        let mut first = castle();
+        let saved = save(&mut first, json!({}));
+        let path = dir.join("Castle.spatial.json");
+        assert!(saved.ok, "{}", saved.message);
+        assert_eq!((saved.data["path"].as_str(), first.project_path.as_deref()), (path.to_str(), path.to_str()));
+        assert_eq!(load(&path).unwrap().scene.objects.len(), 1);
+
+        // From then on that is its file.
+        first.add_mesh_object("Wall", Mesh::cube(1.0), [0.5; 3]);
+        assert_eq!(save(&mut first, json!({})).data["path"].as_str(), path.to_str());
+        assert_eq!(load(&path).unwrap().scene.objects.len(), 2);
+
+        // Another project with the same name does not replace it.
+        let mut second = castle();
+        assert_eq!(save(&mut second, json!({})).data["path"].as_str(), dir.join("Castle 2.spatial.json").to_str());
+        assert_eq!(load(&path).unwrap().scene.objects.len(), 2);
+
+        // A file that cannot be written leaves the project where it was, and an empty name is refused.
+        assert!(!save(&mut first, json!({ "path": dir.join("missing/Castle.spatial.json") })).ok);
+        assert_eq!(first.project_path.as_deref(), path.to_str());
+        assert!(!save(&mut first, json!({ "path": " " })).ok);
+        assert_eq!(list_projects(&dir).len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The GUI's new / switch flow: every project gets a file, and the one being left is saved.
     #[test]

@@ -710,22 +710,23 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .or_else(|| scene.project_path.clone());
-            let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
-                return IpcResponse::error("Choose a project file path");
+            let saved = match path {
+                None => crate::project::create_file(scene, camera),
+                Some(path) if path.trim().is_empty() => Err("Choose a project file path".into()),
+                Some(path) => crate::project::absolute_path(&path).and_then(|path| {
+                    // The projects folder is only made when the first project goes there.
+                    let projects = crate::project::projects_dir();
+                    if Path::new(&path).parent() == Some(&projects) {
+                        let _ = std::fs::create_dir_all(&projects);
+                    }
+                    let old_path = scene.project_path.replace(path.clone());
+                    crate::project::save(Path::new(&path), scene, camera)
+                        .inspect_err(|_| scene.project_path = old_path)
+                        .map(|()| path)
+                }),
             };
-            let path = match crate::project::absolute_path(&path) {
-                Ok(p) => p,
-                Err(e) => return IpcResponse::error(e),
-            };
-            // The projects folder is only made when the first project goes there.
-            let projects = crate::project::projects_dir();
-            if Path::new(&path).parent() == Some(&projects) {
-                let _ = std::fs::create_dir_all(&projects);
-            }
-            let old_path = scene.project_path.clone();
-            scene.project_path = Some(path.clone());
-            match crate::project::save(Path::new(&path), scene, camera) {
-                Ok(()) => {
+            match saved {
+                Ok(path) => {
                     crate::project::remember_recent(&crate::project::projects_dir(), &path);
                     if args["thumbnail"].as_bool().unwrap_or(false) {
                         let _ = crate::project::render_thumbnail(scene, camera, Path::new(&path));
@@ -733,10 +734,7 @@ fn dispatch(
                     ui_state.status_message = format!("Saved {path}");
                     IpcResponse::success("Project saved", json!({"path":path}))
                 }
-                Err(e) => {
-                    scene.project_path = old_path;
-                    IpcResponse::error(e)
-                }
+                Err(e) => IpcResponse::error(e),
             }
         }
         "open_project" => {
