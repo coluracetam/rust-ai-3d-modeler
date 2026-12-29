@@ -37,7 +37,7 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
         }
         "set_material" | "texture_and_bake" => {
             let options = args.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null());
-            if !options.into_iter().any(|(key, _)| key != "object_id" && key != "name") {
+            if !options.into_iter().any(|(key, _)| !["object_id", "name", "group", "object_ids"].contains(&key.as_str())) {
                 return Err("Nothing to change. Pass a colour, a pattern or another option".into());
             }
             for (key, needs) in DEPENDENT {

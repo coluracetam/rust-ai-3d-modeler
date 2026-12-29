@@ -72,7 +72,7 @@ fn axis_arg(args: &Value, key: &str, default: usize) -> Result<usize, String> {
     }
 }
 
-fn round3(v: Vec3) -> [f32; 3] {
+pub fn round3(v: Vec3) -> [f32; 3] {
     [
         (v.x * 1e4).round() / 1e4,
         (v.y * 1e4).round() / 1e4,
@@ -93,6 +93,11 @@ pub fn world_bounds(obj: &SceneObject) -> Option<(Vec3, Vec3)> {
         max = max.max(w);
     }
     Some((min, max))
+}
+
+/// World bounds of several parts together.
+pub fn parts_bounds(scene: &Scene, parts: &[usize]) -> Option<(Vec3, Vec3)> {
+    parts.iter().fold(None, |all, &i| merge(all, world_bounds(&scene.objects[i])))
 }
 
 fn faces_world_bounds(obj: &SceneObject, faces: impl Iterator<Item = usize>) -> Option<(Vec3, Vec3)> {
@@ -120,7 +125,8 @@ fn merge(a: Option<(Vec3, Vec3)>, b: Option<(Vec3, Vec3)>) -> Option<(Vec3, Vec3
 }
 
 /// World bounds an image should frame, from `frame`:
-/// "scene" (default), "selection", "object" (object_id / name) or "comment" (comment_id).
+/// "scene", "selection", "object" (object_id / name, or a whole group) or "comment" (comment_id).
+/// A call that names a part or a group means "object" when it leaves `frame` out.
 pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>, String> {
     let scene_bounds = || {
         scene
@@ -129,7 +135,9 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
             .filter(|o| o.visible)
             .fold(None, |acc, o| merge(acc, world_bounds(o)))
     };
-    let what = args.get("frame").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let named = ["object_id", "name", "group"].iter().any(|key| !args[*key].is_null());
+    let unsaid = if named { "object" } else { "" };
+    let what = args.get("frame").and_then(|v| v.as_str()).unwrap_or(unsaid).to_lowercase();
     match what.as_str() {
         "" => Ok(None),
         "scene" | "all" => Ok(scene_bounds()),
@@ -149,7 +157,10 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
             b.map(Some).ok_or_else(|| "frame=selection but nothing is selected".to_string())
         }
         "object" => {
-            let idx = resolve_object_index(scene, args).ok_or("frame=object needs object_id or name")?;
+            if crate::groups::given(args) {
+                return Ok(parts_bounds(scene, &crate::groups::parts(scene, args)?));
+            }
+            let idx = resolve_object_index(scene, args).ok_or("frame=object needs object_id, name or group")?;
             Ok(world_bounds(&scene.objects[idx]))
         }
         "comment" => {
@@ -1054,18 +1065,26 @@ pub fn dispatch(
         }
 
         "align_object" => {
-            let Some(idx) = resolve_object_index(scene, args) else {
-                return Some(IpcResponse::error("No matching or active object found"));
-            };
-            let Some(a) = world_bounds(&scene.objects[idx]) else {
+            let parts = tri!(crate::groups::parts(scene, args));
+            let Some(a) = parts_bounds(scene, &parts) else {
                 return Some(IpcResponse::error("The object has no geometry"));
             };
-            let target = match args.get("target_object_id").and_then(|v| v.as_u64()) {
-                Some(id) => match scene.objects.iter().find(|o| o.id == id).and_then(world_bounds) {
+            let target = match (args["target_object_id"].as_u64(), args["target_group"].as_str()) {
+                (Some(_), Some(_)) => {
+                    return Some(IpcResponse::error("Pass target_object_id or target_group, not both"));
+                }
+                (Some(id), None) => match scene.objects.iter().find(|o| o.id == id).and_then(world_bounds) {
                     Some(b) => Some(b),
                     None => return Some(IpcResponse::error("target_object_id not found or empty")),
                 },
-                None => None,
+                (None, Some(group)) => {
+                    let target = tri!(crate::groups::parts(scene, &json!({ "group": group })));
+                    if target.iter().any(|i| parts.contains(i)) {
+                        return Some(IpcResponse::error(format!("Parts of the target group '{group}' would move too")));
+                    }
+                    parts_bounds(scene, &target)
+                }
+                (None, None) => None,
             };
             let gap = f32_arg(args, "gap", 0.0);
             let mut delta = Vec3::ZERO;
@@ -1079,7 +1098,7 @@ pub fn dispatch(
                     continue;
                 }
                 let Some(b) = target else {
-                    return Some(IpcResponse::error("Aligning to another part needs target_object_id (only \"ground\" works without it)"));
+                    return Some(IpcResponse::error("Aligning to another part needs target_object_id or target_group (only \"ground\" works without it)"));
                 };
                 let (bmin, bmax) = (b.0[axis], b.1[axis]);
                 delta[axis] = match mode {
@@ -1100,7 +1119,10 @@ pub fn dispatch(
                 return Some(IpcResponse::error("Pass at least one of x, y, z (min, center, max, before, after, ground)"));
             }
             history.record("MCP: align_object", scene);
-            let obj = &mut scene.objects[idx];
+            if crate::groups::given(args) {
+                return Some(crate::groups::shift(scene, args, &parts, delta));
+            }
+            let obj = &mut scene.objects[parts[0]];
             obj.transform.translation += delta;
             let b = world_bounds(obj).unwrap_or(a);
             IpcResponse::success(
@@ -1259,11 +1281,11 @@ pub fn dispatch(
             }
             let cell_w = usize_arg(args, "cell_width", 640).clamp(160, 1600) as u32;
             let cell_h = usize_arg(args, "cell_height", 480).clamp(120, 1200) as u32;
-            let mut frame_args = args.clone();
-            if frame_args.get("frame").is_none() {
-                frame_args["frame"] = json!("scene");
-            }
-            let Some(bounds) = tri!(frame_bounds(scene, &frame_args)) else {
+            let framed = match tri!(frame_bounds(scene, args)) {
+                Some(bounds) => Some(bounds),
+                None => tri!(frame_bounds(scene, &json!({ "frame": "scene" }))),
+            };
+            let Some(bounds) = framed else {
                 return Some(IpcResponse::error("Nothing to capture: the scene has no visible geometry"));
             };
             let cols = match names.len() {

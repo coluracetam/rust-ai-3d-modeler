@@ -13,7 +13,7 @@ Keep listening: the user should not have to send you back to the app after every
 The user watches the window while you work: call report_progress with a few plain words when you start on a comment and at each new step, above all before you think or write for long. \
 Look at your work: capture_views and capture_viewport return the picture itself. Call clear_selection first, because selected parts glow. \
 Before finishing, call check_mesh: it finds holes, flipped faces and parts that float or are too heavy for a game. \
-Refer to parts by object_id, name related parts Group/Part, send long build sequences through batch, and look in library_list before modelling something common.";
+Refer to parts by object_id, name related parts Group/Part and move, copy or colour them together with `group`, send long build sequences through batch, and look in library_list before modelling something common.";
 
 /// Tools that change nothing at all: no scene, no project, no library and no file.
 const LOOK_ONLY: &[&str] = &[

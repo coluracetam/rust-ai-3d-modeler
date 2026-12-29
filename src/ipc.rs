@@ -1,4 +1,5 @@
 use crate::camera::OrbitCamera;
+use crate::groups;
 use crate::history::UndoHistory;
 use crate::io;
 use crate::mesh::{EditElementMode, Mesh};
@@ -442,6 +443,81 @@ pub fn is_read_only(tool: &str) -> bool {
             | "report_progress"
     ) || crate::agent_tools::READ_ONLY.contains(&tool)
         || crate::library::READ_ONLY.contains(&tool)
+}
+
+/// Changes the material and painted colours of a part as `set_material` asks.
+fn change_look(obj: &mut crate::scene::SceneObject, args: &Value) -> Result<(), String> {
+    if !args["color"].is_null() {
+        obj.color = parse_color(&args["color"], obj.color);
+    }
+    if let Some(r) = args.get("roughness").and_then(|v| v.as_f64()) {
+        obj.roughness = (r as f32).clamp(0.05, 1.0);
+    }
+    if let Some(m) = args.get("metallic").and_then(|v| v.as_f64()) {
+        obj.metallic = (m as f32).clamp(0.0, 1.0);
+    }
+    if let Some(flat) = args.get("flat_shading").and_then(|v| v.as_bool()) {
+        obj.flat_shading = flat;
+    }
+    if let Some(angle) = args.get("sharp_angle_deg").and_then(|v| v.as_f64()) {
+        obj.sharp_angle = (angle as f32).clamp(0.0, 180.0);
+    }
+    if let Some(pat_str) = args.get("pattern").and_then(|v| v.as_str()) {
+        obj.pattern = ProceduralPattern::parse(pat_str)?;
+    }
+    if !args["secondary_color"].is_null() {
+        obj.secondary_color = parse_color(&args["secondary_color"], obj.secondary_color);
+    }
+    if let Some(scale) = args.get("texture_scale").and_then(|v| v.as_f64()) {
+        obj.texture_scale = (scale as f32).clamp(0.1, 30.0);
+    }
+    if !args["emission_color"].is_null() {
+        obj.emission_color = parse_color(&args["emission_color"], obj.emission_color);
+    }
+    if let Some(em_s) = args.get("emission_strength").and_then(|v| v.as_f64()) {
+        obj.emission_strength = (em_s as f32).clamp(0.0, 5.0);
+    }
+
+    let model = obj.transform.matrix();
+    if args["reset_vertex_colors"].as_bool().unwrap_or(false) {
+        obj.mesh.reset_vertex_colors([1.0; 3]);
+    }
+
+    if args
+        .get("bake_ao")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let ao_s = args
+            .get("ao_strength")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.55) as f32;
+        let wear_s = args
+            .get("wear_strength")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.45) as f32;
+        // These multiply the part's colour, so they may be above 1.
+        let tint = |key: &str, default: [f32; 3]| {
+            parse_vec3(&args[key], default.into()).clamp(Vec3::ZERO, Vec3::splat(4.0)).to_array()
+        };
+        let crevice = tint("crevice_color", [0.16, 0.16, 0.20]);
+        let wear = tint("wear_color", [1.32, 1.28, 1.22]);
+        obj.mesh.bake_ao_and_curvature(model, ao_s, wear_s, crevice, wear);
+    }
+
+    let end = |key: &str| (!args[key].is_null()).then(|| obj.vertex_color(parse_color(&args[key], [1.0; 3])));
+    let (bottom, top, coat) = (end("bottom_color"), end("top_color"), end("top_coat_color"));
+    let number = |key: &str, default: f32| args[key].as_f64().map_or(default, |v| v as f32);
+    if bottom.is_some() || top.is_some() {
+        obj.mesh.paint_gradient(model, bottom, top, number("gradient_blend", 0.35));
+    }
+    if let Some(coat) = coat {
+        let (threshold, strength) = (number("top_coat_threshold", 0.45), number("top_coat_strength", 0.65));
+        obj.mesh.paint_top_coat(model, obj.sharp_angle, coat, threshold, strength);
+    }
+
+    obj.mesh.bump_version();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1366,7 +1442,24 @@ fn dispatch(
             )
         }
 
+        "transform_object" | "duplicate_object" if groups::given(args) => {
+            let done = match req.tool.as_str() {
+                "transform_object" => groups::transform(scene, history, args),
+                _ => groups::duplicate(scene, history, args),
+            };
+            let answer = done.unwrap_or_else(IpcResponse::error);
+            if answer.ok {
+                ui_state.status_message = answer.message.clone();
+            }
+            answer
+        }
+
         "transform_object" => {
+            if !args["pivot"].is_null() {
+                return IpcResponse::error(
+                    "`pivot` works with several parts. For a single one, pass its id in object_ids: [id]",
+                );
+            }
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No matching or active object found");
             };
@@ -1409,85 +1502,22 @@ fn dispatch(
         }
 
         "set_material" | "texture_and_bake" => {
-            let Some(idx) = resolve_object_index(scene, args) else {
-                return IpcResponse::error("No matching or active object found");
+            let parts = match groups::parts(scene, args) {
+                Ok(parts) => parts,
+                Err(e) => return IpcResponse::error(e),
             };
             history.record("MCP: Set Material & Texture", scene);
-            let obj = &mut scene.objects[idx];
-
-            if !args["color"].is_null() {
-                obj.color = parse_color(&args["color"], obj.color);
+            for &i in &parts {
+                if let Err(e) = change_look(&mut scene.objects[i], args) {
+                    return IpcResponse::error(e);
+                }
             }
-            if let Some(r) = args.get("roughness").and_then(|v| v.as_f64()) {
-                obj.roughness = (r as f32).clamp(0.05, 1.0);
+            if groups::given(args) {
+                let answer = groups::painted(scene, args, &parts);
+                ui_state.status_message = answer.message.clone();
+                return answer;
             }
-            if let Some(m) = args.get("metallic").and_then(|v| v.as_f64()) {
-                obj.metallic = (m as f32).clamp(0.0, 1.0);
-            }
-            if let Some(flat) = args.get("flat_shading").and_then(|v| v.as_bool()) {
-                obj.flat_shading = flat;
-            }
-            if let Some(angle) = args.get("sharp_angle_deg").and_then(|v| v.as_f64()) {
-                obj.sharp_angle = (angle as f32).clamp(0.0, 180.0);
-            }
-            if let Some(pat_str) = args.get("pattern").and_then(|v| v.as_str()) {
-                obj.pattern = match ProceduralPattern::parse(pat_str) {
-                    Ok(pattern) => pattern,
-                    Err(e) => return IpcResponse::error(e),
-                };
-            }
-            if !args["secondary_color"].is_null() {
-                obj.secondary_color = parse_color(&args["secondary_color"], obj.secondary_color);
-            }
-            if let Some(scale) = args.get("texture_scale").and_then(|v| v.as_f64()) {
-                obj.texture_scale = (scale as f32).clamp(0.1, 30.0);
-            }
-            if !args["emission_color"].is_null() {
-                obj.emission_color = parse_color(&args["emission_color"], obj.emission_color);
-            }
-            if let Some(em_s) = args.get("emission_strength").and_then(|v| v.as_f64()) {
-                obj.emission_strength = (em_s as f32).clamp(0.0, 5.0);
-            }
-
-            let model = obj.transform.matrix();
-            if args["reset_vertex_colors"].as_bool().unwrap_or(false) {
-                obj.mesh.reset_vertex_colors([1.0; 3]);
-            }
-
-            if args
-                .get("bake_ao")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                let ao_s = args
-                    .get("ao_strength")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.55) as f32;
-                let wear_s = args
-                    .get("wear_strength")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.45) as f32;
-                // These multiply the part's colour, so they may be above 1.
-                let tint = |key: &str, default: [f32; 3]| {
-                    parse_vec3(&args[key], default.into()).clamp(Vec3::ZERO, Vec3::splat(4.0)).to_array()
-                };
-                let crevice = tint("crevice_color", [0.16, 0.16, 0.20]);
-                let wear = tint("wear_color", [1.32, 1.28, 1.22]);
-                obj.mesh.bake_ao_and_curvature(model, ao_s, wear_s, crevice, wear);
-            }
-
-            let end = |key: &str| (!args[key].is_null()).then(|| obj.vertex_color(parse_color(&args[key], [1.0; 3])));
-            let (bottom, top, coat) = (end("bottom_color"), end("top_color"), end("top_coat_color"));
-            let number = |key: &str, default: f32| args[key].as_f64().map_or(default, |v| v as f32);
-            if bottom.is_some() || top.is_some() {
-                obj.mesh.paint_gradient(model, bottom, top, number("gradient_blend", 0.35));
-            }
-            if let Some(coat) = coat {
-                let (threshold, strength) = (number("top_coat_threshold", 0.45), number("top_coat_strength", 0.65));
-                obj.mesh.paint_top_coat(model, obj.sharp_angle, coat, threshold, strength);
-            }
-
-            obj.mesh.bump_version();
+            let obj = &scene.objects[parts[0]];
             ui_state.status_message = format!("Changed the look of '{}'", obj.name);
 
             IpcResponse::success(
@@ -1536,11 +1566,10 @@ fn dispatch(
         }
 
         "duplicate_object" => {
-            if let Some(idx) = resolve_object_index(scene, args) {
-                scene.selected_object = Some(idx);
-            }
-            history.record("MCP: Duplicate Object", scene);
-            if let Some(new_idx) = scene.duplicate_selected() {
+            if let Some(idx) = resolve_object_index(scene, args).filter(|&idx| idx < scene.objects.len()) {
+                history.record("MCP: Duplicate Object", scene);
+                let new_idx = scene.add_copy(idx, parse_vec3(&args["offset"], Vec3::new(0.6, 0.0, 0.6)));
+                scene.selected_object = Some(new_idx);
                 let obj = &scene.objects[new_idx];
                 IpcResponse::success(
                     format!("Duplicated object as '{}' (id={})", obj.name, obj.id),

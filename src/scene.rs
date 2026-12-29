@@ -490,7 +490,7 @@ pub struct SavedView {
     pub camera: crate::camera::OrbitCamera,
 }
 /// 'Leg 12' as 'Leg' and 12. Longer numbers belong to the name.
-fn split_number(name: &str) -> (&str, Option<u32>) {
+pub(crate) fn split_number(name: &str) -> (&str, Option<u32>) {
     match name.rsplit_once(' ') {
         Some((stem, digits))
             if !stem.trim().is_empty() && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit()) =>
@@ -1242,20 +1242,26 @@ impl Scene {
     }
 
     pub fn duplicate_selected(&mut self) -> Option<usize> {
-        let idx = self.selected_object?;
-        let mut clone = self.objects.get(idx)?.clone();
+        let idx = self.selected_object.filter(|&idx| idx < self.objects.len())?;
+        let new_idx = self.add_copy(idx, Vec3::new(0.6, 0.0, 0.6));
+        self.selected_object = Some(new_idx);
+        Some(new_idx)
+    }
+
+    /// Adds a copy of a part, moved by `offset`, with a name of its own. Returns its index.
+    pub fn add_copy(&mut self, idx: usize, offset: Vec3) -> usize {
+        let mut clone = self.objects[idx].clone();
         clone.id = self.alloc_id();
         // A copy of 'Leg Copy' is 'Leg Copy 2'.
         let is_copy = |name: &str| name.ends_with(" Copy") || split_number(name).0.ends_with(" Copy");
         if !is_copy(&clone.name) {
             clone.name = format!("{} Copy", clone.name);
         }
-        clone.transform.translation += Vec3::new(0.6, 0.0, 0.6);
+        clone.transform.translation += offset;
         self.objects.push(clone);
         let new_idx = self.objects.len() - 1;
         self.make_name_free(new_idx);
-        self.selected_object = Some(new_idx);
-        Some(new_idx)
+        new_idx
     }
 
     pub fn delete_selected_object(&mut self) -> bool {

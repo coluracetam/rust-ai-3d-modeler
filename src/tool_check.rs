@@ -43,8 +43,12 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
         "texture_and_bake" => "set_material",
         other => other,
     };
-    if schemas().get(listed).is_some_and(|p| !p["object_id"].is_null()) {
-        check_part(scene, args)?;
+    if let Some(properties) = schemas().get(listed).filter(|p| !p["object_id"].is_null()) {
+        if crate::groups::given(args) {
+            crate::groups::check(scene, args)?;
+        } else {
+            check_part(scene, args, !properties["group"].is_null())?;
+        }
     }
     crate::tool_effect::check(tool, args, scene)
 }
@@ -172,7 +176,7 @@ fn check_value(spec: &Value, value: &Value) -> Result<(), (String, String)> {
 
 /// Refuses an `object_id` or `name` that is not exactly one part. Without this the tools would
 /// fall back to the selected part, and change or delete something the caller never named.
-fn check_part(scene: &Scene, args: &Value) -> Result<(), String> {
+fn check_part(scene: &Scene, args: &Value, takes_group: bool) -> Result<(), String> {
     if let Some(id) = args["object_id"].as_u64() {
         if scene.objects.iter().any(|o| o.id == id) {
             return Ok(());
@@ -191,6 +195,9 @@ fn check_part(scene: &Scene, args: &Value) -> Result<(), String> {
         .collect();
     match ids.len() {
         1 => Ok(()),
+        0 if takes_group && scene.objects.iter().any(|o| o.name.to_lowercase().starts_with(&format!("{lower}/"))) => {
+            Err(format!("'{name}' is a group, not a part. Pass it as `group`"))
+        }
         0 => Err(match closest(name, scene.objects.iter().map(|o| o.name.as_str())) {
             Some(other) => format!("No part is named '{name}'; did you mean '{other}'?"),
             None => format!("No part is named '{name}'. get_scene_info lists the parts and their ids"),
