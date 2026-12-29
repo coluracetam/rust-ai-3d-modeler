@@ -13,6 +13,7 @@ use crate::voxel::{
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,62 +205,121 @@ fn comment_for_agent(scene: &Scene, c: &SpatialComment) -> Value {
     })
 }
 
+/// A part of the scene for an agent, with all there is to know about it.
+fn every_detail(scene: &Scene, idx: usize) -> Value {
+    let obj = &scene.objects[idx];
+    let mut min_p = Vec3::splat(f32::MAX);
+    let mut max_p = Vec3::splat(f32::MIN);
+    for &p in &obj.mesh.positions {
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    if obj.mesh.positions.is_empty() {
+        min_p = Vec3::ZERO;
+        max_p = Vec3::ZERO;
+    }
+    json!({
+        "index": idx,
+        "id": obj.id,
+        "name": obj.name,
+        "visible": obj.visible,
+        "selected": scene.selected_object == Some(idx),
+        "is_voxel": obj.voxel_grid.is_some(),
+        "vertices": obj.mesh.positions.len(),
+        "faces": obj.mesh.faces.len(),
+        "triangles": crate::agent_tools::triangle_count(&obj.mesh),
+        "texture_layers": obj.textures.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        "world_bounds_min": crate::agent_tools::world_bounds(obj).map(|b| b.0.to_array()),
+        "world_bounds_max": crate::agent_tools::world_bounds(obj).map(|b| b.1.to_array()),
+        "selected_faces": obj.mesh.selected_faces.len(),
+        "selected_edges": obj.mesh.selected_edges.len(),
+        "selected_vertices": obj.mesh.selected_vertices.len(),
+        "position": obj.transform.translation.to_array(),
+        "rotation_deg": obj.transform.rotation_deg.to_array(),
+        "scale": obj.transform.scale.to_array(),
+        "color": obj.color,
+        "roughness": obj.roughness,
+        "metallic": obj.metallic,
+        "flat_shading": obj.flat_shading,
+        "sharp_angle_deg": obj.sharp_angle,
+        "pattern": obj.pattern.label(),
+        "secondary_color": obj.secondary_color,
+        "texture_scale": obj.texture_scale,
+        "emission_color": obj.emission_color,
+        "emission_strength": obj.emission_strength,
+        "local_bounds_min": min_p.to_array(),
+        "local_bounds_max": max_p.to_array(),
+    })
+}
+
+/// A part of a scene with many: what it is called, where it is and how heavy.
+fn main_facts(scene: &Scene, idx: usize) -> Value {
+    use crate::agent_tools::{round3, triangle_count, world_bounds};
+    let obj = &scene.objects[idx];
+    let bounds = world_bounds(obj);
+    let mut facts = json!({
+        "id": obj.id,
+        "name": obj.name,
+        "triangles": triangle_count(&obj.mesh),
+        "world_bounds_min": bounds.map(|b| round3(b.0)),
+        "world_bounds_max": bounds.map(|b| round3(b.1)),
+    });
+    if !obj.visible {
+        facts["visible"] = json!(false);
+    }
+    if scene.selected_object == Some(idx) {
+        facts["selected"] = json!(true);
+    }
+    facts
+}
+
+/// The groups among `parts` (`Group/Part` names), in the order of the scene.
+fn sum_up_groups(scene: &Scene, parts: &[usize]) -> Vec<Value> {
+    use crate::agent_tools::{parts_bounds, round3, triangle_count};
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for &i in parts {
+        let Some((group, _)) = scene.objects[i].name.split_once('/') else { continue };
+        let place = *places.entry(group).or_insert(groups.len());
+        if place == groups.len() {
+            groups.push((group, Vec::new()));
+        }
+        groups[place].1.push(i);
+    }
+    let describe = |(group, parts): (&str, Vec<usize>)| {
+        let bounds = parts_bounds(scene, &parts);
+        json!({
+            "group": group,
+            "parts": parts.len(),
+            "triangles": parts.iter().map(|&i| triangle_count(&scene.objects[i].mesh)).sum::<usize>(),
+            "world_bounds_min": bounds.map(|b| round3(b.0)),
+            "world_bounds_max": bounds.map(|b| round3(b.1)),
+        })
+    };
+    groups.into_iter().take(LISTED_GROUPS).map(describe).collect()
+}
+
+/// With more parts than this an answer keeps to the main facts of each. A part with every detail
+/// takes about 800 characters.
+pub const DETAILED_PARTS: usize = 40;
+/// Parts an answer names at all, and groups it sums up.
+const LISTED_PARTS: usize = 200;
+const LISTED_GROUPS: usize = 100;
+
+/// The scene for an agent, with `parts` (indices) described one by one, from the one at `offset`.
 pub fn summarize_scene(
     scene: &Scene,
+    parts: &[usize],
+    offset: usize,
     camera: &OrbitCamera,
     shading: ViewportShading,
     show_wireframe: bool,
     show_grid: bool,
 ) -> Value {
-    let objects: Vec<Value> = scene
-        .objects
-        .iter()
-        .enumerate()
-        .map(|(idx, obj)| {
-            let mut min_p = Vec3::splat(f32::MAX);
-            let mut max_p = Vec3::splat(f32::MIN);
-            for &p in &obj.mesh.positions {
-                min_p = min_p.min(p);
-                max_p = max_p.max(p);
-            }
-            if obj.mesh.positions.is_empty() {
-                min_p = Vec3::ZERO;
-                max_p = Vec3::ZERO;
-            }
-            json!({
-                "index": idx,
-                "id": obj.id,
-                "name": obj.name,
-                "visible": obj.visible,
-                "selected": scene.selected_object == Some(idx),
-                "is_voxel": obj.voxel_grid.is_some(),
-                "vertices": obj.mesh.positions.len(),
-                "faces": obj.mesh.faces.len(),
-                "triangles": crate::agent_tools::triangle_count(&obj.mesh),
-                "texture_layers": obj.textures.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
-                "world_bounds_min": crate::agent_tools::world_bounds(obj).map(|b| b.0.to_array()),
-                "world_bounds_max": crate::agent_tools::world_bounds(obj).map(|b| b.1.to_array()),
-                "selected_faces": obj.mesh.selected_faces.len(),
-                "selected_edges": obj.mesh.selected_edges.len(),
-                "selected_vertices": obj.mesh.selected_vertices.len(),
-                "position": obj.transform.translation.to_array(),
-                "rotation_deg": obj.transform.rotation_deg.to_array(),
-                "scale": obj.transform.scale.to_array(),
-                "color": obj.color,
-                "roughness": obj.roughness,
-                "metallic": obj.metallic,
-                "flat_shading": obj.flat_shading,
-                "sharp_angle_deg": obj.sharp_angle,
-                "pattern": obj.pattern.label(),
-                "secondary_color": obj.secondary_color,
-                "texture_scale": obj.texture_scale,
-                "emission_color": obj.emission_color,
-                "emission_strength": obj.emission_strength,
-                "local_bounds_min": min_p.to_array(),
-                "local_bounds_max": max_p.to_array(),
-            })
-        })
-        .collect();
+    let brief = parts.len() > DETAILED_PARTS;
+    let describe = if brief { main_facts } else { every_detail };
+    let objects: Vec<Value> = parts.iter().skip(offset).take(LISTED_PARTS).map(|&idx| describe(scene, idx)).collect();
+    let next = offset + objects.len();
 
     let unresolved_comments: Vec<Value> = scene
         .comments
@@ -320,7 +380,7 @@ pub fn summarize_scene(
     });
 
     let view = describe_view(camera, shading, show_wireframe, show_grid);
-    json!({
+    let mut info = json!({
         "mode": scene.mode.label(),
         "selected_object_index": scene.selected_object,
         "object_count": scene.objects.len(),
@@ -337,7 +397,20 @@ pub fn summarize_scene(
         "revision_count": scene.revisions.len(),
         "camera": view["camera"],
         "viewport": view["viewport"],
-    })
+    });
+    if brief {
+        info["objects_note"] = json!(format!(
+            "Only the main facts, for {} parts. Pass group or up to {DETAILED_PARTS} object_ids for transforms, materials and the rest",
+            parts.len()
+        ));
+    }
+    if next < parts.len() {
+        info["objects_left_out"] = json!(format!("{} more. Pass offset {next} to go on, or a group", parts.len() - next));
+    }
+    if parts.len() > LISTED_PARTS && offset == 0 {
+        info["groups"] = json!(sum_up_groups(scene, parts));
+    }
+    info
 }
 
 /// The camera and how the viewport draws.
@@ -1079,7 +1152,16 @@ fn dispatch(
         }
 
         "get_scene_info" => {
-            let info = summarize_scene(scene, camera, *shading, *show_wireframe, *show_grid);
+            let parts = if crate::groups::given(args) {
+                match crate::groups::check(scene, args).and_then(|()| crate::groups::parts(scene, args)) {
+                    Ok(parts) => parts,
+                    Err(e) => return IpcResponse::error(e),
+                }
+            } else {
+                (0..scene.objects.len()).collect()
+            };
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let info = summarize_scene(scene, &parts, offset, camera, *shading, *show_wireframe, *show_grid);
             IpcResponse::success("Retrieved scene info", info)
         }
 

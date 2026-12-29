@@ -291,7 +291,14 @@
 <h2>Look and check</h2>
 <p>None of these change the model.</p>
 <h3 id="get_scene_info"><code>get_scene_info</code></h3>
-<p>Inspect the current 3D scene: all objects (IDs, names, transforms, materials, vertex/face counts, bounding boxes), active selection, interaction mode, and camera/viewport state.</p>
+<p>Inspect the current 3D scene: all objects (IDs, names, transforms, materials, vertex/face counts, bounding boxes), active selection, interaction mode, and camera/viewport state. With more than 40 parts each comes with its id, name, triangles and world bounds only: pass group or object_ids for everything about the parts you work on.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>group</code></td><td>text</td><td>Describe only the parts named 'Group/…'.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Describe only these parts, by id.</td></tr>
+<tr><td><code>offset</code></td><td>whole number, at least 0</td><td>Skip this many parts first. An answer lists at most 200.</td></tr>
+</tbody></table></div>
 <h3 id="capture_views"><code>capture_views</code></h3>
 <p>Render several camera angles into one contact-sheet PNG in a single call (default: iso, front, right, top), framed on the whole scene, the selection, one part or a comment's region. Faster and more reliable for verifying proportions than repeated capture_viewport calls. Views: front, back, left, right, top, bottom, iso, iso_front_left, iso_back_right, iso_back_left. The result lists which view is in which cell. Read-only. The result contains the picture, no need to open the file.</p>
 <div class="wide"><table class="arguments">
@@ -386,7 +393,7 @@
 <tr><td><code>points</code></td><td>list of points</td><td>[[x,y,z], ...] measures the polyline length instead.</td></tr>
 </tbody></table></div>
 <h3 id="check_mesh"><code>check_mesh</code></h3>
-<p>Health check before finishing a revision. Per part: watertight, inside-out winding, open boundary edges (holes), non-manifold edges, zero-area faces, number of connected pieces and volume, with the edit_mesh operation that fixes each issue. For the whole scene (no object given) also lists parts whose bounding boxes overlap and floating parts, which neither stand on the ground (y = 0) nor touch something that does, with the gap to the nearest part, plus <code>weight</code>: total triangles against a game budget, the heaviest parts and warnings when the model or a part is denser than a game asset should be. Read-only.</p>
+<p>Health check before finishing a revision. Per part (of more than 40, only those with issues): watertight, inside-out winding, open boundary edges (holes), non-manifold edges, zero-area faces, number of connected pieces and volume, with the edit_mesh operation that fixes each issue. For the whole scene (no object given) also lists parts whose bounding boxes overlap and floating parts, which neither stand on the ground (y = 0) nor touch something that does, with the gap to the nearest part, plus <code>weight</code>: total triangles against a game budget, the heaviest parts and warnings when the model or a part is denser than a game asset should be. Read-only.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -998,7 +1005,7 @@
 <h3 id="launch_gui_window"><code>launch_gui_window</code></h3>
 <p>Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen.</p>
 <h3 id="batch"><code>batch</code></h3>
-<p>Run many tool calls in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
+<p>Run many tool calls, at most 200, in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>

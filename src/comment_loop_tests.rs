@@ -348,3 +348,67 @@ fn moving_the_camera_answers_with_the_camera_only() {
     // It is the same description as in the whole scene.
     assert_eq!(ok(&mut e, "get_scene_info", json!({}))["camera"], view["camera"]);
 }
+
+#[test]
+fn a_scene_with_many_parts_stays_readable() {
+    let mut e = Editor::new();
+    let add = |from: usize, to: usize| {
+        let part = |i: usize| json!({"tool": "add_primitive", "args": {
+            "shape": "cube", "size": 0.5, "name": format!("Row {}/Block {i}", i / 30), "position": [i % 30, 0.25, i / 30],
+        }});
+        json!({ "commands": (from..to).map(part).collect::<Vec<_>>() })
+    };
+    let size = |answer: &Value| crate::mcp_content::compact(answer.clone()).len();
+    ok(&mut e, "clear_scene", json!({}));
+
+    // Up to 40 parts come with everything.
+    ok(&mut e, "batch", add(0, 40));
+    let few = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(few["objects"].as_array().unwrap().len(), 40);
+    assert!(few["objects"][39]["roughness"].is_number() && few["objects_note"].is_null(), "{few}");
+    assert_eq!(ok(&mut e, "check_mesh", json!({}))["parts"].as_array().unwrap().len(), 40);
+
+    // With more, all of them are named, with where they are.
+    ok(&mut e, "batch", add(40, 120));
+    let many = ok(&mut e, "get_scene_info", json!({}));
+    let parts = many["objects"].as_array().unwrap();
+    assert_eq!((parts.len(), &many["object_count"], &many["objects_left_out"]), (120, &json!(120), &Value::Null));
+    assert_eq!((&parts[31]["name"], &parts[31]["world_bounds_max"]), (&json!("Row 1/Block 31"), &json!([1.25, 0.5, 1.25])));
+    assert!(parts[31]["roughness"].is_null() && many["objects_note"].as_str().unwrap().contains("group"), "{many}");
+
+    // Naming the parts brings the details back.
+    let row = ok(&mut e, "get_scene_info", json!({ "group": "Row 1" }));
+    assert_eq!(row["objects"].as_array().unwrap().len(), 30);
+    assert_eq!((&row["objects"][1]["id"], &row["objects"][1]["position"]), (&parts[31]["id"], &json!([1.0, 0.25, 1.0])));
+    assert_eq!((&row["object_count"], &row["objects_note"]), (&json!(120), &Value::Null));
+    let two = ok(&mut e, "get_scene_info", json!({ "object_ids": [parts[3]["id"], parts[99]["id"]] }));
+    assert_eq!(two["objects"].as_array().unwrap().len(), 2);
+    assert!(!e.call("get_scene_info", json!({ "group": "Tower" })).ok);
+
+    // A very large scene is summed up by group, and the answer stops growing.
+    for from in [120, 320, 520] {
+        ok(&mut e, "batch", add(from, from + 200));
+    }
+    let large = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(large["objects"].as_array().unwrap().len(), 200);
+    assert_eq!(large["objects_left_out"], "520 more. Pass offset 200 to go on, or a group");
+    let last = ok(&mut e, "get_scene_info", json!({ "offset": 600 }));
+    assert_eq!((last["objects"].as_array().unwrap().len(), &last["objects_left_out"]), (120, &Value::Null));
+    assert_eq!(last["objects"][119]["name"], "Row 23/Block 719");
+    assert_eq!(large["groups"].as_array().unwrap().len(), 24);
+    assert_eq!(large["groups"][23], json!({
+        "group": "Row 23", "parts": 30, "triangles": 360,
+        "world_bounds_min": [-0.25, 0.0, 22.75], "world_bounds_max": [29.25, 0.5, 23.25],
+    }));
+    assert!(size(&large) < 40_000, "{} characters", size(&large));
+
+    // Checking the meshes lists the parts with something to fix, and counts the others.
+    let id = large["objects"][7]["id"].clone();
+    ok(&mut e, "select_faces", json!({ "object_id": id, "faces": [0] }));
+    ok(&mut e, "edit_mesh", json!({ "object_id": id, "operation": "delete_selected" }));
+    let checked = ok(&mut e, "check_mesh", json!({}));
+    let listed = checked["parts"].as_array().unwrap();
+    assert_eq!((listed.len(), &listed[0]["object_id"], &checked["parts_with_issues"]), (1, &id, &json!(1)), "{listed:?}");
+    assert_eq!(checked["parts_left_out"], "719 without issues");
+    assert!(size(&checked) < 20_000, "{} characters", size(&checked));
+}

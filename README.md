@@ -369,7 +369,7 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 
 | Tool Name | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `get_scene_info` | Inspect all objects, transforms, materials, vertex/face counts, `unresolved_comments`, and `active_selection` | *(none)* |
+| `get_scene_info` | Inspect all objects, transforms, materials, vertex/face counts, `unresolved_comments`, and `active_selection`. With more than 40 parts, only the main facts of each | `group`, `object_ids`, `offset` |
 | `wait_for_feedback` | Block until the user sends comments, replies, or decides about a revision, then return the open comments and `feedback_batch` | `since_batch?: int`, `timeout_seconds?: float` |
 | `report_progress` | Tell the user in a few plain words what you are doing now. Changes nothing in the scene | `text: string`, `comment_id?: int`, `step?: int`, `steps?: int` |
 | `get_comments` | List sent spatial & general comments, including `targets` (multi-part selections), 3D anchors, face indices and `attachments` (reference image paths) | `include_resolved?: bool`, `include_drafts?: bool` |
