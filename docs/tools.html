@@ -554,7 +554,7 @@
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="array_object"><code>array_object</code></h3>
-<p>Repeat a part <code>count</code> times. Each copy applies the step (rotate by rotation_deg about the part's local origin, scale, then move by <code>offset</code>, all in the part's local frame) to the previous one, so offset [1,0,0] makes a row and rotation_deg [0,30,0] with offset [0,0,0] makes a radial ring around the origin. merge=false (default) creates separate parts; merge=true combines them into one mesh.</p>
+<p>Repeat a part <code>count</code> times. Each copy applies the step (rotate by rotation_deg about the part's local origin, scale, then move by <code>offset</code>, all in the part's local frame) to the previous one, so offset [1,0,0] makes a row and rotation_deg [0,30,0] with offset [0,0,0] makes a radial ring around the origin. merge=false (default) creates separate parts; merge=true combines them into one mesh, and solid copies that stand against each other (a row of planks, a grid of blocks) into one closed solid without walls inside.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>

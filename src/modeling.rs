@@ -207,6 +207,40 @@ pub fn mirrored(mesh: &Mesh, axis: usize) -> Mesh {
     join_copies(mesh, &[Mat4::from_scale(scale)])
 }
 
+/// Numbers points, with one number for all points in the same place.
+struct Places {
+    /// How far apart two points can be and still be the same one.
+    same: f32,
+    cells: HashMap<glam::IVec3, u32>,
+}
+
+impl Places {
+    fn new(same: f32) -> Self {
+        Self { same, cells: HashMap::new() }
+    }
+
+    /// A point close to the side of its cell is looked for next door too: the halves of a
+    /// symmetric part, or two copies that touch, can be a rounding error apart.
+    fn at(&mut self, p: Vec3) -> u32 {
+        let cell = |shift: Vec3| (p / self.same + shift).round().as_ivec3();
+        let near = |i: usize| {
+            let side = |bit: usize| if i >> bit & 1 == 0 { 0.05 } else { -0.05 };
+            cell(Vec3::new(side(0), side(1), side(2)))
+        };
+        let next = self.cells.len() as u32;
+        let known = (0..8).find_map(|i| self.cells.get(&near(i)).copied());
+        known.unwrap_or_else(|| *self.cells.entry(cell(Vec3::ZERO)).or_insert(next))
+    }
+}
+
+/// A face as the places around it, from the lowest one on, so that equal faces compare equal.
+fn ring(places: &mut dyn Iterator<Item = u32>) -> Vec<u32> {
+    let mut ring: Vec<u32> = places.collect();
+    let first = (0..ring.len()).min_by_key(|&i| ring[i]).unwrap_or(0);
+    ring.rotate_left(first);
+    ring
+}
+
 /// What `add_mirrored_half` did.
 #[derive(Debug, PartialEq)]
 pub struct MirroredHalf {
@@ -233,30 +267,11 @@ pub fn add_mirrored_half(mesh: &mut Mesh, axis: usize) -> MirroredHalf {
     let same = ((max - min).max_element() * 1e-5).max(min.abs().max(max.abs()).max_element() * 2.5e-6);
     let on_plane = |v: usize| mesh.positions[v][axis].abs() <= same;
 
-    // One number per place. A point close to the side of its cell is looked for next door too:
-    // the two halves of a symmetric part can be a rounding error apart.
-    let mut places = HashMap::new();
-    let mut place = |p: Vec3| -> u32 {
-        let cell = |shift: Vec3| (p / same + shift).round().as_ivec3();
-        let near = |i: usize| {
-            let side = |bit: usize| if i >> bit & 1 == 0 { 0.05 } else { -0.05 };
-            cell(Vec3::new(side(0), side(1), side(2)))
-        };
-        let next = places.len() as u32;
-        let known = (0..8).find_map(|i| places.get(&near(i)).copied());
-        known.unwrap_or_else(|| *places.entry(cell(Vec3::ZERO)).or_insert(next))
-    };
-    let here: Vec<u32> = mesh.positions.iter().map(|&p| place(p)).collect();
-    let there: Vec<u32> = mesh.positions.iter().map(|&p| place(p * reflection)).collect();
+    let mut places = Places::new(same);
+    let here: Vec<u32> = mesh.positions.iter().map(|&p| places.at(p)).collect();
+    let there: Vec<u32> = mesh.positions.iter().map(|&p| places.at(p * reflection)).collect();
 
     let walls = walls_on_plane(mesh, &here, &on_plane);
-    // A face as the places around it, from the lowest one on, so that equal faces compare equal.
-    let ring = |places: &mut dyn Iterator<Item = u32>| {
-        let mut ring: Vec<u32> = places.collect();
-        let first = (0..ring.len()).min_by_key(|&i| ring[i]).unwrap_or(0);
-        ring.rotate_left(first);
-        ring
-    };
     let present: HashSet<Vec<u32>> =
         mesh.faces.iter().map(|f| ring(&mut f.iter().map(|&v| here[v]))).collect();
 
@@ -413,6 +428,11 @@ pub fn mesh_from_parts(positions: Vec<Vec3>, colors: Vec<[f32; 3]>, faces: Vec<V
 /// Joins one copy of `source` per transform into a single mesh, with one allocation and one normal
 /// pass.
 pub fn join_copies(source: &Mesh, transforms: &[Mat4]) -> Mesh {
+    let (positions, colors, faces) = copies(source, transforms);
+    mesh_from_parts(positions, colors, faces)
+}
+
+fn copies(source: &Mesh, transforms: &[Mat4]) -> (Vec<Vec3>, Vec<[f32; 3]>, Vec<Vec<usize>>) {
     let n = transforms.len();
     let mut positions = Vec::with_capacity(source.positions.len() * n);
     let mut colors = Vec::with_capacity(source.positions.len() * n);
@@ -420,7 +440,106 @@ pub fn join_copies(source: &Mesh, transforms: &[Mat4]) -> Mesh {
     for &m in transforms {
         join_transformed_into(&mut positions, &mut colors, &mut faces, source, m, None);
     }
-    mesh_from_parts(positions, colors, faces)
+    (positions, colors, faces)
+}
+
+/// `join_copies` for copies that may stand against each other: two walls in the same place, of
+/// different copies and facing each other, are inside the result and are left out, so that solid
+/// copies become one solid. Keeps the selected faces of the first copy selected, and tells how many
+/// walls there were.
+pub fn join_touching_copies(source: &Mesh, transforms: &[Mat4]) -> (Mesh, usize) {
+    let (mut positions, colors, mut faces) = copies(source, transforms);
+    let (walls, place) = walls_between_copies(source, &positions, &faces);
+    if walls.is_empty() {
+        let mut mesh = mesh_from_parts(positions, colors, faces);
+        mesh.selected_faces = source.selected_faces.clone();
+        return (mesh, 0);
+    }
+    // The copies meet at exactly the same points.
+    let mut first = HashMap::new();
+    for (p, place) in positions.iter_mut().zip(place) {
+        if let Some(place) = place {
+            *p = *first.entry(place).or_insert(*p);
+        }
+    }
+    let selected = source.selected_faces.iter().filter(|f| !walls.contains(f));
+    let selected = selected.map(|&f| f - walls.iter().filter(|&&w| w < f).count()).collect();
+    let mut index = 0;
+    faces.retain(|_| {
+        index += 1;
+        !walls.contains(&(index - 1))
+    });
+    let mut mesh = mesh_from_parts(positions, colors, faces);
+    mesh.compact_unused_vertices();
+    mesh.selected_faces = selected;
+    (mesh, walls.len())
+}
+
+/// Which of the `faces` of several copies of `source` stand against another copy, and the number of
+/// the place of each corner that may touch one.
+fn walls_between_copies(source: &Mesh, positions: &[Vec3], faces: &[Vec<usize>]) -> (HashSet<usize>, Vec<Option<u32>>) {
+    let (corners, sides) = (source.positions.len(), source.faces.len());
+    let count = positions.len() / corners.max(1);
+    let (min, max) = source.bounds();
+    let reach = positions.iter().fold(0.0f32, |far, p| far.max(p.abs().max_element()));
+    // As for a mirrored half: far finer than any detail, but above the rounding far from the origin.
+    let same = ((max - min).max_element() * 1e-5).max(reach * 2.5e-6);
+    let mut walls = HashSet::new();
+    let mut place = vec![None; positions.len()];
+    // Two sheets back to back are a sheet with two sides, not a wall inside something.
+    if !is_closed(source, same) {
+        return (walls, place);
+    }
+
+    // Only corners where the box around another copy reaches can touch it.
+    let boxes: Vec<(Vec3, Vec3)> = (0..count)
+        .map(|c| {
+            let copy = &positions[c * corners..(c + 1) * corners];
+            copy.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+        })
+        .map(|(lo, hi)| (lo - same, hi + same))
+        .collect();
+    let mut places = Places::new(same);
+    for c in 0..count {
+        let shared: Vec<(Vec3, Vec3)> = (0..count)
+            .filter(|&other| other != c)
+            .map(|other| (boxes[c].0.max(boxes[other].0), boxes[c].1.min(boxes[other].1)))
+            .filter(|(lo, hi)| lo.cmple(*hi).all())
+            .collect();
+        for v in c * corners..(c + 1) * corners {
+            let p = positions[v];
+            if shared.iter().any(|(lo, hi)| p.cmpge(*lo).all() && p.cmple(*hi).all()) {
+                place[v] = Some(places.at(p));
+            }
+        }
+    }
+    let mut found: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
+    for (i, face) in faces.iter().enumerate() {
+        if let Some(around) = face.iter().map(|&v| place[v]).collect::<Option<Vec<u32>>>() {
+            found.entry(ring(&mut around.into_iter())).or_default().push(i);
+        }
+    }
+    for (around, faces) in &found {
+        let back = found.get(&ring(&mut around.iter().rev().copied()));
+        // Where copies lie on top of each other there is no telling which wall belongs to which.
+        if let (&[one], Some(&[other])) = (&faces[..], back.map(|b| &b[..])) {
+            if one / sides != other / sides {
+                walls.insert(one);
+            }
+        }
+    }
+    (walls, place)
+}
+
+/// Whether every edge has a face on both sides.
+fn is_closed(mesh: &Mesh, same: f32) -> bool {
+    let mut places = Places::new(same);
+    let here: Vec<u32> = mesh.positions.iter().map(|&p| places.at(p)).collect();
+    let mut users: HashMap<(u32, u32), u32> = HashMap::new();
+    for edge in mesh.faces.iter().flat_map(|face| edges(&here, face)) {
+        *users.entry(edge).or_default() += 1;
+    }
+    users.values().all(|&n| n > 1)
 }
 
 pub fn transformed(mesh: &Mesh, m: Mat4) -> Mesh {

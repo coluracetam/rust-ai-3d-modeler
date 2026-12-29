@@ -283,6 +283,89 @@ fn agent_tool_colors_drafts_voxels_scatter_and_selectors() {
     assert!(crate::ipc::is_geometry_tool("texture_and_bake"));
 }
 
+/// Arrays the part in the scene and returns its mesh with what the tool said.
+fn arrayed(e: &mut Editor, args: Value) -> (crate::mesh::Mesh, Value) {
+    let id = e.scene.objects[0].id;
+    let mut call = json!({"object_id": id, "merge": true});
+    call.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+    let said = ok(e, "array_object", call);
+    (e.scene.objects[0].mesh.clone(), said)
+}
+
+fn solid(mesh: &crate::mesh::Mesh, volume: f32) {
+    let report = crate::modeling_ops::check_mesh(mesh);
+    assert!(report.watertight && report.inconsistent_edges == 0 && report.components == 1, "{report:?}");
+    assert!((report.signed_volume / volume - 1.0).abs() < 1e-3, "{} instead of {volume}", report.signed_volume);
+}
+
+#[test]
+fn copies_that_touch_become_one_solid() {
+    let cube = |size: f32| {
+        let mut e = Editor::new();
+        e.scene.objects.truncate(1);
+        e.scene.objects[0].mesh = crate::mesh::Mesh::cube(size);
+        e
+    };
+    // A row, and that row again as a floor, from 1 cm to 100 m and also on a stretched, turned part.
+    for size in [0.01, 1.0, 100.0] {
+        for stretch in [1.0, 3.0] {
+            let mut e = cube(size);
+            let id = e.scene.objects[0].id;
+            ok(&mut e, "transform_object", json!({"object_id": id, "scale": [stretch, 1, 1], "rotation_deg": [10, 40, 5], "position": [2, 1, 0]}));
+            let (row, said) = arrayed(&mut e, json!({"count": 5, "offset": [size * stretch, 0, 0]}));
+            assert_eq!((row.faces.len(), &said["inner_walls_removed"]), (5 * 6 - 8, &json!(8)));
+            solid(&row, 5.0 * size.powi(3));
+            let (floor, _) = arrayed(&mut e, json!({"count": 3, "offset": [0, 0, size]}));
+            assert_eq!(floor.faces.len(), 2 * 15 + 2 * 5 + 2 * 3);
+            solid(&floor, 15.0 * size.powi(3));
+        }
+    }
+    // Slices of a ring close it, the last one against the first.
+    let mut e = cube(1.0);
+    let slice = json!({"profile": [[0.5, 0], [1, 0], [1, 1], [0.5, 1], [0.5, 0]], "segments": 8, "angle_deg": 30});
+    let made = ok(&mut e, "add_lathe", slice)["object_id"].as_u64().unwrap();
+    e.scene.objects.retain(|o| o.id == made);
+    let one = crate::modeling::signed_volume(&e.scene.objects[0].mesh);
+    let (ring, _) = arrayed(&mut e, json!({"count": 12, "offset": [0, 0, 0], "rotation_deg": [0, 30, 0]}));
+    solid(&ring, 12.0 * one);
+
+    // Colours and the selection of the first copy stay on their faces. Its wall is face `gone`.
+    let mut e = cube(1.0);
+    let id = e.scene.objects[0].id;
+    let facing = |mesh: &crate::mesh::Mesh, n: Vec3| (0..mesh.faces.len()).find(|&f| mesh.face_normal(f).dot(n) > 0.9).unwrap();
+    let (gone, top) = (facing(&e.scene.objects[0].mesh, Vec3::X), facing(&e.scene.objects[0].mesh, Vec3::Y));
+    ok(&mut e, "paint_faces", json!({"object_id": id, "faces": [top], "color": [0.2, 0.6, 0.9]}));
+    ok(&mut e, "select_faces", json!({"object_id": id, "mode": "indices", "faces": [gone, top]}));
+    let paint = e.scene.objects[0].mesh.colors[e.scene.objects[0].mesh.faces[top][0]];
+    let (row, _) = arrayed(&mut e, json!({"count": 2, "offset": [1, 0, 0]}));
+    let selected: Vec<usize> = row.selected_faces.iter().copied().collect();
+    assert_eq!(selected.len(), 1);
+    assert!(row.face_normal(selected[0]).y > 0.9 && row.face_center(selected[0]).x < 0.5);
+    let painted = (0..row.faces.len()).filter(|&f| row.faces[f].iter().all(|&v| row.colors[v] == paint));
+    assert!(painted.clone().all(|f| row.face_normal(f).y > 0.9) && painted.count() == 2);
+}
+
+#[test]
+fn copies_that_do_not_close_a_solid_keep_every_face() {
+    use crate::mesh::Mesh;
+    let count = |mesh: Mesh, args: Value| {
+        let mut e = Editor::new();
+        e.scene.objects.truncate(1);
+        let faces = mesh.faces.len();
+        e.scene.objects[0].mesh = mesh;
+        let (joined, said) = arrayed(&mut e, args);
+        assert!(said["inner_walls_removed"].is_null(), "{said}");
+        assert_eq!(joined.faces.len(), 2 * faces);
+    };
+    // A gap, half a wall against half a wall, one copy inside the other, and one in the same place.
+    count(Mesh::cube(1.0), json!({"count": 2, "offset": [1.001, 0, 0]}));
+    count(Mesh::cube(1.0), json!({"count": 2, "offset": [1, 0.5, 0]}));
+    count(Mesh::cube(1.0), json!({"count": 2, "offset": [0, 0, 0], "scale": 0.5}));
+    count(Mesh::cube(1.0), json!({"count": 2, "offset": [0, 0, 0], "rotation_deg": [0, 90, 0]}));
+    // A sheet turned over onto itself has two sides.
+    count(Mesh::plane(1.0, 2), json!({"count": 2, "offset": [0, 0, 0], "rotation_deg": [180, 0, 0]}));
+}
+
 #[test]
 #[ignore = "measurement"]
 fn merged_copy_cost() {
@@ -299,6 +382,17 @@ fn merged_copy_cost() {
         let id = ok(&mut e, "add_primitive", json!({"shape": "sphere", "subdivisions": 32}))["object_id"].clone();
         time("array 128x merged (2048-face sphere)", &mut || {
             ok(&mut e, "array_object", json!({"object_id": id, "count": 128, "offset": [3, 0, 0], "rotation_deg": [0, 5, 0], "merge": true}));
+        });
+    }
+
+    {
+        let mut e = Editor::new();
+        let id = ok(&mut e, "add_primitive", json!({"shape": "cube", "size": 1}))["object_id"].clone();
+        for _ in 0..5 {
+            ok(&mut e, "edit_mesh", json!({"object_id": id, "operation": "subdivide"}));
+        }
+        time("array 128x merged, touching (6144-face box)", &mut || {
+            ok(&mut e, "array_object", json!({"object_id": id, "count": 128, "offset": [1, 0, 0], "merge": true}));
         });
     }
 

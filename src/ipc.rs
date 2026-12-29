@@ -1275,6 +1275,7 @@ fn dispatch(
             // stretching it afterwards would skew the copies.
             let step = crate::modeling::array_step(offset, rot, step_scale);
             let mut ids = vec![scene.objects[idx].id];
+            let mut inner_walls = 0;
             if merge {
                 let base = scene.objects[idx].mesh.clone();
                 let stretch = glam::Mat4::from_scale(scene.objects[idx].transform.scale);
@@ -1287,9 +1288,7 @@ fn dispatch(
                     transforms.push(unstretch * m * stretch);
                 }
                 let obj = &mut scene.objects[idx];
-                let selected = std::mem::take(&mut obj.mesh.selected_faces);
-                obj.mesh = crate::modeling::join_copies(&base, &transforms);
-                obj.mesh.selected_faces = selected;
+                (obj.mesh, inner_walls) = crate::modeling::join_touching_copies(&base, &transforms);
                 obj.voxel_grid = None;
             } else {
                 // Copies follow the step along the source object's own axes.
@@ -1320,10 +1319,13 @@ fn dispatch(
                 warnings.push("Only the first copy has the texture layers; use merge=false to have them on every copy");
             }
             ui_state.status_message = format!("Arrayed '{}' ×{count}", scene.objects[idx].name);
-            IpcResponse::success(
-                format!("Created an array of {count}"),
-                json!({"object_ids": ids, "merged": merge, "warnings": warnings}),
-            )
+            let mut data = json!({"object_ids": ids, "merged": merge, "warnings": warnings});
+            let mut message = format!("Created an array of {count}");
+            if inner_walls > 0 {
+                data["inner_walls_removed"] = json!(inner_walls);
+                message += &format!(" and left out {inner_walls} walls between copies that touch");
+            }
+            IpcResponse::success(message, data)
         }
 
         "add_lathe" | "add_sweep" => {
