@@ -394,7 +394,7 @@ fn a_scene_with_many_parts_stays_readable() {
 
     // Checking the meshes lists the parts with something to fix, and counts the others.
     let id = large["objects"][7]["id"].clone();
-    ok(&mut e, "select_faces", json!({ "object_id": id, "faces": [0] }));
+    ok(&mut e, "select_faces", json!({ "object_id": id, "mode": "indices", "faces": [0] }));
     ok(&mut e, "edit_mesh", json!({ "object_id": id, "operation": "delete_selected" }));
     let checked = ok(&mut e, "check_mesh", json!({}));
     let listed = checked["parts"].as_array().unwrap();
