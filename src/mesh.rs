@@ -594,6 +594,35 @@ impl Mesh {
         self.face_area_vector(face_idx).normalize_or_zero()
     }
 
+    /// The point of the surface closest to `p`, and the way the surface faces there. On an edge or
+    /// a corner it is the face that points most along `facing`.
+    pub fn nearest_surface(&self, p: Vec3, facing: Vec3) -> Option<(Vec3, Vec3)> {
+        let tolerance = 1e-5 * (1.0 + p.length());
+        let mut best: Option<(f32, f32, Vec3, Vec3)> = None;
+        for face in self.faces.iter() {
+            for triangle in self.face_triangles(face) {
+                let [a, b, c] = triangle.map(|corner| self.positions[face[corner]]);
+                let reach = best.map_or(f32::INFINITY, |(distance, ..)| distance + tolerance);
+                if p.distance_squared(p.clamp(a.min(b).min(c), a.max(b).max(c))) > reach * reach {
+                    continue;
+                }
+                let Some(normal) = (b - a).cross(c - a).try_normalize() else { continue };
+                let [u, v, w] = crate::bvh::closest_bary(p, a, b, c);
+                let point = a * u + b * v + c * w;
+                let (distance, along) = (p.distance(point), normal.dot(facing));
+                let closer = best.is_none_or(|(least, most, ..)| {
+                    distance < least - tolerance || (distance <= least + tolerance && along > most)
+                });
+                if closer {
+                    // Ties are measured from the closest one, so they do not add up.
+                    let least = best.map_or(distance, |(least, ..)| least.min(distance));
+                    best = Some((least, along, point, normal));
+                }
+            }
+        }
+        best.map(|(_, _, point, normal)| (point, normal))
+    }
+
     /// The triangles that stand for `face` wherever it is drawn, picked, cut or exported, as
     /// places in `face`: a fan from its first corner, or from the second when `bent_fan_start`
     /// says so.
@@ -2941,6 +2970,34 @@ mod shading_tests {
         assert!(sphere.extrude_selected_faces(-0.5));
         let (_, max) = sphere.bounds();
         assert!(max.y < 0.85, "orphaned top pole vertex inflated bounds.max.y to {}", max.y);
+    }
+
+    #[test]
+    fn the_nearest_surface_is_the_closest_one_and_faces_the_way_asked() {
+        let near = |a: Vec3, b: Vec3| assert!(a.distance(b) < 1e-5, "{a} should be {b}");
+        let cube = Mesh::cube(2.0);
+        for (p, facing, at, side) in [
+            (Vec3::new(1.5, 0.2, 0.3), Vec3::X, Vec3::new(1.0, 0.2, 0.3), Vec3::X),
+            (Vec3::new(0.7, 0.2, 0.3), Vec3::X, Vec3::new(1.0, 0.2, 0.3), Vec3::X),
+            // On an edge two sides are as close.
+            (Vec3::new(1.0, 1.0, 0.3), Vec3::X, Vec3::new(1.0, 1.0, 0.3), Vec3::X),
+            (Vec3::new(1.0, 1.0, 0.3), Vec3::Y, Vec3::new(1.0, 1.0, 0.3), Vec3::Y),
+        ] {
+            let (point, normal) = cube.nearest_surface(p, facing).unwrap();
+            near(point, at);
+            near(normal, side);
+        }
+        assert!(Mesh::default().nearest_surface(Vec3::ZERO, Vec3::Y).is_none());
+
+        // The same distance as the sculpting tools find.
+        let ball = Mesh::sphere(1.0, 16, 24);
+        for i in 0..200 {
+            let t = i as f32;
+            let p = Vec3::new((t * 1.7).sin(), (t * 2.3).cos(), (t * 0.9).sin()) * (0.2 + t * 0.01);
+            let (point, _) = ball.nearest_surface(p, p).unwrap();
+            let (distance, _) = crate::voxel::surface_normal_at(&ball, p).unwrap();
+            assert!((point.distance(p) - distance).abs() < 3e-5, "{p}: {} and {distance}", point.distance(p));
+        }
     }
 
     #[test]
