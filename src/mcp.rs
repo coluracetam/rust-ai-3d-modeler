@@ -200,7 +200,7 @@ fn tool_definitions() -> Value {
                         "enum": ["none", "checker", "bricks", "stone_blocks", "wood_grain", "marble", "hex_grid", "rune_circuit"],
                         "description": "Tri-planar 3D procedural texture shader pattern."
                     },
-                    "texture_scale": { "type": "number", "description": "Procedural pattern spatial frequency scale in 0.1..30.0 (default 3.0)." },
+                    "texture_scale": { "type": "number", "description": "Procedural pattern frequency in 0.1..30.0 (default 2.5). Higher values make details smaller. Use bake_texture to keep the pattern in a .glb." },
                     "emission_color": { "type": "array", "items": { "type": "number" }, "description": "Emissive glow RGB color [r, g, b] in 0.0..1.0." },
                     "emission_strength": { "type": "number", "description": "Emissive glow intensity in 0.0..5.0 (0 = no glow)." },
                     "reset_vertex_colors": { "type": "boolean", "description": "Reset per-vertex colors to pure white before baking/painting." },
@@ -488,7 +488,7 @@ fn tool_definitions() -> Value {
                     "origin": { "type": "string", "enum": ["keep", "base"], "description": "'base' moves the model so the centre of its base is at the origin (a good pivot for placing props). Default keep." },
                     "scale": { "type": "number", "description": "Uniform scale (default 1; the app and Godot both work in metres)." },
                     "max_triangles": { "type": "integer", "description": "Triangle budget for the whole model. Dense parts are simplified to fit (the scene itself is not changed). The response reports triangles and source_triangles." },
-                    "bake_texture": { "type": "boolean", "description": "Bake the colours into one texture embedded in the .glb: parts are simplified by edge collapse to max_triangles (without a budget, only as far as the shape allows), faces that cannot be seen are dropped (between parts only with merge), and the result is written with UVs and a base colour texture instead of vertex colours. Use it for painted or detailed models: detail then survives a small triangle budget (e.g. max_triangles 20000). Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre." },
+                    "bake_texture": { "type": "boolean", "description": "Bake paint, procedural patterns, text and image layers into one texture embedded in the .glb. This keeps detail at low triangle budgets. Parts are simplified towards max_triangles, hidden faces are dropped (between parts only with merge) and the result uses UVs and a base colour texture. Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre." },
                     "texture_size": { "type": "integer", "description": "Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller texture is written when it holds all the painted detail." },
                     "root_name": { "type": "string", "description": "Name of the root node (default: the file name)." },
                     "target": { "type": "string", "enum": ["godot", "blender"], "description": "Which importer to write for. Default: godot when the path is inside a Godot project, otherwise plain glTF (right for Blender)." },
@@ -693,7 +693,7 @@ fn tool_definitions() -> Value {
                     "merge": { "type": "boolean", "description": "Join parts that share a material (default true for godot, false for blender)." },
                     "scale": { "type": "number", "description": "Uniform scale (default 1)." },
                     "max_triangles": { "type": "integer", "description": "Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed." },
-                    "bake_texture": { "type": "boolean", "description": "Bake each asset's colours into one texture embedded in its .glb (UVs and a base colour texture instead of vertex colours), so painted detail survives a small max_triangles. Hidden faces are dropped." },
+                    "bake_texture": { "type": "boolean", "description": "Bake each asset's paint, procedural patterns, text and image layers into one texture embedded in its .glb. This keeps detail at low triangle budgets. Hidden faces are dropped." },
                     "texture_size": { "type": "integer", "description": "Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller one is written when it holds all the detail." }
                 },
                 "required": ["directory"]

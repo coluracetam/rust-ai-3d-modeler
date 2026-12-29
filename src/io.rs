@@ -58,7 +58,7 @@ pub fn export_plain(objects: &[&SceneObject], path: &Path, options: &GltfOptions
         (count(|o| !o.textures.is_empty()), count(|o| o.pattern != ProceduralPattern::None));
     if !stl && layered + patterned > 0 {
         warnings.push(format!(
-            "OBJ keeps part and painted colours only: {layered} part(s) lose image layers and {patterned} part(s) a procedural pattern. A .glb with bake_texture keeps image layers."
+            "OBJ keeps part and painted colours only. {layered} part(s) lose image layers and {patterned} part(s) lose a procedural pattern. A .glb with bake_texture keeps both."
         ));
     }
     Ok(PlainExport {

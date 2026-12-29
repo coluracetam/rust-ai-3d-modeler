@@ -878,7 +878,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li><b>Merge parts that share a material</b> makes the file faster to draw. Turn it off to move parts separately later.</li>
   <li><b>Collision</b> adds shapes that Godot uses for physics: <b>One box</b>, a <b>Convex hull</b>, a <b>Box per part</b>, or the <b>Exact mesh</b>, which only suits things that don't move.</li>
   <li><b>Triangle budget</b> simplifies the model to about that many triangles. Empty means that nothing is simplified, unless you bake.</li>
-  <li><b>Bake colours into a texture</b> stores painted detail in a picture, so it stays sharp on a much simpler model. Choose how many pixels wide the picture is.</li>
+  <li><b>Bake colours into a texture</b> keeps paint, patterns, text and images on a simpler model. Turn it on to keep details like brickwork or a book title in the .glb. Choose a larger texture for finer detail.</li>
 </ul>
 <p>Save inside a Godot project and Godot picks the file up by itself.</p>
 <h3>Import</h3>

@@ -657,9 +657,9 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         ));
     }
     let patterned = parts.iter().filter(|(obj, _)| obj.pattern != ProceduralPattern::None).count();
-    if patterned > 0 {
+    if patterned > 0 && !textured {
         w.report.warnings.push(format!(
-            "{patterned} part(s) use a procedural pattern (bricks, wood grain…). Patterns are viewport shaders and are not exported; those parts keep their base colour."
+            "{patterned} part(s) lost their procedural pattern. Use bake_texture: true to keep patterns such as bricks and wood grain."
         ));
     }
 
@@ -1151,6 +1151,55 @@ mod tests {
         assert!(doc["meshes"][1]["primitives"][0]["attributes"]["TEXCOORD_0"].is_u64());
     }
 
+    fn embedded_png<'a>(glb: &'a [u8], doc: &Value) -> &'a [u8] {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin = &glb[20 + json_len + 8..];
+        let view = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
+        let start = view["byteOffset"].as_u64().unwrap() as usize;
+        &bin[start..start + view["byteLength"].as_u64().unwrap() as usize]
+    }
+
+    #[test]
+    fn procedural_patterns_reach_the_embedded_png_without_extra_triangles() {
+        let mut scene = Scene::empty();
+        for &pattern in ProceduralPattern::all() {
+            if pattern == ProceduralPattern::None {
+                continue;
+            }
+            let i = scene.add_mesh_object(pattern.label(), Mesh::plane(1.0, 1), [0.85, 0.35, 0.1]);
+            let part = &mut scene.objects[i];
+            part.pattern = pattern;
+            part.secondary_color = [0.02, 0.04, 0.1];
+            part.transform.translation.x = i as f32 * 1.5;
+        }
+        let parts: Vec<_> = scene.objects.iter().collect();
+        let (_, plain) = build_glb(&parts, &GltfOptions::default()).unwrap();
+        assert!(plain.warnings.iter().any(|w| w.contains("procedural pattern") && w.contains("bake_texture")));
+
+        let options = GltfOptions { bake_texture: Some(512), ..Default::default() };
+        let (glb, report) = build_glb(&parts, &options).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.triangles, 2 * parts.len());
+        let doc = document(&glb);
+        let png = embedded_png(&glb, &doc);
+        if let Ok(path) = std::env::var("PATTERN_PREVIEW") {
+            std::fs::write(path, png).unwrap();
+        }
+        let image = image::load_from_memory(png).unwrap().to_rgb8();
+        for (i, part) in parts.iter().enumerate() {
+            let attrs = &doc["meshes"][i]["primitives"][0]["attributes"];
+            let uvs = floats(&glb, &doc, attrs["TEXCOORD_0"].as_u64().unwrap(), 2);
+            let range = |axis: usize| {
+                let pixels = uvs.iter().map(|uv| (uv[axis] * report.texture_size as f32).round() as u32);
+                pixels.clone().min().unwrap()..pixels.max().unwrap()
+            };
+            let (xs, ys) = (range(0), range(1));
+            assert!(xs.len() >= 100 && ys.len() >= 100, "{}", part.name);
+            let red = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| image.get_pixel(x, y)[0]);
+            assert!(red.clone().max().unwrap() - red.min().unwrap() > 80, "{}", part.name);
+        }
+    }
+
     /// A 12-triangle book whose title is an image layer: the bake keeps the title, and an
     /// unbaked export says that it cannot.
     #[test]
@@ -1184,11 +1233,7 @@ mod tests {
         assert_eq!((report.triangles, report.textures), (12, 1));
         assert!(!report.warnings.iter().any(|w| w.contains("image layers")));
         let doc = document(&glb);
-        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-        let bin = &glb[20 + json_len + 8..];
-        let view = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
-        let start = view["byteOffset"].as_u64().unwrap() as usize;
-        let png = &bin[start..start + view["byteLength"].as_u64().unwrap() as usize];
+        let png = embedded_png(&glb, &doc);
         if let Ok(path) = std::env::var("BAKE_PREVIEW") {
             std::fs::write(path, png).unwrap();
         }

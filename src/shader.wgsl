@@ -73,6 +73,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
+// Keep the pattern functions in sync with the GLB baker in bake/pattern.rs.
 fn hash31(p: vec3<f32>) -> f32 {
     var p3 = fract(p * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
