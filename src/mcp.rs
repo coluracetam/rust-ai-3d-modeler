@@ -468,7 +468,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "undo",
-            "description": "Undo the last modeling/sculpting action.",
+            "description": "Undo the last modeling/sculpting action. A whole batch counts as one.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

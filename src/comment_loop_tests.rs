@@ -234,6 +234,57 @@ fn one_revision_answers_several_comments() {
     assert_eq!(statuses(&e.scene), [Accepted, Accepted, Accepted, Open]);
 }
 
+/// A batch left one step per command. Sixty of them filled the whole history, and the user could
+/// not get back to the scene they had before.
+#[test]
+fn a_batch_is_one_undo_step() {
+    let mut e = Editor::new();
+    let parts = |e: &Editor| e.scene.objects.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+    let add = |name: String| json!({"tool": "add_primitive", "args": {"shape": "cube", "name": name}});
+    ok(&mut e, "add_primitive", json!({"shape": "cube", "name": "Mine"}));
+    let many: Vec<Value> = (0..60).map(|i| add(format!("B{i}"))).collect();
+    ok(&mut e, "batch", json!({ "commands": many }));
+    assert_eq!(e.scene.objects.len(), 62);
+
+    let undone = e.call("undo", json!({}));
+    assert!(undone.message.contains("Batch of 60 commands"), "{}", undone.message);
+    assert_eq!(parts(&e), ["Part", "Mine"]);
+    ok(&mut e, "redo", json!({}));
+    assert_eq!(e.scene.objects.len(), 62);
+    ok(&mut e, "undo", json!({}));
+    ok(&mut e, "undo", json!({}));
+    assert_eq!(parts(&e), ["Part"], "the step before the batch is still there");
+    assert!(!e.call("undo", json!({})).ok);
+
+    // One change keeps its own name, and looking around is no step.
+    ok(&mut e, "batch", json!({"commands": [add("Solo".into()), {"tool": "get_scene_info"}]}));
+    assert!(e.call("undo", json!({})).message.contains("Add cube"));
+    ok(&mut e, "batch", json!({"commands": [{"tool": "get_scene_info"}, {"tool": "clear_selection"}]}));
+    assert!(!e.call("undo", json!({})).ok);
+    // Going back inside a batch, then on: undo returns to the scene before the batch.
+    ok(&mut e, "add_primitive", json!({"shape": "cube", "name": "Old"}));
+    ok(&mut e, "batch", json!({"commands": [{"tool": "undo"}, add("New".into())]}));
+    assert_eq!(parts(&e), ["Part", "New"]);
+    ok(&mut e, "undo", json!({}));
+    assert_eq!(parts(&e), ["Part", "Old"]);
+    // Only going back leaves the way forward open.
+    ok(&mut e, "batch", json!({"commands": [{"tool": "undo"}]}));
+    ok(&mut e, "redo", json!({}));
+    assert_eq!(parts(&e), ["Part", "Old"]);
+}
+
+#[test]
+fn a_batch_in_a_revision_is_taken_back_with_the_revision() {
+    let mut e = Editor::new();
+    let add = |name: &str| json!({"tool": "add_primitive", "args": {"shape": "cube", "name": name}});
+    let revision = ok(&mut e, "begin_revision", json!({"label": "More parts"}))["revision_id"].clone();
+    let steps = e.history.undo_id();
+    ok(&mut e, "batch", json!({"commands": [add("A"), add("B")]}));
+    assert_eq!(e.history.undo_id(), steps, "no step of its own");
+    ok(&mut e, "cancel_revision", json!({ "revision_id": revision }));
+    assert_eq!(e.scene.objects.len(), 1);
+}
+
 #[test]
 fn projects_from_before_still_open() {
     let (mut e, ids, _) = with_comments(&["Taller"]);

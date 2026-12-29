@@ -32,11 +32,7 @@ impl Default for UndoHistory {
 impl UndoHistory {
     pub fn record(&mut self, label: impl Into<String>, current_scene: &Scene) {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        if current_scene
-            .revisions
-            .iter()
-            .any(|r| r.status == crate::review::RevisionStatus::InProgress)
-        {
+        if in_revision(current_scene) {
             return;
         }
         if self.undo_stack.len() >= self.max_entries {
@@ -45,6 +41,20 @@ impl UndoHistory {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         push(&mut self.undo_stack, id, label.into(), current_scene);
         self.redo_stack.clear();
+    }
+
+    /// Makes one step of everything recorded since `earlier`, a copy of this history from when the
+    /// scene was `before`. Without this a long batch pushes out every step before it, and the user
+    /// cannot get back to the scene they had.
+    pub fn join_since(&mut self, earlier: Self, label: impl Into<String>, before: &Scene) {
+        let last = earlier.undo_id();
+        let added = self.undo_stack.iter().filter(|step| last.is_none_or(|last| step.id > last)).count();
+        // Undone by one of the commands, or already pushed out.
+        let lost = last.is_some_and(|last| self.undo_stack.iter().all(|step| step.id != last));
+        if (added > 1 || (added == 1 && lost)) && !in_revision(before) {
+            *self = earlier;
+            self.record(label, before);
+        }
     }
 
     pub fn undo(&mut self, current_scene: &mut Scene) -> Option<String> {
@@ -74,6 +84,11 @@ impl UndoHistory {
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
+}
+
+/// Edits in a revision are taken back with the revision and are no steps of their own.
+fn in_revision(scene: &Scene) -> bool {
+    scene.revisions.iter().any(|r| r.status == crate::review::RevisionStatus::InProgress)
 }
 
 fn restore(current: &mut Scene, mut restored: Scene) {
