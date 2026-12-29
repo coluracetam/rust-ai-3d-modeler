@@ -1,5 +1,6 @@
-//! Bounding volume hierarchy over a part's triangles: closest point, ray and inside / outside
-//! queries. Used by the texture baker and by the voxel tools.
+//! Bounding volume hierarchy over a part's triangles: closest point, ray, inside / outside and
+//! part to part queries. Used by the texture baker, the voxel tools and the search for floating
+//! parts.
 use glam::Vec3;
 
 /// Barycentric coordinates of the point of triangle `abc` closest to `p`.
@@ -40,6 +41,58 @@ pub fn closest_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f32; 3] {
         [1.0 - v - w, v, w]
     })();
     if result.iter().all(|x| x.is_finite()) { result } else { [1.0, 0.0, 0.0] }
+}
+
+/// Whether the segment from `p` to `q` goes through triangle `abc`.
+fn pierces(p: Vec3, q: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
+    let (along, e1, e2) = (q - p, b - a, c - a);
+    let h = along.cross(e2);
+    let det = e1.dot(h);
+    if det == 0.0 {
+        return false;
+    }
+    let s = p - a;
+    let u = s.dot(h) / det;
+    let across = s.cross(e1);
+    let v = along.dot(across) / det;
+    let t = e2.dot(across) / det;
+    u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)
+}
+
+/// Squared distance between the segments `p1 q1` and `p2 q2`.
+fn segment_gap(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f32 {
+    let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
+    let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
+    let share = |n: f32, d: f32| if d > 0.0 { (n / d).clamp(0.0, 1.0) } else { 0.0 };
+    let (b, c) = (d1.dot(d2), d1.dot(r));
+    // Closest place on the first line, then on the second, then on the first again in case the
+    // second one ended earlier.
+    let mut s = share(b * f - c * e, a * e - b * b);
+    let t = share(b * s + f, e);
+    s = share(b * t - c, a);
+    (p1 + d1 * s).distance_squared(p2 + d2 * t)
+}
+
+/// Squared distance between two triangles, 0 where they cross.
+fn triangle_gap(s: [Vec3; 3], t: [Vec3; 3]) -> f32 {
+    let edges = |[a, b, c]: [Vec3; 3]| [(a, b), (b, c), (c, a)];
+    if edges(s).iter().any(|&(p, q)| pierces(p, q, t)) || edges(t).iter().any(|&(p, q)| pierces(p, q, s)) {
+        return 0.0;
+    }
+    let to_face = |p: Vec3, [a, b, c]: [Vec3; 3]| {
+        let bary = closest_bary(p, a, b, c);
+        p.distance_squared(a * bary[0] + b * bary[1] + c * bary[2])
+    };
+    let mut gap = f32::INFINITY;
+    for i in 0..3 {
+        gap = gap.min(to_face(s[i], t)).min(to_face(t[i], s));
+    }
+    for (p1, q1) in edges(s) {
+        for (p2, q2) in edges(t) {
+            gap = gap.min(segment_gap(p1, q1, p2, q2));
+        }
+    }
+    gap
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +220,52 @@ impl Bvh {
             }
         }
         hit
+    }
+
+    /// The distance between this surface and `other`, 0 where they cross. `None` when it is more
+    /// than `limit`. Stops looking at the first place that is no further than `enough`.
+    pub fn gap(&self, positions: &[Vec3], other: &Bvh, other_positions: &[Vec3], enough: f32, limit: f32) -> Option<f32> {
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return None;
+        }
+        let between = |a: &Node, b: &Node| (a.min - b.max).max(b.min - a.max).max(Vec3::ZERO).length_squared();
+        let size = |n: &Node| (n.max - n.min).length_squared();
+        let mut best = limit * limit;
+        let mut found = false;
+        let mut stack = vec![(0u32, 0u32, between(&self.nodes[0], &other.nodes[0]))];
+        while let Some((i, j, distance)) = stack.pop() {
+            if distance > best || (found && distance == best) {
+                continue;
+            }
+            let (a, b) = (&self.nodes[i as usize], &other.nodes[j as usize]);
+            if a.count > 0 && b.count > 0 {
+                for s in &self.tris[a.a as usize..(a.a + a.count) as usize] {
+                    let s = s.map(|v| positions[v as usize]);
+                    for t in &other.tris[b.a as usize..(b.a + b.count) as usize] {
+                        let gap = triangle_gap(s, t.map(|v| other_positions[v as usize]));
+                        if gap <= best {
+                            (best, found) = (gap, true);
+                            if best <= enough * enough {
+                                return Some(best.sqrt());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Open the larger box, and look into the nearer half of it first.
+            let halves = if b.count > 0 || (a.count == 0 && size(a) >= size(b)) {
+                [(i + 1, j), (a.a, j)]
+            } else {
+                [(i, j + 1), (i, b.a)]
+            };
+            let mut next = halves.map(|(i, j)| (i, j, between(&self.nodes[i as usize], &other.nodes[j as usize])));
+            if next[0].2 < next[1].2 {
+                next.swap(0, 1);
+            }
+            stack.extend(next);
+        }
+        found.then(|| best.sqrt())
     }
 
     /// Whether a ray from `origin` along `direction` meets any triangle, from either side.
@@ -343,6 +442,66 @@ impl<'a> Winding<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbers between -1 and 1 that are the same on every run.
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+
+    fn triangle(seed: &mut u32, size: f32) -> [Vec3; 3] {
+        let mut point = |by: f32| Vec3::new(noise(seed), noise(seed), noise(seed)) * by;
+        let middle = point(1.0);
+        [middle + point(size), middle + point(size), middle + point(size)]
+    }
+
+    #[test]
+    fn triangle_distance_matches_a_dense_sampling() {
+        let steps = 40;
+        let samples = |[a, b, c]: [Vec3; 3]| {
+            let at = move |i: usize, j: usize| a + (b - a) * (i as f32 / steps as f32) + (c - a) * (j as f32 / steps as f32);
+            (0..=steps).flat_map(move |i| (0..=steps - i).map(move |j| at(i, j)))
+        };
+        let (mut seed, mut crossing) = (7, 0);
+        for _ in 0..400 {
+            let (s, t) = (triangle(&mut seed, 1.6), triangle(&mut seed, 1.6));
+            let gap = triangle_gap(s, t).sqrt();
+            // Closest place on `t` for points spread over `s`: never closer, and close to the best.
+            let to_t = |p: Vec3| {
+                let bary = closest_bary(p, t[0], t[1], t[2]);
+                p.distance(t[0] * bary[0] + t[1] * bary[1] + t[2] * bary[2])
+            };
+            let sampled = samples(s).map(to_t).fold(f32::INFINITY, f32::min);
+            let spacing = (s[1] - s[0]).length().max((s[2] - s[0]).length()) / steps as f32;
+            assert!(gap <= sampled + 1e-5 && sampled <= gap + spacing, "{gap} against {sampled}");
+            crossing += usize::from(gap == 0.0);
+        }
+        assert!((20..380).contains(&crossing), "both kinds are covered: {crossing}");
+    }
+
+    #[test]
+    fn surface_distance_matches_comparing_every_triangle() {
+        let mut seed = 99;
+        for apart in [0.0, 1.5, 4.0] {
+            let mut cloud = |shift: Vec3| {
+                let positions: Vec<Vec3> = (0..150).flat_map(|_| triangle(&mut seed, 0.15)).map(|p| p + shift).collect();
+                let tris: Vec<[u32; 3]> = (0..150).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+                (Bvh::new(&positions, &tris), positions)
+            };
+            let ((a, at), (b, bt)) = (cloud(Vec3::ZERO), cloud(Vec3::X * apart));
+            let all = |p: &[Vec3]| p.chunks(3).map(|t| [t[0], t[1], t[2]]).collect::<Vec<_>>();
+            let pairs = all(&at).into_iter().flat_map(|s| all(&bt).into_iter().map(move |t| triangle_gap(s, t)));
+            let exact = pairs.fold(f32::INFINITY, f32::min).sqrt();
+
+            let gap = |enough: f32, limit: f32| a.gap(&at, &b, &bt, enough, limit);
+            assert!((gap(0.0, f32::INFINITY).unwrap() - exact).abs() < 1e-6, "{apart}");
+            assert_eq!(b.gap(&bt, &a, &at, 0.0, f32::INFINITY), gap(0.0, f32::INFINITY), "the same from both sides");
+            assert!(gap(exact + 0.5, f32::INFINITY).unwrap() <= exact + 0.5);
+            if exact > 0.0 {
+                assert_eq!(gap(0.0, exact * 0.99), None, "nothing within the limit");
+            }
+        }
+    }
     use crate::mesh::Mesh;
 
     fn triangles(mesh: &Mesh) -> Vec<[u32; 3]> {

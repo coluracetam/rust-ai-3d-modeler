@@ -10,6 +10,7 @@ pub mod codec;
 #[cfg(test)]
 mod copy_tests;
 pub mod camera;
+mod floating;
 pub mod gizmo;
 mod groups;
 pub mod gltf;
