@@ -567,6 +567,8 @@ pub fn execute_ipc_command(
         }
     }));
     let crashed = answer.is_err();
+    // The files a batch gave to projects that had none, which go when it is taken back.
+    let created: Vec<String> = answer.iter().filter(|_| req.tool == "batch").flat_map(|r| created_files(&r.data)).collect();
     let mut response = answer.unwrap_or_else(|_| {
         IpcResponse::error(format!(
             "{} stopped because of an error in the app, and nothing was changed. Try it with other values",
@@ -586,6 +588,7 @@ pub fn execute_ipc_command(
         if !response.ok && (undone_on_error || crashed) {
             *scene = scene_before;
             *history = history_before;
+            created.iter().for_each(|path| crate::project::take_back_file(path));
             if let Some((cam, sh, wf, gr)) = view_before {
                 *camera = cam;
                 *shading = sh;
@@ -609,6 +612,12 @@ pub fn execute_ipc_command(
         ui_state.last_error = Some(response.message.clone());
     }
     response
+}
+
+/// The new project files among the results of a batch.
+fn created_files(batch: &Value) -> Vec<String> {
+    let results = batch["results"].as_array().into_iter().flatten().filter(|r| r["data"]["created"] == true);
+    results.filter_map(|r| r["data"]["path"].as_str().map(String::from)).collect()
 }
 
 /// Refuses a result that could be saved but not opened again. Parts whose geometry is still the
@@ -710,6 +719,7 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .or_else(|| scene.project_path.clone());
+            let created = path.is_none();
             let saved = match path {
                 None => crate::project::create_file(scene, camera),
                 Some(path) if path.trim().is_empty() => Err("Choose a project file path".into()),
@@ -732,7 +742,7 @@ fn dispatch(
                         let _ = crate::project::render_thumbnail(scene, camera, Path::new(&path));
                     }
                     ui_state.status_message = format!("Saved {path}");
-                    IpcResponse::success("Project saved", json!({"path":path}))
+                    IpcResponse::success("Project saved", json!({"path": path, "created": created}))
                 }
                 Err(e) => IpcResponse::error(e),
             }

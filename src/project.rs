@@ -589,6 +589,14 @@ pub fn create_file(scene: &mut Scene, camera: &OrbitCamera) -> Result<String, St
     Ok(path)
 }
 
+/// Moves a file that `create_file` made to the trash, when the batch that did it is undone.
+pub fn take_back_file(path: &str) {
+    let dir = projects_dir();
+    if let Some(info) = project_info(&dir, Path::new(path), true) {
+        let _ = delete_project(&dir, &info);
+    }
+}
+
 /// Saves the project being left so switching never loses work: to its own file, or, when it
 /// has content but was never saved, to a new file in the projects folder. Returns that file.
 pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail: bool) -> Result<Option<String>, String> {
@@ -660,6 +668,26 @@ mod tests {
         assert_eq!(first.project_path.as_deref(), path.to_str());
         assert!(!save(&mut first, json!({ "path": " " })).ok);
         assert_eq!(list_projects(&dir).len(), 2);
+
+        // A batch that is undone leaves no file behind, so the next try gets the plain name. A file the
+        // project already had stays.
+        let batch = |scene: &mut Scene, part: &str| {
+            let commands = json!({"commands": [{"tool": "save_project"}, {"tool": "set_material", "args": {"name": part, "roughness": 0.3}}]});
+            let request = IpcRequest { tool: "batch".into(), args: commands };
+            let (mut camera, mut history) = (OrbitCamera::default(), crate::history::UndoHistory::default());
+            let (ui, shading) = (&mut crate::ui::UiState::default(), &mut crate::renderer::ViewportShading::StudioLit);
+            execute_ipc_command(&request, scene, &mut camera, &mut history, ui, shading, &mut false, &mut true)
+        };
+        let mut harbour = castle();
+        harbour.project_name = "Harbour".into();
+        let path = dir.join("Harbour.spatial.json");
+        assert!(!batch(&mut harbour, "Nobody").ok);
+        assert!(harbour.project_path.is_none() && !path.exists());
+        assert_eq!((list_projects(&dir).len(), fs::read_dir(dir.join(".trash")).unwrap().count()), (2, 1));
+        assert!(batch(&mut harbour, "Gate").ok);
+        assert_eq!(harbour.project_path.as_deref(), path.to_str());
+        assert!(!batch(&mut harbour, "Nobody").ok);
+        assert!(path.exists() && harbour.project_path.as_deref() == path.to_str());
         fs::remove_dir_all(&dir).unwrap();
     }
 
