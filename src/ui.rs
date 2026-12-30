@@ -1,4 +1,5 @@
 use crate::camera::OrbitCamera;
+use crate::library_feedback::{LibraryPlace, tag};
 use crate::gizmo::GizmoState;
 use crate::history::UndoHistory;
 use crate::renderer::{Renderer3D, ViewportShading};
@@ -232,9 +233,9 @@ pub fn after_action(
             let text = if request.args["reply"].is_string() {
                 "Sent your reply to the agent".to_string()
             } else if request.args["status"] == "accepted" {
-                format!("Comment #{id:02} is done")
+                format!("Comment {} is done", tag(id))
             } else {
-                format!("Sent comment #{id:02} to the agent again")
+                format!("Sent comment {} to the agent again", tag(id))
             };
             state.toast = toast(&text);
         }
@@ -327,6 +328,28 @@ pub struct LibraryUi {
     /// The collection whose folders a single exported asset is written into.
     pub export_collection: Option<String>,
     pub export: ExportUi,
+    pub notes: LibraryNotes,
+}
+
+/// The feedback column of the full view.
+#[derive(Clone, Default)]
+pub struct LibraryNotes {
+    pub open: bool,
+    /// What a comment is being written about, and the text so far.
+    pub on: Option<LibraryPlace>,
+    pub text: String,
+    /// Put the cursor in the text.
+    pub focus: bool,
+    /// Finished comments are listed too.
+    pub show_done: bool,
+}
+
+impl LibraryNotes {
+    fn write(&mut self, place: LibraryPlace) {
+        self.open = true;
+        self.on = Some(place);
+        self.focus = true;
+    }
 }
 
 /// Stands for the assets that are in no collection, where a collection's name is expected.
@@ -1592,6 +1615,7 @@ pub fn draw_ui(
     _hover_world_pt: Option<Vec3>,
 ) {
     crate::viewport_input::begin_frame(ctx);
+    scene.library.sync();
     let comparing = scene.preview_revision.is_some();
     if !comparing {
         state.compare_split = None;
@@ -3225,7 +3249,7 @@ fn library_switch(state: &mut UiState, asset: &crate::library::AssetInfo, place:
 
 /// The collections and their folders in the library view's navigation. Assets can be dropped
 /// on them. Returns true when the library changed.
-fn library_collection_list(ui: &mut egui::Ui, state: &mut UiState, root: &std::path::Path) -> bool {
+fn library_collection_list(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState, root: &std::path::Path) -> bool {
     let collections = state.library.collections.clone();
     if nav_heading(ui, "Collections", icon::PLUS, "New collection") {
         state.library.new_collection = Some(String::new());
@@ -3255,7 +3279,21 @@ fn library_collection_list(ui: &mut egui::Ui, state: &mut UiState, root: &std::p
         let selected = state.library.collection.as_deref() == Some(place);
         let glyph = if depth == 0 { icon::STACK } else { icon::FOLDER_OPEN };
         let rect = row_rect(ui);
-        let (clicked, _) = folder_row(ui, indent, folded, selected, glyph, place_name(place), collection.assets, &[]);
+        // Folders hidden below it count too.
+        let hidden = folded == Some(true);
+        let notes = library_notes_on(scene, |p| match p {
+            LibraryPlace::Collection(path) if hidden => crate::library::is_within(path, place),
+            LibraryPlace::Collection(path) => path.to_lowercase() == place.to_lowercase(),
+            LibraryPlace::Asset(_) => false,
+        });
+        let tip = plural(notes, "open comment", "open comments");
+        let mark = [(icon::CHAT_CIRCLE_TEXT, tip.as_str(), ACCENT)];
+        let mark = if notes > 0 { &mark[..] } else { &[] };
+        let (clicked, marked) = folder_row(ui, indent, folded, selected, glyph, place_name(place), collection.assets, mark);
+        if marked.is_some() {
+            state.library.collection = Some(place.to_string());
+            state.library.notes.open = true;
+        }
         let on_caret = folded.is_some()
             && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| pos.x < rect.left() + indent + 22.0);
         if clicked && on_caret {
@@ -3291,6 +3329,7 @@ fn library_collection_list(ui: &mut egui::Ui, state: &mut UiState, root: &std::p
 /// true when the library changed.
 fn library_group_heading(
     ui: &mut egui::Ui,
+    scene: &Scene,
     state: &mut UiState,
     root: &std::path::Path,
     place: &str,
@@ -3332,7 +3371,10 @@ fn library_group_heading(
         }
         return changed;
     }
-    ui.horizontal(|ui| {
+    // Beside the feedback there is little room, so the buttons show only their icons there.
+    let brief = ui.available_width() < 720.0;
+    let label = |glyph: &str, text: &str| if brief { glyph.to_string() } else { icon_text(glyph, text) };
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(
             RichText::new(if is_folder { icon::FOLDER_OPEN } else { icon::STACK }).size(16.0).color(ACCENT),
@@ -3349,17 +3391,31 @@ fn library_group_heading(
             _ => _ = ui.label(small_muted(plural(count, "asset", "assets"))),
         }
         let add = ui
-            .button(icon_text(icon::PLUS, "Add assets"))
+            .button(label(icon::PLUS, "Add assets"))
             .on_hover_text(if is_folder { "Choose which assets are in this folder" } else { "Choose which assets are in this collection" });
         if add.clicked() {
             toggle_library_picker(ui, state, PickerFor::Collection(place.into()), add.rect);
         }
         if ui
-            .button(icon_text(icon::FOLDER_PLUS, "New folder"))
+            .button(label(icon::FOLDER_PLUS, "New folder"))
             .on_hover_text("Make a folder in here")
             .clicked()
         {
             state.library.new_subfolder = Some((place.to_string(), String::new()));
+        }
+        let here = |p: &LibraryPlace| matches!(p, LibraryPlace::Collection(path) if path.to_lowercase() == place.to_lowercase());
+        let mut comment = label(icon::CHAT_CIRCLE_TEXT, "Comment");
+        match library_notes_on(scene, here) {
+            0 => {}
+            n if brief => comment += &format!("  {n}"),
+            n => comment += &format!(" · {n}"),
+        }
+        if ui
+            .button(comment)
+            .on_hover_text(if is_folder { "Tell your agent what to change in this folder" } else { "Tell your agent what to change in this collection" })
+            .clicked()
+        {
+            state.library.notes.write(LibraryPlace::Collection(place.to_string()));
         }
         // Only for the chosen one, so a list of many stays calm.
         if state.library.collection.as_deref() != Some(place) {
@@ -3412,6 +3468,11 @@ fn library_group_heading(
         }
     }
     changed
+}
+
+/// How many unfinished comments are about a place in the library.
+fn library_notes_on(scene: &Scene, here: impl Fn(&LibraryPlace) -> bool) -> usize {
+    scene.library.comments.iter().filter(|c| !c.resolved && c.library.as_ref().is_some_and(&here)).count()
 }
 
 /// Opens the list for `of` below `anchor`, or closes it when it is the open one.
@@ -3613,8 +3674,24 @@ fn scene_library_tab(
                 };
                 let below = collections.iter().find(|p| p.name == collection).map_or(assets.len(), |p| p.assets);
                 let count = if searching { assets.len() } else { below };
-                let (clicked, _) =
-                    folder_row(ui, 16.0 * depth as f32, Some(folded), false, glyph, &name, count, &[]);
+                let here = |p: &LibraryPlace| matches!(p, LibraryPlace::Collection(path) if path.to_lowercase() == collection.to_lowercase());
+                let notes = library_notes_on(scene, here);
+                let tip = match notes {
+                    0 => "Tell your agent what to change here".to_string(),
+                    n => plural(n, "open comment", "open comments"),
+                };
+                let button = [(icon::CHAT_CIRCLE_TEXT, tip.as_str(), if notes > 0 { ACCENT } else { SUBTLE })];
+                let button = if collection == NO_COLLECTION { &[] } else { &button[..] };
+                let (clicked, comment) =
+                    folder_row(ui, 16.0 * depth as f32, Some(folded), false, glyph, &name, count, button);
+                if comment.is_some() {
+                    open_library(state);
+                    state.library.collection = Some(collection.to_string());
+                    state.library.notes.open = true;
+                    if notes == 0 {
+                        state.library.notes.write(LibraryPlace::Collection(collection.to_string()));
+                    }
+                }
                 if clicked && !state.library.collapsed.remove(collection) {
                     state.library.collapsed.insert(collection.to_string());
                 }
@@ -3705,8 +3782,10 @@ const LIBRARY_CARD: egui::Vec2 = egui::vec2(216.0, 244.0);
 /// One asset in the library view: a large preview with its name, counts and actions. It can be
 /// dragged from the collection or folder it is shown in, `place`, to another one.
 /// Returns true when the library changed.
+#[allow(clippy::too_many_arguments)]
 fn library_asset_card(
     ui: &mut egui::Ui,
+    scene: &Scene,
     state: &mut UiState,
     root: &std::path::Path,
     asset: &crate::library::AssetInfo,
@@ -3735,6 +3814,20 @@ fn library_asset_card(
     let inner = rect.shrink(8.0);
     let thumb = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), inner.width() * 0.75));
     paint_thumbnail(ui, state, asset, thumb, 40.0);
+    let reference = asset.reference();
+    let notes = library_notes_on(scene, |p| matches!(p, LibraryPlace::Asset(path) if path.to_lowercase() == reference.to_lowercase()));
+    if hovered || notes > 0 {
+        let button = egui::Rect::from_min_size(egui::pos2(thumb.right() - 32.0, thumb.top() + 4.0), egui::vec2(28.0, 28.0));
+        let comment = ui
+            .interact(button, card.id.with("comment"), egui::Sense::click())
+            .on_hover_text(if notes > 0 { plural(notes, "open comment", "open comments") } else { "Tell your agent what to change about this asset".into() });
+        ui.painter().rect_filled(button, 7, PANEL.gamma_multiply(if comment.hovered() { 1.0 } else { 0.85 }));
+        let color = if notes > 0 || comment.hovered() { ACCENT } else { TEXT };
+        ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, icon::CHAT_CIRCLE_TEXT, FontId::proportional(17.0), color);
+        if comment.clicked() {
+            state.library.notes.write(LibraryPlace::Asset(reference));
+        }
+    }
     let p = ui.painter().with_clip_rect(inner);
     p.text(
         egui::pos2(inner.left() + 2.0, thumb.bottom() + 16.0),
@@ -3837,8 +3930,10 @@ fn draw_toast(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState, undo_
     let Some(toast) = state.toast.clone() else {
         return;
     };
-    if toast.shown.elapsed().as_secs_f32() > SECONDS || state.modal_open() {
-        if !state.modal_open() {
+    // A comment can be deleted in the library view, so there it has to come back too.
+    let hidden = state.modal_open() && !(state.library.open && toast.deleted.is_some());
+    if toast.shown.elapsed().as_secs_f32() > SECONDS || hidden {
+        if !hidden {
             state.toast = None;
         }
         return;
@@ -3856,8 +3951,12 @@ fn draw_toast(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState, undo_
                     ui.label(RichText::new(&toast.text).color(TEXT));
                     if let Some(c) = &toast.deleted {
                         if ui.button(icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Undo")).clicked() {
-                            let at = scene.comments.partition_point(|x| x.id < c.id);
-                            scene.comments.insert(at, (**c).clone());
+                            if c.library.is_some() {
+                                state.last_error = scene.library.restore((**c).clone()).err();
+                            } else {
+                                let at = scene.comments.partition_point(|x| x.id < c.id);
+                                scene.comments.insert(at, (**c).clone());
+                            }
                             state.scene_dirty_for_disk = true;
                             state.show_thread(scene, c.id);
                             state.toast = None;
@@ -4187,7 +4286,7 @@ fn project_card(
 /// The full-window library: collections and their folders on the left, a grid of asset previews on the right.
 fn draw_library_view(
     ctx: &egui::Context,
-    scene: &Scene,
+    scene: &mut Scene,
     camera: &OrbitCamera,
     state: &mut UiState,
     comparing: bool,
@@ -4202,8 +4301,6 @@ fn draw_library_view(
     let total: usize = sections.iter().flat_map(|s| &s.subsections).map(|s| s.assets.len()).sum();
     let insert_at = library_insert_point(scene, camera);
     let screen = ctx.screen_rect();
-    // Escape first closes whatever is open inside the view.
-    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut close = false;
     let mut rescan = false;
 
@@ -4259,6 +4356,15 @@ fn draw_library_view(
                     state.library.save_open = false;
                     library_open_export(state, &root, None);
                 }
+                let open = library_notes_on(scene, |_| true);
+                let mut label = if screen.width() < 1240.0 { icon::CHATS_CIRCLE.to_string() } else { icon_text(icon::CHATS_CIRCLE, "Feedback") };
+                if open > 0 {
+                    label += &format!("  {open}");
+                }
+                let shown = state.library.notes.open;
+                if ui.selectable_label(shown, label).on_hover_text("Your comments on collections, folders and assets").clicked() {
+                    state.library.notes.open = !shown;
+                }
                 ui.allocate_ui_with_layout(egui::vec2(280.0, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     search_field(ui, &mut state.library.search, "Search assets…");
                 });
@@ -4271,7 +4377,20 @@ fn draw_library_view(
                 egui::Stroke::new(1.0_f32, BORDER),
             );
             let nav_rect = egui::Rect::from_min_max(body.min, egui::pos2(body.left() + 230.0, body.bottom()));
-            let grid_rect = egui::Rect::from_min_max(egui::pos2(nav_rect.right() + 18.0, body.top()), body.max);
+            let mut grid_rect = egui::Rect::from_min_max(egui::pos2(nav_rect.right() + 18.0, body.top()), body.max);
+            if state.library.notes.open {
+                let notes_rect = egui::Rect::from_min_max(egui::pos2(body.right() - 312.0, body.top()), body.max);
+                grid_rect.max.x = notes_rect.left() - 18.0;
+                let line = notes_rect.left() - 9.0;
+                ui.painter().line_segment(
+                    [egui::pos2(line, body.top() - 8.0), egui::pos2(line, panel.bottom())],
+                    egui::Stroke::new(1.0_f32, BORDER),
+                );
+                let mut notes = ui.new_child(
+                    egui::UiBuilder::new().max_rect(notes_rect).layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                feedback::library_column(&mut notes, scene, state);
+            }
             ui.painter().line_segment(
                 [
                     egui::pos2(nav_rect.right() + 9.0, body.top() - 8.0),
@@ -4303,7 +4422,7 @@ fn draw_library_view(
                         state.library.collection = None;
                     }
                     ui.add_space(8.0);
-                    rescan |= library_collection_list(ui, state, &root);
+                    rescan |= library_collection_list(ui, scene, state, &root);
                     ui.add_space(12.0);
                     let path = root.to_string_lossy();
                     truncated(ui, small_muted(format!("Stored in {path}")), &path);
@@ -4344,7 +4463,7 @@ fn draw_library_view(
                             continue;
                         }
                         let top = ui.cursor().min;
-                        rescan |= library_group_heading(ui, state, &root, collection, assets.len());
+                        rescan |= library_group_heading(ui, scene, state, &root, collection, assets.len());
                         if assets.is_empty() {
                             if !has_folders(&collections, collection) {
                                 ui.label(small_muted("No assets here yet. Drag some here, or use Add assets."));
@@ -4355,7 +4474,7 @@ fn draw_library_view(
                             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                             for asset in assets {
                                 shown += 1;
-                                rescan |= library_asset_card(ui, state, &root, asset, collection, insert_at, comparing);
+                                rescan |= library_asset_card(ui, scene, state, &root, asset, collection, insert_at, comparing);
                             }
                         });
                         // The whole group takes what is dropped on it.
@@ -4384,6 +4503,8 @@ fn draw_library_view(
                     }
                 });
         });
+    // Escape first closes whatever is open inside the view. An editor has taken it by now.
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     rescan |= library_picker(ctx, state, &root);
     if let Some(drag) = egui::DragAndDrop::payload::<AssetDrag>(ctx)
         && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
@@ -4413,6 +4534,7 @@ fn draw_library_view(
         } else if state.library.save_open {
             state.library.save_open = false;
         } else if state.library.export_scope.take().is_some() {
+        } else if state.library.notes.on.take().is_some() {
         } else {
             close = true;
         }
@@ -4525,11 +4647,12 @@ fn draw_review_panel(
         .show(ctx, |ui| {
             state.feedback.hovered = None;
             // "2m ago" has to count on while nothing else happens.
-            if !scene.comments.is_empty() {
+            let count = scene.every_comment().count();
+            if count > 0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs(60));
             }
             let to_review = scene.revisions.iter().any(|r| r.status == RevisionStatus::ReadyForReview);
-            let show_new = !comparing && !scene.comments.is_empty()
+            let show_new = !comparing && count > 0
                 && (state.review_tab != 0 || !state.feedback.composing);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::CHATS_CIRCLE).size(21.0).color(ACCENT));
@@ -4549,7 +4672,7 @@ fn draw_review_panel(
             });
             let revision_label = format!("Revisions   {}{}", scene.revisions.len(), if to_review { "  ●" } else { "" });
             panel_tabs(ui, &mut state.review_tab, &[
-                (icon_text(icon::CHAT_TEXT, &format!("Comments   {}{}", scene.comments.len(), if feedback::latest_reply(scene).is_some() { "  ●" } else { "" })), "Feedback anchored in 3D"),
+                (icon_text(icon::CHAT_TEXT, &format!("Comments   {count}{}", if feedback::latest_reply(scene).is_some() { "  ●" } else { "" })), "Feedback anchored in 3D"),
                 (icon_text(icon::GIT_DIFF, &revision_label), "Compare agent changes before accepting"),
             ]);
             ui.add_space(4.0);
@@ -4591,7 +4714,7 @@ fn draw_review_panel(
 fn comment_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
     ui.horizontal(|ui| {
         ui.label(semibold(icon_text(icon::NOTE_PENCIL, "New comment"), 16.0));
-        if !scene.comments.is_empty() {
+        if scene.every_comment().next().is_some() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if quiet_button(ui, &icon_text(icon::ARROW_LEFT, "Comments"), "Return to comments and keep your text here") {
                     state.feedback.composing = false;
@@ -7046,7 +7169,7 @@ mod library_view_tests {
                 events,
                 ..Default::default()
             };
-            let output = ctx.run(input, |ctx| draw_library_view(ctx, &scene, &camera, state, false));
+            let output = ctx.run(input, |ctx| draw_library_view(ctx, &mut scene.clone(), &camera, state, false));
             output
                 .shapes
                 .iter()
@@ -7237,7 +7360,7 @@ mod library_view_tests {
                 egui::SidePanel::left("scene_panel").show(ctx, |ui| {
                     scene_library_tab(ui, scene, &camera, state, false);
                 });
-                draw_library_view(ctx, scene, &camera, state, false);
+                draw_library_view(ctx, &mut scene.clone(), &camera, state, false);
             });
         };
 

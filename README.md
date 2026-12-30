@@ -184,6 +184,12 @@ Choose a collection or folder, then use the pencil or the bin beside its name. A
 
 ![Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the collection Living room and finding its assets under Not in a collection](docs/images/guide/library-tidy.gif)
 
+### Tell your agent what to change
+
+**Comment** beside a collection or folder, or the speech bubble on a card, starts a comment on it. Drafts, sending, replies and **Mark done** work as they do for a scene. The comments stay with the library, so they are there in every project, and they are numbered `L01`, `L02` and so on.
+
+![The library with the feedback column on the right: the agent has asked a question about a lamp and finished a comment on the folder Furniture](docs/images/guide/library-feedback.png)
+
 ### Export to Godot or Blender
 
 Choose a collection and click **Export**. Each asset becomes its own `.glb` in the collection's own folders, such as `castle_game/props/lighting/torch.glb`.
@@ -372,7 +378,7 @@ Includes a pre-packaged Antigravity plugin in [`.agents/plugins/rust-modeler-mcp
 | `get_scene_info` | Inspect all objects, transforms, materials, vertex/face counts, `unresolved_comments`, and `active_selection` | *(none)* |
 | `wait_for_feedback` | Block until the user sends comments, replies, or decides about a revision, then return the open comments and `feedback_batch` | `since_batch?: int`, `timeout_seconds?: float` |
 | `report_progress` | Tell the user in a few plain words what you are doing now. Changes nothing in the scene | `text: string`, `comment_id?: int`, `step?: int`, `steps?: int` |
-| `get_comments` | List sent spatial & general comments, including `targets` (multi-part selections), 3D anchors, face indices and `attachments` (reference image paths) | `include_resolved?: bool`, `include_drafts?: bool` |
+| `get_comments` | List sent spatial & general comments, including `targets` (multi-part selections), 3D anchors, face indices and `attachments` (reference image paths), and the comments on the asset library, with `library` naming the collection, folder or asset | `include_resolved?: bool`, `include_drafts?: bool` |
 | `send_comments` | Send all draft comments as one batch (the GUI's Send to agent) | *(none)* |
 | `clear_selection` | Clear face selections, the selected part and the focused comment (do this before review screenshots) | *(none)* |
 | `request_changes` | Revert a ready revision and reopen its comments with the user's notes | `revision_id: int`, `notes?: string` |

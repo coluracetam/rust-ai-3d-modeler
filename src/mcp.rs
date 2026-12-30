@@ -542,7 +542,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_comments",
-            "description": "Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces.",
+            "description": "Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces. A comment with `library` is about a collection, folder or asset of the asset library instead, and library_note says how to answer it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -656,7 +656,7 @@ fn tool_definitions() -> Value {
                     "description": { "type": "string", "description": "Optional note shown in the library." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional search tags." },
                     "collection": { "type": "string", "description": "Put the asset in this collection, or in a folder of it: 'Castle game/Props'. Created if missing." },
-                    "overwrite": { "type": "boolean", "description": "Replace an asset with the same name (default false)." },
+                    "overwrite": { "type": "boolean", "description": "Replace an asset with the same name (default false). It stays in its collections, and keeps its description and tags unless you give new ones." },
                     "thumbnail": { "type": "boolean", "description": "Render a thumbnail (default true)." }
                 },
                 "required": ["name"]

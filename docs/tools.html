@@ -159,7 +159,7 @@
 <tr><td><code>timeout_seconds</code></td><td>number</td><td>Maximum wait, at most 3600. Leave it out: the default is what your program allows.</td></tr>
 </tbody></table></div>
 <h3 id="get_comments"><code>get_comments</code></h3>
-<p>Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces.</p>
+<p>Retrieve spatial comments left by the user on specific sections of the 3D model, including target object_id, 3D world/local anchor coordinates, surface normal, local bounding box, and selected face indices. A region of more than 256 faces comes with selected_faces_count instead of the list: select_comment_region selects it, and query_geometry then lists the faces. A comment with <code>library</code> is about a collection, folder or asset of the asset library instead, and library_note says how to answer it.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -903,7 +903,7 @@
 <tr><td><code>group</code></td><td>text</td><td>Save every part named 'Group/…', e.g. 'Chair'.</td></tr>
 <tr><td><code>names</code></td><td>list of texts</td><td>Parts to save, by name.</td></tr>
 <tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Parts to save, by id.</td></tr>
-<tr><td><code>overwrite</code></td><td>true or false</td><td>Replace an asset with the same name (default false).</td></tr>
+<tr><td><code>overwrite</code></td><td>true or false</td><td>Replace an asset with the same name (default false). It stays in its collections, and keeps its description and tags unless you give new ones.</td></tr>
 <tr><td><code>section</code></td><td>text</td><td>Where the files go on disk, e.g. 'Furniture' (default: the collection's name, or 'General'). Best left out: the user sees collections, not sections.</td></tr>
 <tr><td><code>subsection</code></td><td>text</td><td>Subsection inside the section, e.g. 'Chairs' (default 'General'). Created if missing.</td></tr>
 <tr><td><code>tags</code></td><td>list of texts</td><td>Optional search tags.</td></tr>

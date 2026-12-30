@@ -1,5 +1,6 @@
-//! Feedback navigation and thread cards. Only saved comments belong to the scene.
+//! Feedback navigation and thread cards. Only saved comments belong to the scene, or to the library.
 use super::*;
+use crate::library_feedback::{LibraryPlace, is_library, tag};
 use serde_json::json;
 
 /// Where a comment stands, as the user at the window sees it.
@@ -53,7 +54,7 @@ pub(super) fn ready_revision(scene: &Scene) -> Option<&crate::review::Revision> 
 
 /// The thread in which the agent wrote last and waits for the user.
 pub(super) fn latest_reply(scene: &Scene) -> Option<&SpatialComment> {
-    scene.comments.iter().filter(|c| Stage::of(c) == Stage::Replied).max_by_key(|c| (c.last_word_at(), c.id))
+    scene.every_comment().filter(|c| Stage::of(c) == Stage::Replied).max_by_key(|c| (c.last_word_at(), c.id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -123,7 +124,7 @@ impl UiState {
         self.review_tab = 0;
         let f = &mut self.feedback;
         f.composing = false;
-        let target = scene.comments.iter().find(|c| c.id == id);
+        let target = scene.comment(id);
         if !target.is_some_and(|c| f.filter.matches(c)) {
             f.filter = match target {
                 Some(c) if !c.resolved => Filter::Active,
@@ -136,12 +137,29 @@ impl UiState {
         f.scroll_to = Some(id);
         f.expanded.insert(id);
     }
+
+    /// Opens the library at what a comment is about, with the comment beside it.
+    fn show_in_library(&mut self, id: u64, place: &LibraryPlace) {
+        open_library(self);
+        self.library.collection = match place {
+            LibraryPlace::Collection(path) => Some(path.clone()),
+            LibraryPlace::Asset(_) => {
+                let sections = crate::library::list(&crate::library::root());
+                let asset = place.asset(sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets));
+                asset.and_then(|a| a.collections.first().cloned())
+            }
+        };
+        self.library.search.clear();
+        self.library.notes.open = true;
+        self.feedback.scroll_to = Some(id);
+        self.feedback.expanded.insert(id);
+    }
 }
 
 fn matches_search(c: &SpatialComment, query: &str) -> bool {
     let contains = |s: &str| s.to_lowercase().contains(query);
     query.is_empty()
-        || contains(&format!("#{:02}", c.id))
+        || contains(&tag(c.id).to_lowercase())
         || contains(&format!("#{}", c.id))
         || contains(&c.comment)
         || contains(&c.object_name)
@@ -212,7 +230,11 @@ pub(super) fn post_comment(scene: &mut Scene, state: &mut UiState, scene_wide: b
 }
 
 pub(super) fn send_all(scene: &mut Scene, state: &mut UiState) {
-    let n = scene.send_drafts();
+    let on_library = scene.library.send(None).unwrap_or_else(|e| {
+        state.last_error = Some(e);
+        0
+    });
+    let n = on_library + scene.send_drafts();
     if n == 0 {
         return;
     }
@@ -232,7 +254,7 @@ fn draft_bar(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, count: u
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if let Some((id, _)) = state.feedback.edit {
-                    ui.label(small_muted(format!("Editing draft #{id:02}")));
+                    ui.label(small_muted(format!("Editing draft {}", tag(id))));
                     if ui.link("Return to edit").clicked() {
                         state.show_thread(scene, id);
                         state.feedback.focus_input = Some(id);
@@ -292,7 +314,7 @@ fn filters(ui: &mut egui::Ui, scene: &Scene, f: &mut Feedback) -> HashSet<u64> {
             }
         });
     });
-    let count = |name: &str, filter: Filter| match scene.comments.iter().filter(|c| filter.matches(c)).count() {
+    let count = |name: &str, filter: Filter| match scene.every_comment().filter(|c| filter.matches(c)).count() {
         0 => name.to_string(),
         n => format!("{name} {n}"),
     };
@@ -337,7 +359,8 @@ pub(super) fn comments_tab(
     state: &mut UiState,
     comparing: bool,
 ) {
-    if !comparing && (state.feedback.composing || scene.comments.is_empty()) {
+    let none = scene.every_comment().next().is_none();
+    if !comparing && (state.feedback.composing || none) {
         egui::ScrollArea::vertical()
             .id_salt("composer")
             .auto_shrink([false, false])
@@ -350,17 +373,14 @@ pub(super) fn comments_tab(
         ));
     } else {
         if state.feedback.edit.as_ref().is_some_and(|(id, _)| {
-            !scene
-                .comments
-                .iter()
-                .any(|c| c.id == *id && c.draft && !c.resolved)
+            !scene.comment(*id).is_some_and(|c| c.draft && !c.resolved)
         }) {
             state.feedback.edit = None;
         }
         if state
             .feedback
             .reply_to
-            .is_some_and(|id| !scene.comments.iter().any(|c| c.id == id))
+            .is_some_and(|id| scene.comment(id).is_none())
         {
             state.feedback.reply_to = None;
         }
@@ -378,63 +398,32 @@ pub(super) fn comments_tab(
     let query = f.search.trim().to_lowercase();
     let filter = f.filter;
     let selected_only = f.selected_only || f.part.is_some();
-    let scroll = f.scroll_to.take();
-    let mut save_edit = None;
-    let mut send = None;
-    let mut clicked = None;
-    let multiple_drafts = scene.draft_count() > 1;
-    let revision = scene.revisions.iter().rev().find(|r| r.status.is_pending());
+    // The library shows its own comments while it is open, and an editor can only be in one place.
+    let library_open = state.library.open;
+    let mut picked = Picked::default();
+    let list = List {
+        scene,
+        comparing,
+        searching: !query.is_empty(),
+        multiple_drafts: scene.draft_count() > 1,
+        scroll: if library_open { None } else { state.feedback.scroll_to.take() },
+    };
     egui::ScrollArea::vertical()
         .id_salt("feedback_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let mut list: Vec<&SpatialComment> = scene
-                .comments
-                .iter()
+            let comments: Vec<&SpatialComment> = scene
+                .every_comment()
                 .rev()
+                .filter(|c| !library_open || c.library.is_none())
                 .filter(|c| filter.matches(c) && (!selected_only || on_parts(c, &parts)) && matches_search(c, &query))
                 .collect();
-            let shown = list.len();
+            let shown = comments.len();
             if filter == Filter::Active {
-                list.sort_by_key(|c| std::cmp::Reverse((Stage::of(c) == Stage::Working, c.last_word_at(), c.id)));
-            }
-            let card = |ui: &mut egui::Ui, state: &mut UiState, c: &SpatialComment| {
-                let linked = revision.filter(|r| r.answers(c.id));
-                let list = List { scene, comparing, searching: !query.is_empty(), multiple_drafts };
-                let response = list.thread_card(ui, state, c, linked, &mut send, &mut save_edit);
-                if response.contains_pointer() {
-                    state.feedback.hovered = Some(c.id);
-                }
-                if response.clicked() {
-                    clicked = Some(c.id);
-                }
-                if scroll == Some(c.id) {
-                    response.scroll_to_me(Some(egui::Align::TOP));
-                }
-                ui.add_space(3.0);
-            };
-            let mut card = card;
-            if filter == Filter::Active {
-                for (title, stages) in GROUPS {
-                    let group: Vec<_> = list.iter().filter(|c| stages.contains(&Stage::of(c))).collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(semibold(title, 13.0).color(TEXT));
-                        ui.label(semibold(group.len().to_string(), 13.0).color(SUBTLE));
-                    });
-                    if stages.contains(&Stage::Sent) {
-                        agent::delivery(ui, scene, state);
-                    }
-                    for c in group {
-                        card(ui, state, c);
-                    }
-                    ui.add_space(8.0);
-                }
+                list.groups(ui, state, comments, &mut picked);
             } else {
-                for c in list {
-                    card(ui, state, c);
+                for c in comments {
+                    list.card(ui, state, c, &mut picked);
                 }
             }
             if shown == 0 {
@@ -459,7 +448,7 @@ pub(super) fn comments_tab(
                         },
                         15.0,
                     ));
-                    if !scene.comments.is_empty() && ui.link("Show all comments").clicked() {
+                    if !none && ui.link("Show all comments").clicked() {
                         state.feedback.filter = Filter::All;
                         state.feedback.search.clear();
                         state.feedback.selected_only = false;
@@ -468,42 +457,210 @@ pub(super) fn comments_tab(
                 });
             }
         });
-    if let Some(id) = clicked {
-        // Open or fold the thread, and light up its pin. The selection stays as it is.
-        scene.active_comment_id = Some(id);
-        let open = &mut state.feedback.expanded;
-        if !open.remove(&id) {
-            open.insert(id);
-        }
-    }
-    if let Some(id) = send {
-        if scene.send_draft(id) {
-            state.scene_dirty_for_disk = true;
-            state.status_message = format!("Sent comment #{id:02} to the agent");
-            if state.feedback.filter == Filter::Drafts && scene.draft_count() == 0 {
-                state.feedback.filter = Filter::Active;
+    picked.apply(scene, state, &query);
+}
+
+/// What the user pressed on the cards.
+#[derive(Default)]
+struct Picked {
+    clicked: Option<u64>,
+    send: Option<u64>,
+    save_edit: Option<u64>,
+}
+
+impl Picked {
+    fn apply(self, scene: &mut Scene, state: &mut UiState, query: &str) {
+        if let Some(id) = self.clicked {
+            // Open or fold the thread, and light up its pin. The selection stays as it is.
+            scene.active_comment_id = Some(id);
+            let open = &mut state.feedback.expanded;
+            if !open.remove(&id) {
+                open.insert(id);
             }
-            if state.feedback.filter != Filter::Drafts {
-                state.feedback.scroll_to = Some(id);
+        }
+        if let Some(id) = self.send {
+            let sent = if is_library(id) { scene.library.send(Some(id)).map(|n| n == 1) } else { Ok(scene.send_draft(id)) };
+            match sent {
+                Ok(true) => {
+                    state.scene_dirty_for_disk = true;
+                    state.status_message = format!("Sent comment {} to the agent", tag(id));
+                    if state.feedback.filter == Filter::Drafts && scene.draft_count() == 0 {
+                        state.feedback.filter = Filter::Active;
+                    }
+                    if state.feedback.filter != Filter::Drafts {
+                        state.feedback.scroll_to = Some(id);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => state.last_error = Some(e),
             }
         }
-    }
-    if let Some(id) = save_edit {
-        if let Some((_, text)) = state.feedback.edit.take() {
-            if let Some(c) = scene
-                .comments
-                .iter_mut()
-                .find(|c| c.id == id && c.draft && !c.resolved)
-            {
-                c.comment = text.trim().to_owned();
-                if !query.is_empty() && !matches_search(c, &query) {
+        if let Some(id) = self.save_edit
+            && let Some((_, text)) = state.feedback.edit.take()
+        {
+            let text = text.trim();
+            if is_library(id) {
+                if let Err(e) = scene.library.reword(id, text) {
+                    state.last_error = Some(e);
+                    return;
+                }
+            } else if let Some(c) = scene.comments.iter_mut().find(|c| c.id == id && c.draft && !c.resolved) {
+                c.comment = text.to_owned();
+            }
+            if let Some(c) = scene.comment(id) {
+                if !query.is_empty() && !matches_search(c, query) {
                     state.feedback.search.clear();
                 }
                 state.scene_dirty_for_disk = true;
-                state.status_message = format!("Updated draft #{id:02}");
+                state.status_message = format!("Updated draft {}", tag(id));
                 state.feedback.scroll_to = Some(id);
             }
         }
+    }
+}
+
+/// Whether a comment is about something the library view shows with `chosen` picked on the left.
+fn on_shown(c: &SpatialComment, chosen: Option<&str>, library: &LibraryUi) -> bool {
+    let (Some(place), Some(chosen)) = (&c.library, chosen) else {
+        return c.library.is_some();
+    };
+    match place {
+        LibraryPlace::Collection(path) => chosen != NO_COLLECTION && crate::library::is_within(path, chosen),
+        LibraryPlace::Asset(_) => {
+            let asset = place.asset(library.sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets));
+            asset.is_some_and(|a| if chosen == NO_COLLECTION { a.collections.is_empty() } else { a.in_collection(chosen) })
+        }
+    }
+}
+
+/// Feedback on the library, beside its assets: the comment being written and the threads about what
+/// is shown there.
+pub(super) fn library_column(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::CHATS_CIRCLE).size(18.0).color(ACCENT));
+        ui.label(semibold("Feedback", 16.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, icon::SIDEBAR_SIMPLE, "Hide feedback", false, true).clicked() {
+                state.library.notes.open = false;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    agent::card_now(ui, scene, state);
+    library_composer(ui, scene, state);
+    let drafts = scene.library.drafts();
+    if drafts > 0 && state.feedback.edit.is_none() {
+        ui.horizontal(|ui| {
+            let label = icon_text(icon::PENCIL_LINE, &plural(drafts, "unsent draft", "unsent drafts"));
+            ui.label(semibold(label, 13.5).color(WARN));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let verb = if drafts > 1 { "Send all" } else { "Send to agent" };
+                if primary(ui, &icon_text(icon::PAPER_PLANE_TILT, verb), true) {
+                    match scene.library.send(None) {
+                        Ok(n) => state.status_message = format!("Sent {} to the agent", plural(n, "comment", "comments")),
+                        Err(e) => state.last_error = Some(e),
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(problem) = &scene.library.problem {
+        ui.add(egui::Label::new(RichText::new(problem).small().color(WARN)).wrap());
+    }
+
+    let mut picked = Picked::default();
+    let list = List {
+        scene,
+        comparing: false,
+        searching: false,
+        multiple_drafts: drafts > 1,
+        scroll: state.feedback.scroll_to.take(),
+    };
+    egui::ScrollArea::vertical().id_salt("library_feedback").auto_shrink([false, false]).show(ui, |ui| {
+        let chosen = state.library.collection.clone();
+        let comments = scene.library.comments.iter().rev().filter(|c| on_shown(c, chosen.as_deref(), &state.library));
+        let (done, open): (Vec<_>, Vec<_>) = comments.partition(|c| c.resolved);
+        if open.is_empty() && state.library.notes.on.is_none() {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(small_muted(if done.is_empty() { "No feedback here yet." } else { "All caught up." })).wrap());
+        }
+        list.groups(ui, state, open, &mut picked);
+        if !done.is_empty() {
+            let show = &mut state.library.notes.show_done;
+            let label = if *show { "Hide what is done".into() } else { format!("Show {} done", done.len()) };
+            if ui.link(RichText::new(label).small()).clicked() {
+                *show = !*show;
+            }
+            if *show {
+                for c in done {
+                    list.card(ui, state, c, &mut picked);
+                }
+            }
+        }
+        let elsewhere = scene.library.comments.iter().filter(|c| !c.resolved && !on_shown(c, chosen.as_deref(), &state.library)).count();
+        if elsewhere > 0 && ui.link(RichText::new(format!("{elsewhere} more in the rest of the library")).small()).clicked() {
+            state.library.collection = None;
+        }
+    });
+    picked.apply(scene, state, "");
+}
+
+/// The comment being written about a place in the library, or how to begin one.
+fn library_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
+    let Some(place) = state.library.notes.on.clone() else {
+        match state.library.collection.clone().filter(|chosen| chosen != NO_COLLECTION) {
+            Some(chosen) => {
+                let label = icon_text(icon::CHAT_CIRCLE_TEXT, &format!("Comment on “{}”", place_name(&chosen)));
+                if primary(ui, &label, true) {
+                    state.library.notes.write(LibraryPlace::Collection(chosen));
+                }
+            }
+            None => {
+                let how = "Press the comment button of a collection, a folder or an asset to tell your agent what to change there.";
+                ui.add(egui::Label::new(small_muted(how)).wrap());
+            }
+        }
+        ui.add_space(6.0);
+        return;
+    };
+    card().inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let title = icon_text(place_icon(&place), &place.label());
+        truncated(ui, semibold(title, 14.0).color(ACCENT), &place.label());
+        let focus = std::mem::take(&mut state.library.notes.focus);
+        let verb = if state.auto_send { "Send comment" } else { "Save draft" };
+        let edited = inline_editor(ui, &mut state.library.notes.text, focus, "What should change here?", verb);
+        toggle(ui, &mut state.auto_send, "Send immediately")
+            .on_hover_text("Send just this comment when you post it. Other drafts stay unsent.");
+        match edited {
+            Edited::No => {}
+            // The text stays for the next time.
+            Edited::Close => state.library.notes.on = None,
+            Edited::Cancel => {
+                state.library.notes.on = None;
+                state.library.notes.text.clear();
+            }
+            Edited::Submit => match scene.library.add(place, state.library.notes.text.trim(), state.auto_send) {
+                Ok(id) => {
+                    let what = if state.auto_send { "Sent comment" } else { "Saved draft" };
+                    state.status_message = format!("{what} {}", tag(id));
+                    state.library.notes.on = None;
+                    state.library.notes.text.clear();
+                    state.feedback.scroll_to = Some(id);
+                }
+                Err(e) => state.last_error = Some(e),
+            },
+        }
+    });
+    ui.add_space(6.0);
+}
+
+pub(super) fn place_icon(place: &LibraryPlace) -> &'static str {
+    match place {
+        LibraryPlace::Collection(path) if path.contains('/') => icon::FOLDER_OPEN,
+        LibraryPlace::Collection(_) => icon::STACK,
+        LibraryPlace::Asset(_) => icon::CUBE,
     }
 }
 
@@ -551,9 +708,49 @@ struct List<'a> {
     comparing: bool,
     searching: bool,
     multiple_drafts: bool,
+    /// The comment to bring into view.
+    scroll: Option<u64>,
 }
 
 impl List<'_> {
+    /// The unfinished comments by whose move it is.
+    fn groups(&self, ui: &mut egui::Ui, state: &mut UiState, mut comments: Vec<&SpatialComment>, picked: &mut Picked) {
+        comments.sort_by_key(|c| std::cmp::Reverse((Stage::of(c) == Stage::Working, c.last_word_at(), c.id)));
+        for (title, stages) in GROUPS {
+            let group: Vec<_> = comments.iter().filter(|c| stages.contains(&Stage::of(c))).collect();
+            if group.is_empty() {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.label(semibold(title, 13.0).color(TEXT));
+                ui.label(semibold(group.len().to_string(), 13.0).color(SUBTLE));
+            });
+            if stages.contains(&Stage::Sent) {
+                agent::delivery(ui, self.scene, state);
+            }
+            for c in group {
+                self.card(ui, state, c, picked);
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    fn card(&self, ui: &mut egui::Ui, state: &mut UiState, c: &SpatialComment, picked: &mut Picked) {
+        let revision = self.scene.revisions.iter().rev().find(|r| r.status.is_pending());
+        let linked = revision.filter(|r| r.answers(c.id));
+        let response = self.thread_card(ui, state, c, linked, &mut picked.send, &mut picked.save_edit);
+        if response.contains_pointer() {
+            state.feedback.hovered = Some(c.id);
+        }
+        if response.clicked() {
+            picked.clicked = Some(c.id);
+        }
+        if self.scroll == Some(c.id) {
+            response.scroll_to_me(Some(egui::Align::TOP));
+        }
+        ui.add_space(3.0);
+    }
+
     fn thread_card(
         &self,
         ui: &mut egui::Ui,
@@ -563,7 +760,7 @@ impl List<'_> {
         send: &mut Option<u64>,
         save_edit: &mut Option<u64>,
     ) -> egui::Response {
-        let Self { scene, comparing, searching, multiple_drafts } = *self;
+        let Self { scene, comparing, searching, multiple_drafts, .. } = *self;
         let active = scene.active_comment_id == Some(c.id);
         let stale = scene.comment_needs_reattachment(c);
         let open = searching || state.feedback.expanded.contains(&c.id);
@@ -650,6 +847,14 @@ fn thread_actions(
         {
             state.focus_comment = Some(c.id);
         }
+        if let Some(place) = c.library.as_ref().filter(|_| !state.library.open)
+            && ui
+                .button(icon_text(icon::BOOKS, "Show in library"))
+                .on_hover_text("Open the library at what this comment is about")
+                .clicked()
+        {
+            state.show_in_library(c.id, place);
+        }
         if c.draft && !c.resolved {
             if tool_button(
                 ui,
@@ -679,20 +884,24 @@ fn thread_actions(
             {
                 state.start_review(r.id);
             }
-        } else if ui
-            .button(if c.resolved {
-                icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Reopen")
+        } else {
+            let (label, tip) = if c.resolved {
+                (icon_text(icon::ARROW_COUNTER_CLOCKWISE, "Reopen"), "Send this comment to the agent again")
             } else {
-                icon_text(icon::CHECK, "Mark done")
-            })
-            .on_hover_text(if c.resolved { "Send this comment to the agent again" } else { "Close this comment without a revision" })
-            .clicked()
-        {
-            action(
-                state,
-                "update_comment",
-                json!({"comment_id":c.id, "status":if c.resolved {"open"} else {"accepted"}, "author":"You"}),
-            );
+                (icon_text(icon::CHECK, "Mark done"), "Close this comment without a revision")
+            };
+            // Work without a revision, as on the library, is judged with this button.
+            let clicked = match Stage::of(c) {
+                Stage::Review => primary(ui, &label, true),
+                _ => ui.button(label).on_hover_text(tip).clicked(),
+            };
+            if clicked {
+                action(
+                    state,
+                    "update_comment",
+                    json!({"comment_id":c.id, "status":if c.resolved {"open"} else {"accepted"}, "author":"You"}),
+                );
+            }
         }
         let f = &mut state.feedback;
         if f.reply_to != Some(c.id) {
@@ -722,7 +931,7 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.spacing_mut().interact_size.y = 22.0;
         ui.spacing_mut().button_padding = egui::vec2(5.0, 1.0);
-        ui.label(semibold(format!("#{:02}", c.id), 13.0).color(MUTED));
+        ui.label(semibold(tag(c.id), 13.0).color(MUTED));
         let (label, color) = agent::badge(state, c);
         pill(ui, label, color);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -753,7 +962,9 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
             ui.label(RichText::new(when(c.last_word_at())).small().color(SUBTLE));
         });
     });
-    let (title, detail) = if c.is_general {
+    let (title, detail) = if let Some(place) = &c.library {
+        (place.label(), "Feedback about the asset library, which every project shares".into())
+    } else if c.is_general {
         (
             "Whole scene".into(),
             "Feedback about the entire scene".into(),
@@ -761,7 +972,9 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
     } else {
         comment_targets(c)
     };
-    let glyph = if c.is_general {
+    let glyph = if let Some(place) = &c.library {
+        place_icon(place)
+    } else if c.is_general {
         icon::GLOBE
     } else if c.volume.is_some() {
         icon::BOUNDING_BOX
@@ -770,7 +983,7 @@ fn thread_header(ui: &mut egui::Ui, c: &SpatialComment, state: &mut UiState, loc
     };
     truncated(
         ui,
-        semibold(icon_text(glyph, &title), 14.0).color(if c.is_general { MUTED } else { ACCENT }),
+        semibold(icon_text(glyph, &title), 14.0).color(if c.is_general && c.library.is_none() { MUTED } else { ACCENT }),
         &detail,
     );
 }
@@ -1241,6 +1454,8 @@ mod tests {
                 if comparing && !ctx.wants_keyboard_input() {
                     comparison_keys(ctx, scene, ui);
                 }
+                scene.library.sync();
+                draw_library_view(ctx, scene, &OrbitCamera::default(), ui, comparing);
                 draw_toast(ctx, scene, ui, None);
             });
             self.texts = output
@@ -1281,7 +1496,16 @@ mod tests {
         }
 
         fn click(&mut self, text: &str) {
-            let pos = self.at(text);
+            self.click_at(self.at(text));
+        }
+
+        /// Clicks what was drawn last, which is what lies on top of the panel.
+        fn click_on_top(&mut self, text: &str) {
+            let found = self.texts.iter().rev().find(|(t, _)| t.contains(text));
+            self.click_at(found.unwrap_or_else(|| panic!("no “{text}” in {:?}", self.texts)).1);
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             let button = |pressed| Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1318,6 +1542,74 @@ mod tests {
         w.agent("finish_revision", json!({"revision_id": id, "summary": "Rounder"}));
         assert!(w.shows("The agent can start on these once you have reviewed “Round corners”"));
         assert_eq!(agent::window_title(&w.editor.scene, &w.editor.ui), "Ready for your review · Anima Engine");
+    }
+
+    #[test]
+    fn feedback_on_a_folder_is_written_sent_and_judged_in_the_library() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_library_column_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let mut w = Window::new(&["Rounder corners"]);
+        for (name, place) in [("Barrel", "Castle/Props"), ("Gate", "Castle/Walls")] {
+            w.agent("library_save_asset", json!({"name": name, "all": true, "collection": place, "thumbnail": false}));
+        }
+        open_library(&mut w.editor.ui);
+        w.frame(vec![]);
+        w.frame(vec![]);
+
+        // The folder is picked on the left, and the comment is written beside its assets.
+        w.click("Props");
+        w.click(&icon_text(icon::CHAT_CIRCLE_TEXT, "Comment"));
+        w.frame(vec![Event::Text("Too few barrels".into())]);
+        w.key(Key::Enter, Modifiers::COMMAND);
+        let library = |w: &Window| w.editor.scene.library.comments.clone();
+        let id = library(&w)[0].id;
+        assert_eq!(library(&w)[0].library, Some(LibraryPlace::Collection("Castle/Props".into())));
+        assert!(library(&w)[0].draft && w.shows("1 unsent draft") && w.shows("Too few barrels"));
+        // The draft is reworded where it stands, and Escape leaves the window open.
+        w.click("Edit draft");
+        w.frame(vec![Event::Text("!".into())]);
+        w.key(Key::Enter, Modifiers::COMMAND);
+        assert_eq!(library(&w)[0].comment.len(), "Too few barrels!".len());
+        w.click_on_top("Send to agent");
+        assert!(!library(&w)[0].draft && w.editor.scene.draft_count() == 0);
+
+        // Another folder shows its own feedback, and says that there is more.
+        w.click("Walls");
+        assert!(!w.shows("Too few barrels") && w.shows("1 more in the rest of the library"));
+        w.click("1 more in the rest of the library");
+        assert!(w.shows("Too few barrels"));
+
+        // The agent finishes it without a revision. The panel lists it with the comments on parts.
+        w.agent("get_comments", json!({}));
+        w.agent("update_comment", json!({"comment_id": id, "status": "ready_for_review", "reply": "Added two"}));
+        assert!(w.shows("Ready for review") && w.shows("Added two") && w.shows("Mark done"));
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(!w.editor.ui.library.open && w.shows("Castle › Props") && w.shows("L01") && w.shows("#01"));
+        w.click("Show in library");
+        assert!(w.editor.ui.library.open);
+        assert_eq!(w.editor.ui.library.collection.as_deref(), Some("Castle/Props"));
+        w.click_on_top("Mark done");
+        assert!(library(&w)[0].resolved && w.shows("Show 1 done"));
+        assert!(!w.editor.scene.comments[0].resolved, "the comment on the scene was not meant");
+
+        // Escape leaves the comment being written before it closes the library.
+        w.click("Comment on “Props”");
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(w.editor.ui.library.open && w.editor.ui.library.notes.on.is_none());
+        w.key(Key::Escape, Modifiers::NONE);
+        assert!(!w.editor.ui.library.open);
+
+        // A deleted one comes back from the toast.
+        let before = library(&w);
+        w.editor.ui.feedback.deleted = Some(Box::new(before[0].clone()));
+        action(&mut w.editor.ui, "delete_comment", json!({"comment_id": id}));
+        w.frame(vec![]);
+        w.frame(vec![]);
+        assert!(library(&w).is_empty());
+        w.click("Undo");
+        assert_eq!(library(&w), before);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

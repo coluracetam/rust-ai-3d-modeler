@@ -101,7 +101,7 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
         active_comment_id,
         preview_revision
     );
-    if live.active_comment_id.is_some_and(|id| !live.comments.iter().any(|c| c.id == id)) {
+    if live.active_comment_id.is_some_and(|id| live.comment(id).is_none()) {
         live.active_comment_id = None;
     }
     false

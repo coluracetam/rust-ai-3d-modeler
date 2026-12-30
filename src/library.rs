@@ -457,6 +457,7 @@ pub fn rename_collection(root: &Path, collection: &str, new_name: &str) -> Resul
         names.push(renamed.clone());
     }
     write_collections(root, &names)?;
+    crate::library_feedback::collection_renamed(root, &collection, &renamed);
     Ok(renamed)
 }
 
@@ -811,7 +812,9 @@ pub fn move_asset(root: &Path, info: &AssetInfo, section: &str, subsection: &str
         let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
     }
     move_files(info, &dir, "", &name)?;
-    Ok(asset_info(&dir, &section, &subsection, &name))
+    let moved = asset_info(&dir, &section, &subsection, &name);
+    crate::library_feedback::asset_moved(root, &info.reference(), &moved.reference());
+    Ok(moved)
 }
 
 /// Where exported assets are going, which decides naming and defaults.
@@ -1167,25 +1170,30 @@ pub fn dispatch(
             // Checked first, so a wrong collection name saves nothing.
             let collection = optional_nonempty("collection")?.map(clean_collection_path).transpose()?;
             let (section, subsection, _) = place_for(&list(&root), name, collection.as_deref().unwrap_or_default());
+            let section = text("section").unwrap_or(&section);
+            let subsection = text("subsection").unwrap_or(match text("section") {
+                Some(_) => DEFAULT_SUBSECTION,
+                None => &subsection,
+            });
+            let overwrite = args["overwrite"].as_bool().unwrap_or(false);
+            // A new version of an asset keeps what the call says nothing about.
+            let old = find_asset(&root, &format!("{section}/{subsection}/{name}")).ok().filter(|_| overwrite);
+            let tags = args["tags"].as_array().map(|tags| tags.iter().filter_map(|t| t.as_str().map(str::to_string)).collect());
             let mut info = save_asset(
                 &root,
                 scene,
                 &indices,
                 SaveOptions {
-                    section: text("section").unwrap_or(&section),
-                    subsection: text("subsection").unwrap_or(match text("section") {
-                        Some(_) => DEFAULT_SUBSECTION,
-                        None => &subsection,
-                    }),
+                    section,
+                    subsection,
                     name,
-                    description: text("description").unwrap_or(""),
-                    tags: args["tags"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|t| t.as_str().map(str::to_string))
-                        .collect(),
-                    overwrite: args["overwrite"].as_bool().unwrap_or(false),
+                    description: match (args["description"].as_str(), &old) {
+                        (Some(description), _) => description,
+                        (None, Some(old)) => &old.description,
+                        (None, None) => "",
+                    },
+                    tags: tags.or_else(|| old.as_ref().map(|o| o.tags.clone())).unwrap_or_default(),
+                    overwrite,
                 },
             )?;
             if let Some(collection) = collection {

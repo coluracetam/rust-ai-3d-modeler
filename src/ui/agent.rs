@@ -3,6 +3,7 @@
 use super::feedback::{latest_reply, ready_revision};
 use super::*;
 use crate::agent_activity::{Presence, Work};
+use crate::library_feedback::tag;
 use serde_json::json;
 use std::time::Duration;
 
@@ -72,7 +73,7 @@ pub(super) fn header_button(ui: &mut egui::Ui, scene: &Scene, state: &mut UiStat
     let ready = if work.is_some() { None } else { ready_revision(scene) };
     // A question waits in a thread the user may not be looking at.
     let replied = if work.is_some() || ready.is_some() { None } else { latest_reply(scene) };
-    let waiting = scene.comments.iter().any(|c| feedback::Stage::of(c) == feedback::Stage::Sent);
+    let waiting = scene.every_comment().any(|c| feedback::Stage::of(c) == feedback::Stage::Sent);
     let (glyph, word, color) = match &presence {
         Presence::Working(w) => (icon::ROBOT, w.phase.label(), ACCENT),
         Presence::Quiet(..) => (icon::WARNING, "Agent is silent", WARN),
@@ -94,7 +95,7 @@ pub(super) fn header_button(ui: &mut egui::Ui, scene: &Scene, state: &mut UiStat
     let resp = ui.add(button).on_hover_ui(|ui| {
         ui.set_max_width(380.0);
         match replied {
-            Some(c) => ui.label(format!("The agent wrote in comment #{:02}", c.id)),
+            Some(c) => ui.label(format!("The agent wrote in comment {}", tag(c.id))),
             None if waiting && matches!(presence, Presence::Absent | Presence::Idle(_)) => {
                 ui.label("Your comments are saved. An agent gets them as soon as it listens.")
             }
@@ -187,8 +188,8 @@ pub(super) fn card_now(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
             if let Some((step, steps)) = w.note.as_ref().and_then(|n| n.step) {
                 progress(ui, step, steps, color);
             }
-            for c in w.comments.iter().take(3).filter_map(|id| scene.comments.iter().find(|c| c.id == *id)) {
-                let line = icon_text(icon::CHAT_TEXT, &format!("#{:02}  {}", c.id, c.comment.lines().next().unwrap_or("")));
+            for c in w.comments.iter().take(3).filter_map(|id| scene.comment(*id)) {
+                let line = icon_text(icon::CHAT_TEXT, &format!("{}  {}", tag(c.id), c.comment.lines().next().unwrap_or("")));
                 let link = egui::Label::new(small_muted(line)).truncate().sense(egui::Sense::click());
                 if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open this comment").clicked() {
                     state.show_thread(scene, c.id);
@@ -273,7 +274,7 @@ pub(super) fn on_pin(ctx: &egui::Context, presence: &Presence, comments: &[&Spat
 
 /// Whether what was sent has reached the agent, and when it gets to it.
 pub(super) fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
-    let sent = || scene.comments.iter().filter(|c| feedback::Stage::of(c) == feedback::Stage::Sent);
+    let sent = || scene.every_comment().filter(|c| feedback::Stage::of(c) == feedback::Stage::Sent);
     if sent().next().is_none() {
         return;
     }
@@ -281,7 +282,7 @@ pub(super) fn delivery(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
     let all_read = sent().all(|c| state.agent.has_read(c));
     // The comment in a revision is in the same list, above these.
     let on = presence.work().map(|w| &w.comments[..]).unwrap_or_default();
-    let first: Vec<_> = on.iter().filter(|id| sent().all(|c| c.id != **id)).map(|id| format!("#{id:02}")).collect();
+    let first: Vec<_> = on.iter().filter(|id| sent().all(|c| c.id != **id)).map(|id| tag(*id)).collect();
     let (glyph, text, color) = match (&presence, ready_revision(scene)) {
         (_, Some(r)) => (icon::HOURGLASS, format!("The agent can start on these once you have reviewed “{}”.", r.label), READY),
         // The card above says it.
@@ -322,12 +323,12 @@ pub(super) fn invite(ui: &mut egui::Ui, state: &mut UiState, presence: &Presence
 pub fn window_title(scene: &Scene, state: &UiState) -> String {
     let now = match state.agent.presence(scene) {
         Presence::Working(w) => match w.comments[..] {
-            [id] => Some(format!("Working on #{id:02}")),
+            [id] => Some(format!("Working on {}", tag(id))),
             _ => Some("Agent working".into()),
         },
         Presence::Quiet(..) => Some("Agent is silent".into()),
         _ if ready_revision(scene).is_some() => Some("Ready for your review".into()),
-        _ => latest_reply(scene).map(|c| format!("The agent wrote in #{:02}", c.id)),
+        _ => latest_reply(scene).map(|c| format!("The agent wrote in {}", tag(c.id))),
     };
     match now {
         Some(now) => format!("{now} · Anima Engine"),

@@ -671,7 +671,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li id="l3"><b>A collection.</b> Click it to see only that. The number counts its assets, with the ones in its folders.</li>
   <li id="l4"><b>A folder.</b> The arrow in front of a collection or folder hides the folders in it.</li>
   <li id="l5"><b>Not in a collection.</b> The assets you have not put anywhere yet.</li>
-  <li id="l6"><b>Add assets, New folder.</b> Beside every collection and folder.</li>
+  <li id="l6"><b>Add assets, New folder.</b> Beside every collection and folder. <b>Comment</b> beside them <a href="#library-feedback">tells your agent what to change</a>.</li>
   <li id="l7"><b>Rename and delete.</b> Beside the collection or folder you have chosen.</li>
   <li id="l8"><b>A card.</b> Drag it to another collection or folder. Point at it to read its size, its tags and where it is.</li>
   <li id="l9"><b>Add and Open.</b> Put a copy in the scene, or work on the asset alone.</li>
@@ -801,6 +801,24 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li>"Save the selected lamp in Castle game, under Props/Lighting."</li>
   <li>"Put every tree from my library in Beach level too."</li>
   <li>"Rename the desk lamp to Reading lamp."</li>
+</ul>
+
+<h3 id="library-feedback">Tell your agent what to change</h3>
+<p>You can comment on a collection, a folder or an asset, just as on a part of your scene.</p>
+<figure>
+  <img src="guide/media/library-feedback.webp" width="1280" height="828" loading="lazy" alt="The library with the feedback column on the right. The agent has asked how wide the foot of the desk lamp should be, and has finished a comment on the folder Furniture">
+</figure>
+<ol>
+  <li>Click <b>Comment</b> beside the collection or folder. For an asset, point at its card and click the speech bubble on the picture.</li>
+  <li>Type what should change, then click <b>Save draft</b>. With <b>Send immediately</b> on, the button says <b>Send comment</b>.</li>
+  <li>Click <b>Send to agent</b>, or <b>Send all</b> when you have several.</li>
+  <li>When the comment says <b>Ready for review</b>, look at the assets. Click <b>Mark done</b>, or <b>Reply</b> with what is still wrong and the agent gets it back.</li>
+</ol>
+<ul>
+  <li><b>Feedback</b> in the library window shows and hides the column. It lists the comments about what you have chosen on the left.</li>
+  <li><b>The Feedback panel</b> lists these comments too, with numbers such as L01. <b>Show in library</b> opens the place.</li>
+  <li><b>Every project shows them,</b> because the library is shared. They follow a collection, folder or asset that gets another name.</li>
+  <li><b>There is no before and after.</b> The agent changes the library itself, and <b>Revert</b> is only for the scene.</li>
 </ul>
 
 <h3 id="library-sections">Where the files are</h3>
@@ -977,7 +995,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><code>scene.json</code></td><td>What is open right now, saved or not</td></tr>
 <tr><td><code>projects/</code></td><td>Your projects, one <code>.spatial.json</code> file each. <code>.bak</code> is the version before the last save, <code>.autosave</code> the latest automatic copy</td></tr>
 <tr><td><code>projects/Name.attachments/</code></td><td>Snapshots from your comments. Before a project has a file, they go to <code>attachments/</code></td></tr>
-<tr><td><code>library/</code></td><td>The asset library, with a folder for each section. Beside every asset, a <code>.meta.json</code> file names its collections and folders. <code>projects.json</code> lists the collections and folders themselves, so that empty ones are kept. Both files call a collection a project, its older name</td></tr>
+<tr><td><code>library/</code></td><td>The asset library, with a folder for each section. Beside every asset, a <code>.meta.json</code> file names its collections and folders. <code>projects.json</code> lists the collections and folders themselves, so that empty ones are kept. <code>comments.json</code> has <a href="#library-feedback">your comments on the library</a>. The first two call a collection a project, its older name</td></tr>
 <tr><td><code>.trash/</code> in both</td><td>What you deleted. Nothing empties it, so clear it yourself when you like</td></tr>
 </tbody></table></div>
 <h3>Settings before you start</h3>
