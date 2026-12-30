@@ -273,7 +273,11 @@ pub struct TextStyle {
 pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Result<TextureImage, String> {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
     // Tabs and other wide spaces are drawn as a space, and signs that only join letters not at all.
-    let joins = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}');
+    // Neither are other invisible signs that come along with copied text, such as word joiners.
+    let joins = |c: char| {
+        matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+    };
     let plain = |line: &str| -> String {
         line.trim().chars().filter(|&c| !joins(c)).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
     };
@@ -297,7 +301,7 @@ pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Re
     unknown.sort_unstable();
     unknown.dedup();
     if !unknown.is_empty() {
-        let listed: Vec<String> = unknown.iter().take(10).map(|c| format!("'{c}'")).collect();
+        let listed: Vec<String> = unknown.iter().take(10).map(|c| format!("'{}'", c.escape_debug())).collect();
         let more = if unknown.len() > 10 { " and others" } else { "" };
         return Err(format!(
             "The font has no {}{more}. It has Latin, Greek and Cyrillic letters and common signs; for others make a PNG and pass image_path",
@@ -450,6 +454,10 @@ mod tests {
             assert!(message.contains("no '★', '茶'.") && message.contains("image_path"), "{message}");
             assert!(refused("一二三四五六七八九十百").contains("and others"));
             assert!(refused("\u{200B}").contains("empty"));
+            // A sign that cannot be seen is named by its number.
+            assert!(refused("a\u{7}").contains("no '\\u{7}'."), "{}", refused("a\u{7}"));
+            let copied = render_text("a\u{2060}\u{AD}\u{202A}\u{2009}b\u{202C}", 128, 64, &style).unwrap();
+            assert_eq!(copied, render_text("a b", 128, 64, &style).unwrap());
             render_text("Čapek ß Ωμέγα Жук № 5 → 20 € “½”", 256, 64, &style).unwrap();
             assert_eq!(render_text("a\tb\u{FE0F}", 128, 64, &style).unwrap(), render_text("a b", 128, 64, &style).unwrap());
         }
