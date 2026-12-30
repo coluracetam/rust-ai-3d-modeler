@@ -14,11 +14,13 @@
 //!    cropped to their visible area and packed into the atlas. Charts whose source colour
 //!    is uniform share a small swatch; the others get texels in proportion to how finely
 //!    the original is painted there.
-//! 4. Every texel takes the colour of the closest point on the ORIGINAL part (vertex colour
-//!    times part colour, linear), found through a bounding volume hierarchy. Empty texels
-//!    are filled from their nearest neighbours so filtering and mipmaps never show seams.
+//! 4. A bounding volume hierarchy finds the closest point on the ORIGINAL part for each
+//!    texel. Its linear colour includes the procedural pattern and image layers. Empty
+//!    texels are filled from their neighbours so filtering and mipmaps never show seams.
+mod pattern;
+
 use crate::bvh::{Bvh, closest_bary};
-use crate::scene::SceneObject;
+use crate::scene::{ProceduralPattern, SceneObject};
 use crate::texture::{FACING, TextureLayer, apply_layers};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use std::collections::{BinaryHeap, HashMap};
@@ -131,14 +133,15 @@ struct Source {
     colors: Vec<[f32; 3]>,
     tris: Vec<[u32; 3]>,
     scale: Vec3,
+    pattern: pattern::Pattern,
     /// Image layers (titles, labels), in the part's local space.
     layers: Vec<TextureLayer>,
-    /// For parts with layers, one per triangle.
-    layer_triangles: Vec<LayerTriangle>,
+    /// Only parts with a pattern or image layers need local shading normals.
+    surface_triangles: Vec<SurfaceTriangle>,
 }
 
-struct LayerTriangle {
-    /// Shading normals at the corners: a layer only shows where they face it, as in the viewport.
+struct SurfaceTriangle {
+    /// Local shading normals for triplanar projection and image facing.
     normals: [Vec3; 3],
     density: f32,
 }
@@ -173,8 +176,10 @@ impl Source {
             })
             .collect();
         let mut tris = Vec::new();
-        let mut layer_triangles = Vec::new();
-        let smooth = if obj.textures.is_empty() { None } else { obj.smoothing() };
+        let mut surface_triangles = Vec::new();
+        let pattern = pattern::Pattern::of(obj);
+        let textured = obj.pattern != ProceduralPattern::None || !obj.textures.is_empty();
+        let smooth = if textured { obj.smoothing() } else { None };
         let corner_normals = smooth.map(|angle| mesh.corner_normals(angle));
         let mut next_slot = 0;
         for (fi, face) in mesh.faces.iter().enumerate() {
@@ -183,26 +188,27 @@ impl Source {
             if face.len() < 3 || face.iter().any(|&v| v >= positions.len()) {
                 continue;
             }
-            let face_normal = if obj.textures.is_empty() { Vec3::ZERO } else { mesh.face_normal(fi) };
+            let face_normal = if textured { mesh.face_normal(fi) } else { Vec3::ZERO };
             for corners in mesh.face_triangles(face) {
                 let tri = corners.map(|c| face[c] as u32);
                 let [a, b, c] = tri.map(|v| positions[v as usize]);
-                let area = (b - a).cross(c - a).length_squared();
+                let normal = (b - a).cross(c - a);
+                let area = normal.length_squared();
                 if area > 0.0 && area.is_finite() {
                     tris.push(tri);
-                    if !obj.textures.is_empty() {
+                    if textured {
                         let normals = corners
                             .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
                         let points = tri.map(|v| mesh.positions[v as usize]);
                         let density = obj.textures.iter().map(|layer| {
                             layer_density(layer, scale, points, normals)
-                        }).fold(0.0, f32::max);
-                        layer_triangles.push(LayerTriangle { normals, density });
+                        }).fold(pattern.density(scale, normal), f32::max);
+                        surface_triangles.push(SurfaceTriangle { normals, density });
                     }
                 }
             }
         }
-        Self { positions, colors, tris, scale, layers: obj.textures.clone(), layer_triangles }
+        Self { positions, colors, tris, scale, pattern, layers: obj.textures.clone(), surface_triangles }
     }
 }
 
@@ -263,7 +269,13 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
         mix(v.to_bits() as u64);
     }
     mix(obj.smoothing().map_or(u64::MAX, |angle| angle.to_bits() as u64));
-    if !obj.textures.is_empty() && !obj.flat_shading {
+    if obj.pattern != ProceduralPattern::None {
+        mix(0xface_1000 + obj.pattern.shader_id() as u64);
+        for value in obj.secondary_color.into_iter().chain([obj.texture_scale]) {
+            mix(value.to_bits() as u64);
+        }
+    }
+    if (obj.pattern != ProceduralPattern::None || !obj.textures.is_empty()) && !obj.flat_shading {
         for n in mesh.normals.iter() {
             for v in n.to_array() {
                 mix(v.to_bits() as u64);
@@ -283,10 +295,16 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
     (h, mesh.positions.len(), mesh.faces.len())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Probe,
+    Colour,
+}
+
 impl Source {
     /// Colour at the closest point, the size of its source triangle, and the texel
-    /// density needed for any images on that triangle.
-    fn color_at(&self, index: &Bvh, p: Vec3, normal: Vec3) -> ([f32; 3], f32, f32) {
+    /// density needed for any pattern or images on that triangle.
+    fn color_at(&self, index: &Bvh, p: Vec3, normal: Vec3, pass: Pass) -> ([f32; 3], f32, f32) {
         let Some((ti, bary)) = index.closest(&self.positions, p, normal) else {
             return ([1.0; 3], f32::INFINITY, 0.0);
         };
@@ -296,18 +314,24 @@ impl Source {
         let mut color = [0, 1, 2].map(|k| ca[k] * bary[0] + cb[k] * bary[1] + cc[k] * bary[2]);
         let size = (b - a).cross(c - a).length().sqrt();
         let mut density = 0.0;
-        if let Some(layer_triangle) = self.layer_triangles.get(ti).filter(|t| t.density > 0.0) {
-            // Layers live in local space; the source is in sized space (local times scale).
+        if let Some(surface) = self.surface_triangles.get(ti).filter(|t| t.density > 0.0) {
+            // These charts always count as painted. The sizing pass only needs their
+            // density, so avoid evaluating noise or reading images for discarded texels.
+            if pass == Pass::Probe {
+                return (color, size, surface.density);
+            }
+            // The shader uses local space. The source is in sized space (local times scale).
             let [la, lb, lc] = [a, b, c].map(|v| v / self.scale);
             let point = la * bary[0] + lb * bary[1] + lc * bary[2];
-            let [na, nb, nc] = layer_triangle.normals;
+            let [na, nb, nc] = surface.normals;
             let local_normal = if na == nb && nb == nc {
                 na
             } else {
                 (na * bary[0] + nb * bary[1] + nc * bary[2]).normalize_or_zero()
             };
+            color = self.pattern.sample(color, point, local_normal);
             color = apply_layers(&self.layers, color, point, local_normal);
-            density = layer_triangle.density;
+            density = surface.density;
         }
         (color, size, density)
     }
@@ -917,7 +941,7 @@ fn paint(source: &Source, low: &LowMesh) -> (Vec<Vec3>, Vec<[f32; 3]>, Vec<[u32;
         let normal = (points[1] - points[0]).cross(points[2] - points[0]);
         let centre = (points[0] + points[1] + points[2]) / 3.0;
         // Just inside the triangle, so a corner on a border sees its own side of it.
-        points.map(|p| Vec3::from_array(source.color_at(&index, p.lerp(centre, 0.05), normal).0))
+        points.map(|p| Vec3::from_array(source.color_at(&index, p.lerp(centre, 0.05), normal, Pass::Colour).0))
     });
     let mut positions = Vec::with_capacity(low.positions.len());
     let mut sums: Vec<(Vec3, f32)> = Vec::with_capacity(low.positions.len());
@@ -1185,7 +1209,7 @@ struct Tile {
     distance: Vec<f32>,
     /// Size of the source triangles found under the texels inside the chart.
     source_sizes: Vec<f32>,
-    layer_density: f32,
+    texture_density: f32,
 }
 
 fn tile_size(extent: Vec2, density: f32, margin: u32) -> (u32, u32) {
@@ -1202,9 +1226,10 @@ fn sample_chart(
     source: &Source,
     index: &Bvh,
     density: f32,
-    margin: u32,
+    pass: Pass,
     samples: u32,
 ) -> Tile {
+    let margin = if pass == Pass::Probe { 0 } else { MARGIN };
     let (width, height) = tile_size(chart.extent, density, margin);
     let texels = (width * height) as usize;
     let mut owner = vec![u32::MAX; texels];
@@ -1230,7 +1255,7 @@ fn sample_chart(
     }
     let mut colors = vec![[0.0; 3]; texels];
     let mut source_sizes = Vec::new();
-    let mut layer_density = 0.0_f32;
+    let mut texture_density = 0.0_f32;
     for texel in 0..texels {
         let i = owner[texel];
         if i == u32::MAX {
@@ -1247,9 +1272,9 @@ fn sample_chart(
             for sx in 0..samples {
                 let offset = |s: u32| (s as f32 + 0.5) / samples as f32;
                 let bary = closest_bary(Vec3::new(x + offset(sx), y + offset(sy), 0.0), a, b, c);
-                let (color, source_size, image_density) =
-                    source.color_at(index, pa * bary[0] + pb * bary[1] + pc * bary[2], normal);
-                layer_density = layer_density.max(image_density);
+                let (color, source_size, density_at_point) =
+                    source.color_at(index, pa * bary[0] + pb * bary[1] + pc * bary[2], normal, pass);
+                texture_density = texture_density.max(density_at_point);
                 for k in 0..3 {
                     sum[k] += color[k];
                 }
@@ -1260,7 +1285,7 @@ fn sample_chart(
         }
         colors[texel] = sum.map(|v| v / (samples * samples) as f32);
     }
-    Tile { width, height, colors, distance, source_sizes, layer_density }
+    Tile { width, height, colors, distance, source_sizes, texture_density }
 }
 
 /// How much atlas a chart needs.
@@ -1530,8 +1555,8 @@ pub fn bake(
         // Small charts are still looked at closely enough to see whether they are painted.
         let span = chart.extent.max_element().max(1e-9);
         let density = probe.max(8.0 / span).min(probe * 64.0).min(size as f32 / span);
-        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, 0, 1);
-        let detail = if tile.layer_density > 0.0 { Detail::Painted } else { chart_detail(&tile) };
+        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, Pass::Probe, 1);
+        let detail = if tile.texture_density > 0.0 { Detail::Painted } else { chart_detail(&tile) };
         let sizes = &mut tile.source_sizes;
         let wanted = if sizes.is_empty() {
             density
@@ -1542,7 +1567,7 @@ pub fn bake(
             TEXELS_PER_SOURCE_EDGE / fine.max(1e-9)
         };
         let max_density = (size.saturating_sub(2 * MARGIN).max(1) as f32) / span;
-        let wanted = wanted.max(tile.layer_density).min(max_density);
+        let wanted = wanted.max(tile.texture_density).min(max_density);
         (detail, if detail == Detail::Smooth { wanted * 0.5 } else { wanted })
     });
 
@@ -1648,7 +1673,7 @@ pub fn bake(
     let samples = if share < 0.99 { 2 } else { 1 };
     let tiles = parallel_map(&to_sample, |_, &(u, c, chart_density, _)| {
         let part = &unwrapped[u];
-        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, MARGIN, samples)
+        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, Pass::Colour, samples)
     });
     for (tile, &(_, _, _, (x, y))) in tiles.iter().zip(&to_sample) {
         for row in 0..tile.height {
@@ -1847,9 +1872,9 @@ pub(crate) mod tests {
         let scene = striped_block();
         let source = Source::new(&scene.objects[0]);
         let index = Bvh::new(&source.positions, &source.tris);
-        let (red, size, _) = source.color_at(&index, Vec3::new(0.6, -0.4, 0.1), Vec3::X);
-        let (blue, _, _) = source.color_at(&index, Vec3::new(0.6, -0.1, 0.1), Vec3::X);
-        let (grey, _, _) = source.color_at(&index, Vec3::new(-0.7, 0.0, 0.0), Vec3::NEG_X);
+        let (red, size, _) = source.color_at(&index, Vec3::new(0.6, -0.4, 0.1), Vec3::X, Pass::Colour);
+        let (blue, _, _) = source.color_at(&index, Vec3::new(0.6, -0.1, 0.1), Vec3::X, Pass::Colour);
+        let (grey, _, _) = source.color_at(&index, Vec3::new(-0.7, 0.0, 0.0), Vec3::NEG_X, Pass::Colour);
         assert!((size - 1.0 / 16.0).abs() < 1e-4, "{size}");
         // A ray from inside the block is stopped; one from outside pointing away is not.
         assert!(index.blocked(&source.positions, Vec3::ZERO, Vec3::new(0.3, 0.2, 0.9)));
@@ -1857,6 +1882,61 @@ pub(crate) mod tests {
         assert!(red[0] > 0.9 && red[2] < 0.1, "{red:?}");
         assert!(blue[2] > 0.9 && blue[0] < 0.1, "{blue:?}");
         assert!((grey[0] - 0.8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn patterns_use_local_coordinates_and_sit_under_image_layers() {
+        let mut wall = SceneObject::new_mesh(1, "Wall", Mesh::cube(1.0), [1.0, 0.0, 0.0]);
+        wall.pattern = ProceduralPattern::Bricks;
+        wall.secondary_color = [0.0, 0.0, 1.0];
+        wall.texture_scale = 2.0;
+        wall.transform.scale = Vec3::new(-3.0, 2.0, 0.01);
+        wall.transform.rotation_deg.y = 90.0;
+        wall.textures.push(TextureLayer {
+            name: "Wash".into(),
+            image: std::sync::Arc::new(crate::texture::TextureImage::new(1, 1, vec![0, 255, 0, 255]).unwrap()),
+            origin: Vec3::new(-0.5, 0.5, 0.5),
+            u_axis: Vec3::X,
+            v_axis: Vec3::NEG_Y * 0.5,
+            depth: 0.01,
+            opacity: 0.5,
+        });
+        let source = Source::new(&wall);
+        let index = Bvh::new(&source.positions, &source.tris);
+        let sample = |x, y| source.color_at(&index, Vec3::new(x, y, 0.5) * source.scale, Vec3::Z, Pass::Colour);
+        // Horizontal joints at y = ±0.25 in local space. Only the top half has the wash.
+        let (washed, _, density) = sample(0.17, 0.25);
+        assert!(Vec3::from(washed).abs_diff_eq(Vec3::new(0.0, 0.5, 0.5), 1e-5));
+        assert!((density - 64.0).abs() < 1e-4, "wall thickness must not affect density");
+        assert!(Vec3::from(sample(0.17, -0.25).0).abs_diff_eq(Vec3::Z, 1e-5));
+        assert!(sample(0.17, -0.125).0[0] > 0.8);
+    }
+
+    #[test]
+    fn only_matching_patterns_share_atlas_space() {
+        let mut tile = SceneObject::new_mesh(1, "Tile", Mesh::plane(1.0, 1), [1.0, 0.0, 0.0]);
+        let plain = source_key(&tile);
+        tile.secondary_color = [0.0, 0.0, 1.0];
+        assert_eq!(plain, source_key(&tile));
+        tile.pattern = ProceduralPattern::Checker;
+        let mut copy = tile.clone();
+        copy.transform.translation = Vec3::X;
+        copy.transform.rotation_deg.y = 90.0;
+        let mut other = copy.clone();
+        other.secondary_color = [0.0, 1.0, 0.0];
+        let mut fine = tile.clone();
+        fine.texture_scale *= 2.0;
+        let mut bricks = tile.clone();
+        bricks.pattern = ProceduralPattern::Bricks;
+        let baked = bake(&[&tile, &copy, &other, &fine, &bricks], None, 512, false, false).unwrap();
+        assert_eq!(baked.parts[0].uvs, baked.parts[1].uvs);
+        for part in &baked.parts[2..] {
+            assert_ne!(baked.parts[0].uvs, part.uvs);
+        }
+        let atlas = image::load_from_memory(&baked.png).unwrap().to_rgb8();
+        for color in [[255, 0, 0], [0, 255, 0], [0, 0, 255]] {
+            assert!(atlas.pixels().filter(|p| p.0 == color).count() > 100, "{color:?}");
+        }
     }
 
     #[test]

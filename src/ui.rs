@@ -2903,7 +2903,7 @@ fn export_options(ui: &mut egui::Ui, export: &mut ExportUi, godot: bool, id: &st
     });
     ui.horizontal(|ui| {
         toggle(ui, &mut export.bake, "Bake colours into a texture")
-            .on_hover_text("Painted detail is kept in an image instead of the triangles, so it stays sharp at a small triangle budget. The model is simplified, faces that cannot be seen are left out, and one texture of at most the chosen size is stored inside the .glb.");
+            .on_hover_text("Keep paint, patterns, text and images in one texture inside the .glb. Baking simplifies the mesh and skips hidden faces. Choose a larger texture for finer detail.");
         if export.bake {
             let size = export.bake_texture().unwrap_or(crate::bake::DEFAULT_SIZE);
             egui::ComboBox::from_id_salt((id, "texture"))

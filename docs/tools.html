@@ -727,7 +727,7 @@
 <tr><td><code>roughness</code></td><td>number</td><td>Surface roughness in 0.05..1.0.</td></tr>
 <tr><td><code>secondary_color</code></td><td>3 numbers</td><td>Secondary RGB color [r, g, b] for procedural patterns (mortar, veins, runes, wood rings).</td></tr>
 <tr><td><code>sharp_angle_deg</code></td><td>number</td><td>Edges where the surface turns by more than this many degrees are shaded sharp, gentler ones smooth (default 40). 180 smooths everything; lower it to keep the facets of coarse round parts.</td></tr>
-<tr><td><code>texture_scale</code></td><td>number</td><td>Procedural pattern spatial frequency scale in 0.1..30.0 (default 3.0).</td></tr>
+<tr><td><code>texture_scale</code></td><td>number</td><td>Procedural pattern frequency in 0.1..30.0 (default 2.5). Higher values make details smaller. Use bake_texture to keep the pattern in a .glb.</td></tr>
 <tr><td><code>top_coat_color</code></td><td>3 numbers</td><td>Final RGB color of a coat on the surfaces that face up in the scene (e.g. moss, snow, dust, gold leaf). Place the part first.</td></tr>
 <tr><td><code>top_coat_strength</code></td><td>number</td><td>Top coat blend opacity in 0.0..1.0 (default 0.65).</td></tr>
 <tr><td><code>top_coat_threshold</code></td><td>number</td><td>Normal Y threshold for upward-facing top coat in -1.0..1.0 (default 0.45).</td></tr>
@@ -862,7 +862,7 @@
 <tbody>
 <tr><td><code>path</code> <b>needed</b></td><td>text</td><td>Destination file path ending in .obj, .stl, or .glb.</td></tr>
 <tr><td><code>all</code></td><td>true or false</td><td>Export every visible part (the default when no parts are chosen).</td></tr>
-<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake the colours into one texture embedded in the .glb: parts are simplified by edge collapse to max_triangles (without a budget, only as far as the shape allows), faces that cannot be seen are dropped (between parts only with merge), and the result is written with UVs and a base colour texture instead of vertex colours. Use it for painted or detailed models: detail then survives a small triangle budget (e.g. max_triangles 20000). Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre.</td></tr>
+<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake paint, procedural patterns, text and image layers into one texture embedded in the .glb. This keeps detail at low triangle budgets. Parts are simplified towards max_triangles, hidden faces are dropped (between parts only with merge) and the result uses UVs and a base colour texture. Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre.</td></tr>
 <tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Add collision nodes that Godot's importer turns into a StaticBody3D: one box, one convex hull, a box per part, or the exact triangles (static geometry only). Default none.</td></tr>
 <tr><td><code>group</code></td><td>text</td><td>Export only the parts named 'Group/…'.</td></tr>
 <tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget for the whole model. Dense parts are simplified to fit (the scene itself is not changed). The response reports triangles and source_triangles.</td></tr>
@@ -927,7 +927,7 @@
 <tr><td><code>directory</code> <b>needed</b></td><td>text</td><td>Folder to export into (created if missing).</td></tr>
 <tr><td><code>asset</code></td><td>text</td><td>Export only this asset: 'Section/Subsection/Name', or a unique name.</td></tr>
 <tr><td><code>assets</code></td><td>list of texts</td><td>Exact asset references to export in one request. Use instead of asset, section or subsection.</td></tr>
-<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake each asset's colours into one texture embedded in its .glb (UVs and a base colour texture instead of vertex colours), so painted detail survives a small max_triangles. Hidden faces are dropped.</td></tr>
+<tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake each asset's paint, procedural patterns, text and image layers into one texture embedded in its .glb. This keeps detail at low triangle budgets. Hidden faces are dropped.</td></tr>
 <tr><td><code>collection</code></td><td>text</td><td>Export only the assets in this collection, or in a folder of it, into the collection's own folders: castle_game/props/torch.glb.</td></tr>
 <tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Godot only: collision nodes the importer turns into a StaticBody3D. Default none.</td></tr>
 <tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed.</td></tr>
