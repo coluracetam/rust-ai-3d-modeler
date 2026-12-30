@@ -347,7 +347,6 @@ mod tests {
         }
     }
 
-    /// Arguments that let a tool get as far as reading its options.
     /// Some value that fits, with what an object needs and nothing more.
     fn sample(spec: &Value) -> Value {
         match spec["type"].as_str() {
