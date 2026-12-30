@@ -641,6 +641,14 @@ fn library_composer(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState) {
                 state.library.notes.on = None;
                 state.library.notes.text.clear();
             }
+            // The text stays here too, for another place.
+            Edited::Submit if !place.exists() => {
+                state.library.notes.on = None;
+                state.last_error = Some(format!(
+                    "“{}” is no longer in the library. Your text is kept: press the comment button of another place to use it there.",
+                    place.label()
+                ));
+            }
             Edited::Submit => match scene.library.add(place, state.library.notes.text.trim(), state.auto_send) {
                 Ok(id) => {
                     let what = if state.auto_send { "Sent comment" } else { "Saved draft" };
@@ -1609,6 +1617,53 @@ mod tests {
         assert!(library(&w).is_empty());
         w.click("Undo");
         assert_eq!(library(&w), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_comment_being_written_keeps_its_place_in_the_library() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_library_moves_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let mut w = Window::new(&["Rounder corners"]);
+        w.agent("library_save_asset", json!({"name": "Barrel", "all": true, "collection": "Castle/Props", "thumbnail": false}));
+        open_library(&mut w.editor.ui);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let places = |w: &Window| w.editor.scene.library.comments.iter().filter_map(|c| c.library.clone()).collect::<Vec<_>>();
+        let folder = LibraryPlace::Collection("Fortress/Items".into());
+
+        // The agent renames the collection and then the folder while the user is typing.
+        w.click("Props");
+        w.click(&icon_text(icon::CHAT_CIRCLE_TEXT, "Comment"));
+        w.frame(vec![Event::Text("Too few barrels".into())]);
+        w.agent("library_edit_collection", json!({"collection": "Castle", "new_name": "Fortress"}));
+        w.agent("library_edit_collection", json!({"collection": "Fortress/Props", "new_name": "Items"}));
+        assert_eq!(w.editor.ui.library.notes.on, Some(folder.clone()));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        assert_eq!(places(&w), [folder.clone()]);
+
+        // An asset that is moved, and a new one with its old name, which is not meant.
+        let asset = w.editor.ui.library.sections[0].subsections[0].assets[0].reference();
+        w.editor.ui.library.notes.write(LibraryPlace::Asset(asset));
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Add rings".into())]);
+        w.agent("library_move_asset", json!({"asset": "Barrel", "section": "Wood", "subsection": "Round", "name": "Cask"}));
+        w.agent("library_save_asset", json!({"name": "Barrel", "all": true, "thumbnail": false}));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        let cask = LibraryPlace::Asset("Wood/Round/Cask".into());
+        assert_eq!(places(&w), [folder.clone(), cask.clone()]);
+
+        // A place that is gone takes no comment, and the text is not lost.
+        w.editor.ui.library.notes.write(cask.clone());
+        w.frame(vec![]);
+        w.frame(vec![Event::Text("Darker wood".into())]);
+        w.agent("library_delete_asset", json!({"asset": "Wood/Round/Cask"}));
+        w.key(Key::Enter, Modifiers::COMMAND);
+        assert_eq!(places(&w), [folder, cask]);
+        let ui = &w.editor.ui;
+        assert!(ui.last_error.as_ref().unwrap().contains("“Cask” is no longer in the library"));
+        assert_eq!((&ui.library.notes.on, ui.library.notes.text.as_str()), (&None, "Darker wood"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

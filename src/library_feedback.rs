@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 
 pub const FIRST_ID: u64 = 1_000_000;
 const FILE: &str = "comments.json";
+/// Held while `FILE` is read, changed and written.
+const LOCK: &str = "comments.lock";
+/// Moves kept for a comment that is being written meanwhile.
+const MOVES: usize = 100;
 /// Assets listed with one comment; `library_list` has all of them.
 const LISTED: usize = 60;
 
@@ -56,6 +60,28 @@ impl LibraryPlace {
             Self::Collection(_) => None,
         }
     }
+
+    /// Whether this is in the library now. Reads its folders.
+    pub fn exists(&self) -> bool {
+        let root = library::root();
+        let sections = library::list(&root);
+        match self {
+            Self::Asset(_) => self.asset(sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets)).is_some(),
+            Self::Collection(path) => library::collections(&root, &sections).iter().any(|c| same(&c.name, path)),
+        }
+    }
+
+    /// Where this is once `from` has become `to`, if that moved it.
+    fn moved(&self, from: &Self, to: &Self) -> Option<Self> {
+        match (self, from, to) {
+            (Self::Asset(path), Self::Asset(from), Self::Asset(_)) if same(path, from) => Some(to.clone()),
+            (Self::Collection(path), Self::Collection(from), Self::Collection(to)) if library::is_within(path, from) => {
+                let below = path.split('/').skip(from.split('/').count());
+                Some(Self::Collection(std::iter::once(to.as_str()).chain(below).collect::<Vec<_>>().join("/")))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -74,6 +100,24 @@ pub fn tag(comment: u64) -> String {
     }
 }
 
+/// A place that got another name or was moved. The numbers count up.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Move {
+    number: u64,
+    from: LibraryPlace,
+    to: LibraryPlace,
+}
+
+/// Lets nobody else change the comments until the file it returns is dropped: a batch runs beside the
+/// window, and other programs use the same library.
+fn lock(root: &Path) -> Result<std::fs::File, String> {
+    let failed = |e: std::io::Error| format!("Could not lock the comments on the library in {}: {e}", root.display());
+    std::fs::create_dir_all(root).map_err(failed)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(LOCK)).map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(file)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
@@ -82,6 +126,8 @@ struct Stored {
     feedback_batch: u64,
     #[serde(default)]
     comments: Vec<SpatialComment>,
+    #[serde(default)]
+    moves: Vec<Move>,
 }
 
 impl Stored {
@@ -114,6 +160,7 @@ pub struct LibraryFeedback {
     pub batch: u64,
     /// Why the comments cannot be read. The file is left as it is then.
     pub problem: Option<String>,
+    moves: Vec<Move>,
     /// The file that was read, when it was written and its size.
     read: Option<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
 }
@@ -130,11 +177,26 @@ impl LibraryFeedback {
         let read = Stored::read(&found.as_ref().unwrap().0);
         self.problem = read.as_ref().err().cloned();
         let stored = read.unwrap_or_default();
-        (self.comments, self.batch, self.read) = (stored.comments, stored.feedback_batch, found);
+        (self.comments, self.batch, self.moves) = (stored.comments, stored.feedback_batch, stored.moves);
+        self.read = found;
+    }
+
+    /// Takes a place along with every move after number `seen`. Returns the number of the last one.
+    pub fn follow_moves(&self, place: Option<&mut LibraryPlace>, seen: u64) -> u64 {
+        if let Some(place) = place {
+            for m in self.moves.iter().filter(|m| m.number > seen) {
+                if let Some(moved) = place.moved(&m.from, &m.to) {
+                    *place = moved;
+                }
+            }
+        }
+        self.moves.last().map_or(0, |m| m.number)
     }
 
     fn edit<T>(&mut self, change: impl FnOnce(&mut Stored) -> Result<T, String>) -> Result<T, String> {
-        let path = library::root().join(FILE);
+        let root = library::root();
+        let path = root.join(FILE);
+        let _lock = lock(&root)?;
         let mut stored = Stored::read(&path)?;
         let result = change(&mut stored)?;
         stored.write(&path)?;
@@ -227,39 +289,32 @@ impl LibraryFeedback {
     }
 }
 
-/// Keeps comments with a place that got another name or was moved. The library has changed by
-/// then, so a file that cannot be read or written only costs these comments their place.
-fn follow(root: &Path, moved: impl Fn(&LibraryPlace) -> Option<LibraryPlace>) {
+/// Keeps comments with a place that got another name or was moved, and notes the move for a comment
+/// that is still being written. The library has changed by then, so a file that cannot be read or
+/// written only costs these comments their place.
+fn follow(root: &Path, from: LibraryPlace, to: LibraryPlace) {
     let path = root.join(FILE);
+    let Ok(_lock) = lock(root) else { return };
     let Ok(mut stored) = Stored::read(&path) else { return };
-    let mut changed = false;
     for c in &mut stored.comments {
-        if let Some(place) = c.library.as_ref().and_then(&moved) {
+        if let Some(place) = c.library.as_ref().and_then(|place| place.moved(&from, &to)) {
             c.object_name = place.path().to_string();
             c.library = Some(place);
-            changed = true;
         }
     }
-    if changed {
-        let _ = stored.write(&path);
-    }
+    let number = stored.moves.last().map_or(0, |m| m.number) + 1;
+    stored.moves.push(Move { number, from, to });
+    let old = stored.moves.len().saturating_sub(MOVES);
+    stored.moves.drain(..old);
+    let _ = stored.write(&path);
 }
 
 pub fn collection_renamed(root: &Path, from: &str, to: &str) {
-    follow(root, |place| match place {
-        LibraryPlace::Collection(path) if library::is_within(path, from) => {
-            let below = path.split('/').skip(from.split('/').count());
-            Some(LibraryPlace::Collection(std::iter::once(to).chain(below).collect::<Vec<_>>().join("/")))
-        }
-        _ => None,
-    });
+    follow(root, LibraryPlace::Collection(from.to_string()), LibraryPlace::Collection(to.to_string()));
 }
 
 pub fn asset_moved(root: &Path, from: &str, to: &str) {
-    follow(root, |place| match place {
-        LibraryPlace::Asset(path) if same(path, from) => Some(LibraryPlace::Asset(to.to_string())),
-        _ => None,
-    });
+    follow(root, LibraryPlace::Asset(from.to_string()), LibraryPlace::Asset(to.to_string()));
 }
 
 /// These comments as agents get them, with what is in the place they are about.
@@ -495,6 +550,39 @@ mod tests {
         assert!(e.scene.library.add(collection("Castle"), "Taller", true).is_err());
         ok(&mut e, "library_edit_collection", json!({"collection": "Castle", "new_name": "Fortress"}));
         assert_eq!(std::fs::read_to_string(root.join(FILE)).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn comments_written_at_the_same_time_are_all_kept() {
+        let (e, root) = library_with_a_barrel("together");
+        const EACH: usize = 25;
+        std::thread::scope(|threads| {
+            for n in 0..4 {
+                let root = &root;
+                threads.spawn(move || {
+                    crate::project::set_test_folder("RUST_MODELER_LIBRARY", root);
+                    let mut library = LibraryFeedback::default();
+                    for i in 0..EACH {
+                        library.add(collection("Castle/Props"), &format!("{n} {i}"), true).unwrap();
+                        asset_moved(root, &format!("Old/{n}/{i}"), &format!("New/{n}/{i}"));
+                    }
+                });
+            }
+        });
+        let mut library = e.scene.library.clone();
+        library.sync();
+        let ids: std::collections::BTreeSet<u64> = library.comments.iter().map(|c| c.id).collect();
+        assert_eq!((library.comments.len(), ids.len(), library.batch), (4 * EACH, 4 * EACH, 4 * EACH as u64));
+        assert_eq!(library.moves.last().unwrap().number, 4 * EACH as u64);
+
+        // Only the newest moves are kept, and a place follows those it has not seen.
+        asset_moved(&root, "A/B/C", "A/B/D");
+        library.sync();
+        assert_eq!(library.moves.len(), MOVES);
+        let mut place = LibraryPlace::Asset("a/b/c".into());
+        let seen = library.follow_moves(Some(&mut place), 4 * EACH as u64);
+        assert_eq!((place.path(), seen), ("A/B/D", 4 * EACH as u64 + 1));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

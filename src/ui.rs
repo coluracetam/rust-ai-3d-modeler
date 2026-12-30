@@ -337,6 +337,8 @@ pub struct LibraryNotes {
     pub open: bool,
     /// What a comment is being written about, and the text so far.
     pub on: Option<LibraryPlace>,
+    /// The last move in the library that `on` has followed.
+    pub moves_seen: u64,
     pub text: String,
     /// Put the cursor in the text.
     pub focus: bool,
@@ -349,6 +351,11 @@ impl LibraryNotes {
         self.open = true;
         self.on = Some(place);
         self.focus = true;
+    }
+
+    /// Keeps the comment being written with its place when that is renamed or moved.
+    fn follow(&mut self, library: &crate::library_feedback::LibraryFeedback) {
+        self.moves_seen = library.follow_moves(self.on.as_mut(), self.moves_seen);
     }
 }
 
@@ -4297,6 +4304,7 @@ fn draw_library_view(
     use crate::library;
     let root = library::root();
     library_refresh(ctx, state, &root);
+    state.library.notes.follow(&scene.library);
     let sections = state.library.sections.clone();
     let total: usize = sections.iter().flat_map(|s| &s.subsections).map(|s| s.assets.len()).sum();
     let insert_at = library_insert_point(scene, camera);
