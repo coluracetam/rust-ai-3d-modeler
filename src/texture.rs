@@ -272,7 +272,16 @@ pub struct TextStyle {
 /// Draws `text` as large as fits a `width` x `height` image, centred. `\n` starts a new line.
 pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Result<TextureImage, String> {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // Tabs and other wide spaces are drawn as a space, and signs that only join letters not at all.
+    // Neither are other invisible signs that come along with copied text, such as word joiners.
+    let joins = |c: char| {
+        matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+    };
+    let plain = |line: &str| -> String {
+        line.trim().chars().filter(|&c| !joins(c)).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
+    };
+    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return Err("The text is empty".into());
     }
@@ -287,6 +296,18 @@ pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Re
         include_bytes!("../assets/fonts/FiraSans-Regular.ttf")
     };
     let font = FontRef::try_from_slice(font_bytes).map_err(|e| e.to_string())?;
+    // The font draws a box with a question mark for these.
+    let mut unknown: Vec<char> = lines.iter().flat_map(|l| l.chars()).filter(|&c| font.glyph_id(c).0 == 0).collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    if !unknown.is_empty() {
+        let listed: Vec<String> = unknown.iter().take(10).map(|c| format!("'{}'", c.escape_debug())).collect();
+        let more = if unknown.len() > 10 { " and others" } else { "" };
+        return Err(format!(
+            "The font has no {}{more}. It has Latin, Greek and Cyrillic letters and common signs; for others make a PNG and pass image_path",
+            listed.join(", ")
+        ));
+    }
 
     // Measure at a reference size, then scale so the widest line and the stack both fit.
     let line_width = |line: &str, scale: f32| -> f32 {
@@ -424,6 +445,22 @@ mod tests {
         assert!(label.rgba.chunks_exact(4).all(|p| p[3] == 255));
         assert!(label.rgba.chunks_exact(4).any(|p| p[0] < 40) && label.rgba[0] == 255);
         assert!(render_text("  ", 64, 64, &style).is_err());
+
+        // Letters the font lacks are named instead of drawn as boxes, whatever the weight.
+        for bold in [false, true] {
+            let style = TextStyle { bold, ..style };
+            let refused = |text: &str| render_text(text, 128, 64, &style).unwrap_err();
+            let message = refused("Tea 茶 and 茶 ★");
+            assert!(message.contains("no '★', '茶'.") && message.contains("image_path"), "{message}");
+            assert!(refused("一二三四五六七八九十百").contains("and others"));
+            assert!(refused("\u{200B}").contains("empty"));
+            // A sign that cannot be seen is named by its number.
+            assert!(refused("a\u{7}").contains("no '\\u{7}'."), "{}", refused("a\u{7}"));
+            let copied = render_text("a\u{2060}\u{AD}\u{202A}\u{2009}b\u{202C}", 128, 64, &style).unwrap();
+            assert_eq!(copied, render_text("a b", 128, 64, &style).unwrap());
+            render_text("Čapek ß Ωμέγα Жук № 5 → 20 € “½”", 256, 64, &style).unwrap();
+            assert_eq!(render_text("a\tb\u{FE0F}", 128, 64, &style).unwrap(), render_text("a b", 128, 64, &style).unwrap());
+        }
         assert!(TextureImage::new(4096, 16, Vec::new()).is_err());
         let style = TextStyle { color: [1.0; 3], background: None, bold: true, padding: 0.1 };
         assert!(render_text("Hi", 0, 64, &style).is_err());
