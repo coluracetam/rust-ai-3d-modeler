@@ -472,6 +472,8 @@ mod tests {
         app.scene.project_path = Some(path("mine.spatial.json"));
         app.ui_state.comment_draft = "About my project".into();
         app.camera.aspect = 2.0;
+        app.camera.target = Vec3::new(18.0, 2.0, -6.0);
+        let original_view = app.camera.clone();
         let done = run_in_window(&mut app, "batch", json!({"commands": [
             {"tool": "open_project", "args": {"path": path("other.spatial.json")}},
             {"tool": "add_primitive", "args": {"shape": "cube", "name": "Added"}},
@@ -488,6 +490,9 @@ mod tests {
         assert!(run_in_window(&mut app, "batch", json!({"commands": [{"tool": "undo"}]})).ok);
         assert_eq!(app.scene.project_path, Some(path("mine.spatial.json")));
         assert_eq!(app.scene.objects[0].name, "Review part");
+        assert_eq!(app.camera, original_view);
+        assert!(run_in_window(&mut app, "batch", json!({"commands": [{"tool": "redo"}]})).ok);
+        assert_eq!(app.camera, OrbitCamera { aspect: 2.0, ..Default::default() });
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

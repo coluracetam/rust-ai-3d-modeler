@@ -1644,7 +1644,9 @@ mod tests {
         let acc = run(&mut scene, "accept_revision", json!({ "revision_id": rid }));
         assert!(acc.ok, "{}", acc.message);
 
-        // Switching to a new project and undoing must restore Castle's name and comments.
+        // Project history restores the view too, including on the next reload from disk.
+        let view = json!({"target": [12.0, 3.0, -1.0], "distance": 26.0, "orthographic": true});
+        assert!(run(&mut scene, "set_camera_and_viewport", view.clone()).ok);
         let n2 = run(&mut scene, "new_project", json!({ "name": "Scratch" }));
         assert!(n2.ok, "{}", n2.message);
         assert_eq!(scene.project_name, "Scratch");
@@ -1653,6 +1655,10 @@ mod tests {
         assert!(u.ok, "{}", u.message);
         assert_eq!(scene.project_name, "Castle");
         assert!(scene.comments.iter().any(|cm| cm.id == cid));
+        let info = run(&mut scene, "get_scene_info", json!({}));
+        for field in ["target", "distance", "orthographic"] {
+            assert_eq!(info.data["camera"][field], view[field]);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

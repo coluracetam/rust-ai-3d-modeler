@@ -208,7 +208,7 @@ The studio has a single slim header (project menu, library, command search, undo
 - **Inspection:** Search parts, double-click to frame, isolate every selected object, save selections and camera views, ghost unselected geometry, or inspect interiors with a movable X/Y/Z section plane. Clipped-away surfaces cannot intercept picking.
 - **Measurements:** Inspect & measure lets you pick two points for distance or three for an angle at the middle point. Display units are meters, centimeters, millimeters, or inches; world coordinates remain meters. Attach measurements and dimension constraints to feedback.
 - **Agent activity:** Expensive live operations run in a background worker. The review panel shows the current operation, elapsed time, errors, and recent activity. Cancel discards the pending result without changing live geometry; the underlying computation may finish in the background. Cancel revision restores the geometry from before the whole revision.
-- **Undo:** Named revisions group agent geometry operations into one undo step. Undo preserves newer comments in the same project. The in-memory undo stack is session-local; persisted pending revisions can also be reverted after restarting.
+- **Undo and redo** treat each named revision as one step. Within a project, undo keeps newer comments and your current camera view. Undoing or redoing a project switch restores the view you had when you left that project. The undo history lasts for the session. You can also revert a saved pending revision after restarting.
 
 Example project in the new review workspace:
 

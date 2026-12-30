@@ -582,6 +582,11 @@ fn new_project_starts_blank_and_undo_restores_unsaved_work() {
     });
     e.camera.distance = 42.0;
     e.camera.aspect = 1.75;
+    e.camera.target = Vec3::new(15.0, 7.0, -4.0);
+    e.camera.orthographic = true;
+    let study = e.camera.clone();
+    // The last autosave need not have caught up with navigation.
+    e.scene.last_camera = Some(OrbitCamera::default());
     e.ui.clip_enabled = true;
     e.ui.measure_points.push(Vec3::ONE);
 
@@ -599,19 +604,58 @@ fn new_project_starts_blank_and_undo_restores_unsaved_work() {
     assert!(e.ui.scene_dirty_for_disk, "the blank project is persisted");
 
     // Neither project has a file path, but undo must still bring back the whole previous project.
+    e.camera.aspect = 1.25;
+    e.camera.distance = 9.0;
+    let fresh = e.camera.clone();
+    e.ui.measure_points.push(Vec3::X);
+    e.ui.focus_comment = Some(1);
     assert!(e.call("undo", json!({})).ok);
     assert_eq!(e.scene.project_name, "Chair study");
     assert_eq!(e.scene.objects.len(), 1);
     assert_eq!(e.scene.comments.len(), 1);
     assert_eq!(e.scene.saved_views.len(), 1);
+    assert_eq!(e.camera, OrbitCamera { aspect: 1.25, ..study });
+    assert!(e.ui.measure_points.is_empty() && e.ui.focus_comment.is_none());
 
+    e.camera.yaw = 0.125;
+    let revisited = e.camera.clone();
     assert!(e.call("redo", json!({})).ok);
     assert_eq!(e.scene.project_name, "Fresh start");
     assert!(e.scene.objects.is_empty() && e.scene.comments.is_empty());
+    assert_eq!(e.camera, fresh);
+    assert!(e.call("undo", json!({})).ok);
+    assert_eq!(e.camera, revisited);
 
     // Unnamed new projects get the default title.
     assert!(e.call("new_project", json!({})).ok);
     assert_eq!(e.scene.project_name, "Untitled project");
+}
+
+#[test]
+fn ordinary_edits_keep_the_current_view_and_open_project_history_restores_it() {
+    let dir = std::env::temp_dir().join(format!("spatial-camera-history-{}", std::process::id()));
+    project::set_test_folder("RUST_MODELER_PROJECTS", &dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Camera test.spatial.json");
+    let saved = OrbitCamera { target: Vec3::Y * 50.0, distance: 16.0, ..Default::default() };
+    project::save(&path, &Scene::empty(), &saved).unwrap();
+    let mut e = Editor::new();
+    assert!(e.call("add_primitive", json!({"shape":"cube"})).ok);
+    e.camera.target = Vec3::X * 90.0;
+    let mine = e.camera.clone();
+    e.ui.measure_points.push(Vec3::Y);
+    for tool in ["undo", "redo"] {
+        assert!(e.call(tool, json!({})).ok);
+        assert_eq!(e.camera, mine);
+        assert_eq!(e.ui.measure_points, [Vec3::Y]);
+    }
+    assert!(e.call("open_project", json!({"path":path})).ok);
+    assert_eq!(e.camera, saved);
+    assert!(e.call("undo", json!({})).ok);
+    assert_eq!(e.camera, mine);
+    assert!(e.call("redo", json!({})).ok);
+    assert_eq!(e.camera, saved);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

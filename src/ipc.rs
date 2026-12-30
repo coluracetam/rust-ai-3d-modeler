@@ -573,7 +573,7 @@ pub fn execute_ipc_command(
             req.tool
         ))
     });
-    if let Some((scene_before, history_before)) = before {
+    if let Some((mut scene_before, history_before)) = before {
         // A command that set the anchor itself has put it in the right place already.
         let kept = scene.pending_anchor == scene_before.pending_anchor;
         scene.carry_anchor(if kept { &scene_before.objects } else { &[] });
@@ -594,6 +594,11 @@ pub fn execute_ipc_command(
             }
         } else if req.tool == "batch" {
             let done = response.data["results"].as_array().into_iter().flatten().filter(|r| r["ok"] == true).count();
+            // Joining the steps replaces the open/new project snapshot with the start
+            // of the batch. Keep the view that belonged to that scene as well.
+            if scene.project_generation != scene_before.project_generation {
+                scene_before.last_camera = view_before.map(|(cam, ..)| cam);
+            }
             history.join_since(history_before, format!("Batch of {done} commands"), &scene_before);
         }
     }
@@ -775,6 +780,7 @@ fn dispatch(
                         }
                     }
                     crate::project::remember_recent(&crate::project::projects_dir(), &path);
+                    scene.last_camera = Some(camera.clone());
                     history.record("Open project", scene);
                     project.scene.project_path = Some(path.clone());
                     project.scene.project_generation = scene.project_generation + 1;
@@ -840,6 +846,7 @@ fn dispatch(
                     Err(e) => return IpcResponse::error(format!("Could not create the new project: {e}")),
                 }
             }
+            scene.last_camera = Some(camera.clone());
             history.record("New project", scene);
             let previous = std::mem::replace(scene, next);
             *camera = next_camera;
@@ -2164,27 +2171,33 @@ fn dispatch(
             IpcResponse::success("Updated camera and viewport settings", view)
         }
 
-        "undo" => {
-            if let Some(id) = args["history_id"].as_u64()
+        "undo" | "redo" => {
+            let undo = req.tool == "undo";
+            if undo && let Some(id) = args["history_id"].as_u64()
                 && history.undo_id() != Some(id)
             {
                 return IpcResponse::error("The action is no longer the latest undo step");
             }
-            if let Some(lbl) = history.undo(scene) {
-                ui_state.status_message = format!("Undid: {lbl}");
-                IpcResponse::success(format!("Undid action: {lbl}"), json!({ "undone": lbl }))
+            // History pushes the scene we leave onto the opposite stack. Capture the
+            // live camera there even if the last autosave predates the user's orbit.
+            let generation = scene.project_generation;
+            let previous = scene.last_camera.replace(camera.clone());
+            let label = if undo { history.undo(scene) } else { history.redo(scene) };
+            if scene.project_generation == generation {
+                scene.last_camera = previous;
             } else {
-                IpcResponse::error("Nothing to undo")
+                if let Some(view) = &scene.last_camera {
+                    *camera = OrbitCamera { aspect: camera.aspect, ..view.clone() };
+                }
+                scene.clip_plane = None;
+                reset_project_ui(ui_state);
             }
-        }
-
-        "redo" => {
-            if let Some(lbl) = history.redo(scene) {
-                ui_state.status_message = format!("Redid: {lbl}");
-                IpcResponse::success(format!("Redid action: {lbl}"), json!({ "redone": lbl }))
-            } else {
-                IpcResponse::error("Nothing to redo")
-            }
+            let Some(label) = label else {
+                return IpcResponse::error(format!("Nothing to {}", req.tool));
+            };
+            let (verb, key) = if undo { ("Undid", "undone") } else { ("Redid", "redone") };
+            ui_state.status_message = format!("{verb}: {label}");
+            IpcResponse::success(format!("{verb} action: {label}"), json!({ (key): label }))
         }
 
         "export_model" => {

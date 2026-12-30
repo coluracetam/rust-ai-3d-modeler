@@ -570,8 +570,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <h2>Undo and messages</h2>
 <p><kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change to the model and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> brings it back. The app remembers up to 40 steps, fewer in very large scenes, until you close the window.</p>
 <ul>
-  <li><b>It covers the model:</b> what the agent built, parts you deleted, assets you added, and opening another project.</li>
-  <li><b>It leaves your comments alone,</b> and also saved selections, saved views and the project's title.</li>
+  <li>Undo covers what the agent built, parts you deleted and assets you added. Your current view, comments, saved selections, saved views and project title stay in place.</li>
+  <li><b>Switching projects</b> also counts as a step. Undo or redo a switch and you return to the view you had when you left that project.</li>
   <li><b>It waits for the agent.</b> While a revision is being built or you compare one, undo is off.</li>
 </ul>
 <p>After you delete, add or decide something, a message appears for eight seconds. Where it has an <b>Undo</b> button, that takes the step back. This is also the way to get a deleted comment back. A red message says that something went wrong and stays until you close it. The line at the bottom of the 3D view tells you what the tool you picked does.</p>
