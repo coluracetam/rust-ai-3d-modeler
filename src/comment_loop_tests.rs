@@ -340,6 +340,109 @@ fn a_comment_on_a_dense_part_stays_short() {
 }
 
 #[test]
+fn a_scene_with_many_parts_stays_readable() {
+    let mut e = Editor::new();
+    let add = |from: usize, to: usize| {
+        let part = |i: usize| json!({"tool": "add_primitive", "args": {
+            "shape": "cube", "size": 0.5, "name": format!("Row {}/Block {i}", i / 30), "position": [i % 30, 0.25, i / 30],
+        }});
+        json!({ "commands": (from..to).map(part).collect::<Vec<_>>() })
+    };
+    let size = |answer: &Value| crate::mcp_content::compact(answer.clone()).len();
+    ok(&mut e, "clear_scene", json!({}));
+
+    // Up to 40 parts come with everything.
+    ok(&mut e, "batch", add(0, 40));
+    let few = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(few["objects"].as_array().unwrap().len(), 40);
+    assert!(few["objects"][39]["roughness"].is_number() && few["objects_note"].is_null(), "{few}");
+    assert_eq!(ok(&mut e, "check_mesh", json!({}))["parts"].as_array().unwrap().len(), 40);
+
+    // With more, all of them are named, with where they are.
+    ok(&mut e, "batch", add(40, 120));
+    let many = ok(&mut e, "get_scene_info", json!({}));
+    let parts = many["objects"].as_array().unwrap();
+    assert_eq!((parts.len(), &many["object_count"], &many["objects_left_out"]), (120, &json!(120), &Value::Null));
+    assert_eq!((&parts[31]["name"], &parts[31]["world_bounds_max"]), (&json!("Row 1/Block 31"), &json!([1.25, 0.5, 1.25])));
+    assert!(parts[31]["roughness"].is_null() && many["objects_note"].as_str().unwrap().contains("group"), "{many}");
+
+    // Naming the parts brings the details back.
+    let row = ok(&mut e, "get_scene_info", json!({ "group": "Row 1" }));
+    assert_eq!(row["objects"].as_array().unwrap().len(), 30);
+    assert_eq!((&row["objects"][1]["id"], &row["objects"][1]["position"]), (&parts[31]["id"], &json!([1.0, 0.25, 1.0])));
+    assert_eq!((&row["object_count"], &row["objects_note"]), (&json!(120), &Value::Null));
+    let two = ok(&mut e, "get_scene_info", json!({ "object_ids": [parts[3]["id"], parts[99]["id"]] }));
+    assert_eq!(two["objects"].as_array().unwrap().len(), 2);
+    assert!(!e.call("get_scene_info", json!({ "group": "Tower" })).ok);
+
+    // A very large scene is summed up by group, and the answer stops growing.
+    for from in [120, 320, 520] {
+        ok(&mut e, "batch", add(from, from + 200));
+    }
+    let large = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(large["objects"].as_array().unwrap().len(), 200);
+    assert_eq!(large["objects_left_out"], "520 more. Pass offset 200 to go on, or a group");
+    let last = ok(&mut e, "get_scene_info", json!({ "offset": 600 }));
+    assert_eq!((last["objects"].as_array().unwrap().len(), &last["objects_left_out"]), (120, &Value::Null));
+    assert_eq!(last["objects"][119]["name"], "Row 23/Block 719");
+    assert_eq!(large["groups"].as_array().unwrap().len(), 24);
+    assert_eq!(large["groups"][23], json!({
+        "group": "Row 23", "parts": 30, "triangles": 360,
+        "world_bounds_min": [-0.25, 0.0, 22.75], "world_bounds_max": [29.25, 0.5, 23.25],
+    }));
+    assert!(large["groups_left_out"].is_null());
+    assert!(size(&large) < 40_000, "{} characters", size(&large));
+
+    // Checking the meshes lists the parts with something to fix, and counts the others.
+    let id = large["objects"][7]["id"].clone();
+    ok(&mut e, "select_faces", json!({ "object_id": id, "mode": "indices", "faces": [0] }));
+    ok(&mut e, "edit_mesh", json!({ "object_id": id, "operation": "delete_selected" }));
+    let checked = ok(&mut e, "check_mesh", json!({}));
+    let listed = checked["parts"].as_array().unwrap();
+    assert_eq!((listed.len(), &listed[0]["object_id"], &checked["parts_with_issues"]), (1, &id, &json!(1)), "{listed:?}");
+    assert_eq!(checked["parts_left_out"], "719 without issues");
+    assert!(size(&checked) < 20_000, "{} characters", size(&checked));
+
+    // When more of them have something to fix than an answer holds, the rest can be asked for.
+    let broken: Vec<Value> = last["objects"].as_array().unwrap()[..99].iter().map(|o| o["id"].clone()).collect();
+    for ids in broken.chunks(50) {
+        let open = ids.iter().flat_map(|id| {
+            [
+                json!({"tool": "select_faces", "args": {"object_id": id, "mode": "indices", "faces": [0]}}),
+                json!({"tool": "edit_mesh", "args": {"object_id": id, "operation": "delete_selected"}}),
+            ]
+        });
+        ok(&mut e, "batch", json!({ "commands": open.collect::<Vec<_>>() }));
+    }
+    let mut found = Vec::new();
+    for (offset, listed, left_out) in [
+        (0, 40, "60 with issues and 620 without. Pass offset 40 to go on"),
+        (40, 40, "20 with issues and 620 without. Pass offset 80 to go on"),
+        (80, 20, "620 without issues"),
+        (500, 0, "620 without issues"),
+    ] {
+        let page = ok(&mut e, "check_mesh", json!({ "offset": offset }));
+        let parts = page["parts"].as_array().unwrap();
+        assert_eq!((parts.len(), &page["parts_left_out"], &page["parts_with_issues"]), (listed, &json!(left_out), &json!(100)));
+        found.extend(parts.iter().map(|p| p["object_id"].clone()));
+    }
+    assert_eq!(found, [vec![id.clone()], broken].concat());
+    // One part is checked whatever the offset.
+    let one = ok(&mut e, "check_mesh", json!({ "object_id": id, "offset": 40 }));
+    assert_eq!(one["parts"].as_array().unwrap().len(), 1);
+
+    // An answer that does not sum up every group says so.
+    ok(&mut e, "clear_scene", json!({}));
+    for from in [0, 105] {
+        let part = |i: usize| json!({"tool": "add_primitive", "args": {"shape": "cube", "name": format!("Tent {}/Part {i}", i / 2)}});
+        ok(&mut e, "batch", json!({ "commands": (from..from + 105).map(part).collect::<Vec<_>>() }));
+    }
+    let tents = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(tents["groups"].as_array().unwrap().len(), 100);
+    assert_eq!(tents["groups_left_out"], "5 more. Their parts are listed with the next offsets");
+}
+
+#[test]
 fn moving_the_camera_answers_with_the_camera_only() {
     let mut e = Editor::new();
     let view = ok(&mut e, "set_camera_and_viewport", json!({ "yaw_deg": 90, "distance": 7.5, "shading": "clay" }));

@@ -687,7 +687,7 @@ pub fn dispatch(
             } else {
                 None
             };
-            let reports: Vec<Value> = scene
+            let mut reports: Vec<Value> = scene
                 .objects
                 .iter()
                 .enumerate()
@@ -733,26 +733,40 @@ pub fn dispatch(
                 }
                 floating = crate::floating::find(scene);
             }
-            let problems = reports
-                .iter()
-                .filter(|r| r["issues"].as_array().is_some_and(|a| !a.is_empty()))
-                .count();
+            let has_issues = |r: &Value| r["issues"].as_array().is_some_and(|a| !a.is_empty());
+            let (checked, problems) = (reports.len(), reports.iter().filter(|r| has_issues(r)).count());
+            // Of many parts, the ones that are fine are not worth reading, and the others come in pages.
+            let mut left_out = None;
+            if checked > crate::ipc::DETAILED_PARTS {
+                reports.retain(has_issues);
+                reports.drain(..usize_arg(args, "offset", 0).min(problems));
+                let more = reports.len().saturating_sub(crate::ipc::DETAILED_PARTS);
+                reports.truncate(crate::ipc::DETAILED_PARTS);
+                let fine = checked - problems;
+                left_out = match (more, fine) {
+                    (0, 0) => None,
+                    (0, _) => Some(format!("{fine} without issues")),
+                    _ => Some(format!("{more} with issues and {fine} without. Pass offset {} to go on", problems - more)),
+                };
+            }
+            let mut data = json!({
+                "parts": reports,
+                "weight": weight_report(scene, args["triangle_budget"].as_u64().map(|b| b as usize)),
+                "parts_with_issues": problems,
+                "bounding_box_overlaps": overlaps,
+                "floating_parts": crate::floating::report(scene, &floating),
+                "note": "Overlaps compare bounding boxes, so parts that are meant to interlock are listed too. Floating parts are compared by their real surfaces: nothing holds them up, neither the ground (y = 0) nor a part that stands on it. `gap` is how far they are from `nearest`; leave them if they are meant to hover.",
+            });
+            if let Some(left_out) = left_out {
+                data["parts_left_out"] = json!(left_out);
+            }
             IpcResponse::success(
                 format!(
-                    "Checked {} part(s): {} with issues, {} bounding-box overlaps, {} floating",
-                    reports.len(),
-                    problems,
+                    "Checked {checked} part(s): {problems} with issues, {} bounding-box overlaps, {} floating",
                     overlaps.len(),
                     floating.len()
                 ),
-                json!({
-                    "parts": reports,
-                    "weight": weight_report(scene, args["triangle_budget"].as_u64().map(|b| b as usize)),
-                    "parts_with_issues": problems,
-                    "bounding_box_overlaps": overlaps,
-                    "floating_parts": crate::floating::report(scene, &floating),
-                    "note": "Overlaps compare bounding boxes, so parts that are meant to interlock are listed too. Floating parts are compared by their real surfaces: nothing holds them up, neither the ground (y = 0) nor a part that stands on it. `gap` is how far they are from `nearest`; leave them if they are meant to hover.",
-                }),
+                data,
             )
         }
 
