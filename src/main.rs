@@ -21,6 +21,7 @@ pub mod io;
 pub mod ipc;
 mod ipc_transport;
 pub mod library;
+pub mod library_feedback;
 mod listen;
 mod live_merge;
 mod logo;
@@ -328,9 +329,9 @@ impl ModelerApp {
         let scene_changed = result.response.ok && !ipc::is_read_only(&operation.tool);
         // Comments the user wrote while the command ran. The agent has not seen them, and one it
         // added itself may have got the same number.
-        let known = &operation.before.scene.comments;
+        let known = &operation.before.scene;
         let mut written: Vec<u64> =
-            self.scene.comments.iter().map(|c| c.id).filter(|id| !known.iter().any(|c| c.id == *id)).collect();
+            self.scene.every_comment().map(|c| c.id).filter(|&id| known.comment(id).is_none()).collect();
         if scene_changed {
             let (before, after) = (&operation.before, result.after);
             let switched = live_merge::merge(&mut self.scene, &before.scene, after.scene);

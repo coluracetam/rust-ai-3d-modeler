@@ -451,3 +451,70 @@ fn ui_preview_agent() {
     shot(&mut s, "asks");
     panel_strips(&dir, 2.0, 432.0);
 }
+
+/// Feedback on the library, from the comment button to the verdict, in a large and a small window.
+#[test]
+#[ignore = "writes pictures of feedback on the library to UI_PREVIEW"]
+fn ui_preview_library() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder")).join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("library-{}", std::process::id()));
+    crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+    let mut s = Studio::new(reading_corner(), 1440.0, 900.0, 2.0);
+    for (name, group, place) in [
+        ("Side table", "Table", "Reading room/Furniture"),
+        ("Bookcase", "Bookcase", "Reading room/Furniture"),
+        ("Desk lamp", "Lamp", "Reading room/Lighting"),
+        ("Oak floor", "Floor", "Castle game"),
+    ] {
+        s.agent("library_save_asset", json!({"name": name, "group": group, "collection": place}));
+    }
+    let mut n = 0;
+    let mut shot = |s: &mut Studio, name: &str| {
+        n += 1;
+        s.settle();
+        s.save(&dir.join(format!("{n:02}-{name}.png")));
+    };
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    open_library(&mut s.state);
+    shot(&mut s, "library");
+    s.click_first("Furniture");
+    s.click_first(&icon_text(icon::CHAT_CIRCLE_TEXT, "Comment"));
+    s.type_text("These should look like one set. Give the bookcase the same light wood as the side table.");
+    shot(&mut s, "writing");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    shot(&mut s, "draft");
+    s.click("All assets");
+    s.state.library.notes.write(LibraryPlace::Asset("Reading room/Lighting/Desk lamp".into()));
+    s.settle();
+    s.type_text("Add a round foot.");
+    s.key(Key::Enter, Modifiers::COMMAND);
+    shot(&mut s, "two-drafts");
+    s.click("Send all");
+    s.agent("get_comments", json!({}));
+    let ids: Vec<u64> = s.scene.library.comments.iter().map(|c| c.id).collect();
+    s.agent("report_progress", json!({"text": "Matching the wood of the bookcase", "comment_id": ids[0]}));
+    shot(&mut s, "working");
+    s.agent("update_comment", json!({"comment_id": ids[0], "status": "ready_for_review", "reply": "The bookcase has the light wood of the side table now, on the frame and the shelves."}));
+    s.agent("update_comment", json!({"comment_id": ids[1], "reply": "How wide should the foot be?"}));
+    s.agent("get_feedback_state", json!({"new_wait": true}));
+    s.click_first("Reading room");
+    shot(&mut s, "answered");
+    s.key(Key::Escape, Modifiers::NONE);
+    shot(&mut s, "panel");
+    s.click_first("Show in library");
+    shot(&mut s, "shown");
+    s.click("Mark done");
+    shot(&mut s, "done");
+
+    let mut small = Studio::new(reading_corner(), 1100.0, 700.0, 2.0);
+    open_library(&mut small.state);
+    small.settle();
+    small.click_first("Furniture");
+    small.click_first(icon::CHAT_CIRCLE_TEXT);
+    small.save(&dir.join("small-writing.png"));
+    small.key(Key::Escape, Modifiers::NONE);
+    small.save(&dir.join("small.png"));
+    let _ = std::fs::remove_dir_all(&root);
+}

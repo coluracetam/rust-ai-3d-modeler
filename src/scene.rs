@@ -447,6 +447,52 @@ impl CommentReply {
 }
 
 impl SpatialComment {
+    /// A comment without a place in the scene.
+    pub fn general(id: u64, text: impl Into<String>) -> Self {
+        Self {
+            status: CommentStatus::Open,
+            replies: Vec::new(),
+            id,
+            is_general: true,
+            object_id: 0,
+            object_name: "General Scene".to_string(),
+            world_anchor: Vec3::ZERO,
+            local_anchor: Vec3::ZERO,
+            surface_normal: Vec3::Y,
+            selection_radius: 0.0,
+            selected_faces: Vec::new(),
+            local_bounds_min: Vec3::ZERO,
+            local_bounds_max: Vec3::ZERO,
+            targets: Shared::default(),
+            volume: None,
+            comment: text.into(),
+            resolved: false,
+            agent_reply: None,
+            draft: false,
+            at: now_seconds(),
+            attachments: Vec::new(),
+            library: None,
+        }
+    }
+
+    pub fn set_status(&mut self, status: CommentStatus) {
+        self.status = status;
+        self.resolved = status == CommentStatus::Accepted;
+    }
+
+    /// Adds a message to the thread. What the user writes reopens a comment that was already done.
+    /// Says whether an agent has to hear of it.
+    pub fn reply(&mut self, author: &str, text: &str) -> bool {
+        self.replies.push(CommentReply::new(author, text));
+        if !is_user(author) {
+            return false;
+        }
+        if self.resolved {
+            self.set_status(CommentStatus::Open);
+        }
+        !self.draft
+    }
+
     /// The next move is the agent's: this was sent, and the last word in it is the user's.
     pub fn awaits_agent(&self) -> bool {
         !self.draft
@@ -544,6 +590,9 @@ pub struct SpatialComment {
     /// Reference images (absolute paths) the user attached for the agent.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// The place in the asset library it is about. These comments are kept with the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<crate::library_feedback::LibraryPlace>,
 }
 
 fn default_next_comment_id() -> u64 {
@@ -571,6 +620,9 @@ pub struct Scene {
     /// Incremented each time the user sends comments to the agent (`wait_for_feedback`).
     #[serde(default)]
     pub feedback_batch: u64,
+    /// The comments on the asset library, which belong to no project.
+    #[serde(skip)]
+    pub library: crate::library_feedback::LibraryFeedback,
     #[serde(skip)]
     pub preview_revision: Option<(u64, bool)>,
     #[serde(skip)]
@@ -644,6 +696,7 @@ impl Default for Scene {
             saved_selections: Vec::new(),
             saved_views: Vec::new(),
             feedback_batch: 0,
+            library: Default::default(),
             preview_revision: None,
             highlight_changes: false,
             clip_plane: None,
@@ -691,6 +744,7 @@ impl Scene {
             saved_selections: Vec::new(),
             saved_views: Vec::new(),
             feedback_batch: 0,
+            library: Default::default(),
             preview_revision: None,
             highlight_changes: false,
             clip_plane: None,
@@ -843,9 +897,23 @@ impl Scene {
         Ok(())
     }
 
-    /// Unsent comments the user is still writing.
+    /// The comments of this project, then those on the library.
+    pub fn every_comment(&self) -> impl DoubleEndedIterator<Item = &SpatialComment> {
+        self.comments.iter().chain(&self.library.comments)
+    }
+
+    pub fn comment(&self, id: u64) -> Option<&SpatialComment> {
+        self.every_comment().find(|c| c.id == id)
+    }
+
+    /// Grows with everything the user sends, here or about the library.
+    pub fn batch(&self) -> u64 {
+        self.feedback_batch + self.library.batch
+    }
+
+    /// Unsent comments the user is still writing, those on the library included.
     pub fn draft_count(&self) -> usize {
-        self.comments.iter().filter(|c| c.draft && !c.resolved).count()
+        self.every_comment().filter(|c| c.draft && !c.resolved).count()
     }
 
     /// Release all draft comments to the agent as one batch. Returns how many were sent.
@@ -882,15 +950,8 @@ impl Scene {
     /// comment that was already done.
     pub fn add_reply(&mut self, id: u64, author: &str, text: &str) -> Result<(), String> {
         let c = self.comments.iter_mut().find(|c| c.id == id).ok_or("Comment not found")?;
-        c.replies.push(CommentReply::new(author, text));
-        if is_user(author) {
-            if c.resolved {
-                c.resolved = false;
-                c.status = CommentStatus::Open;
-            }
-            if !c.draft {
-                self.wake_agent();
-            }
+        if c.reply(author, text) {
+            self.wake_agent();
         }
         Ok(())
     }
@@ -901,8 +962,7 @@ impl Scene {
             .iter_mut()
             .find(|c| c.id == id)
             .ok_or("Comment not found")?;
-        c.status = status;
-        c.resolved = status == CommentStatus::Accepted;
+        c.set_status(status);
         Ok(())
     }
 
@@ -1781,6 +1841,7 @@ impl Scene {
                 draft: false,
                 at: now_seconds(),
                 attachments: Vec::new(),
+                library: None,
             };
             self.comments.push(item.clone());
             self.active_comment_id = Some(cid);
@@ -1816,6 +1877,7 @@ impl Scene {
             draft: false,
             at: now_seconds(),
             attachments: Vec::new(),
+            library: None,
         };
 
         self.comments.push(item.clone());
@@ -1828,29 +1890,7 @@ impl Scene {
         let cid = self.next_comment_id.max(1);
         self.next_comment_id = cid + 1;
 
-        let item = SpatialComment {
-            status: CommentStatus::Open,
-            replies: Vec::new(),
-            id: cid,
-            is_general: true,
-            object_id: 0,
-            object_name: "General Scene".to_string(),
-            world_anchor: Vec3::ZERO,
-            local_anchor: Vec3::ZERO,
-            surface_normal: Vec3::Y,
-            selection_radius: 0.0,
-            selected_faces: Vec::new(),
-            local_bounds_min: Vec3::ZERO,
-            local_bounds_max: Vec3::ZERO,
-            targets: Shared::default(),
-            volume: None,
-            comment: comment_text.into(),
-            resolved: false,
-            agent_reply: None,
-            draft: false,
-            at: now_seconds(),
-            attachments: Vec::new(),
-        };
+        let item = SpatialComment::general(cid, comment_text);
 
         self.comments.push(item.clone());
         self.active_comment_id = Some(cid);

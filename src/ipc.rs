@@ -545,6 +545,7 @@ pub fn execute_ipc_command(
         }
         _ => req,
     };
+    scene.library.sync();
     // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
     let undone_on_error = is_geometry_tool(&req.tool) || req.tool == "batch";
     let before = (!is_read_only(&req.tool)).then(|| (scene.clone(), history.clone()));
@@ -662,6 +663,9 @@ fn dispatch(
     show_grid: &mut bool,
 ) -> IpcResponse {
     let args = &req.args;
+    if let Some(response) = crate::library_feedback::dispatch(req, scene) {
+        return response;
+    }
     if scene
         .revisions
         .iter()
@@ -1014,7 +1018,7 @@ fn dispatch(
                 return IpcResponse::error("Say in `text` what you are doing now");
             }
             if let Some(id) = args["comment_id"].as_u64()
-                && !scene.comments.iter().any(|c| c.id == id)
+                && scene.comment(id).is_none()
             {
                 return IpcResponse::error(format!("There is no comment {id}"));
             }
@@ -2511,30 +2515,27 @@ fn dispatch(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let comments: Vec<Value> = scene
-                .comments
-                .iter()
-                .filter(|c| include_resolved || !c.resolved)
-                .filter(|c| include_drafts || !c.draft)
-                .map(|c| comment_for_agent(scene, c))
-                .collect();
+            let wanted = |c: &&SpatialComment| (include_resolved || !c.resolved) && (include_drafts || !c.draft);
+            let mut comments: Vec<Value> =
+                scene.comments.iter().filter(wanted).map(|c| comment_for_agent(scene, c)).collect();
+            let on_library = crate::library_feedback::for_agent(scene.library.comments.iter().filter(wanted));
+            let listed = on_library.len();
+            comments.extend(on_library);
 
-            IpcResponse::success(
-                format!("Retrieved {} comment(s)", comments.len()),
-                json!({
-                    "count": comments.len(),
-                    "comments": comments,
-                    "feedback_batch": scene.feedback_batch,
-                    "drafts_pending": scene.draft_count(),
-                    "last_review": scene.last_review(),
-                }),
-            )
+            let mut data = json!({
+                "count": comments.len(),
+                "comments": comments,
+                "feedback_batch": scene.batch(),
+                "drafts_pending": scene.draft_count(),
+                "last_review": scene.last_review(),
+            });
+            crate::library_feedback::explain(&mut data, listed, &scene.library);
+            IpcResponse::success(format!("Retrieved {} comment(s)", data["count"]), data)
         }
 
         "get_feedback_state" => {
             let open = scene
-                .comments
-                .iter()
+                .every_comment()
                 .filter(|c| {
                     !c.draft
                         && !c.resolved
@@ -2544,7 +2545,7 @@ fn dispatch(
             IpcResponse::success(
                 "Feedback state",
                 json!({
-                    "feedback_batch": scene.feedback_batch,
+                    "feedback_batch": scene.batch(),
                     "open_comments": open,
                     "drafts_pending": scene.draft_count(),
                     // No revision can begin until the user has decided about this one.
@@ -2560,10 +2561,13 @@ fn dispatch(
         }
 
         "send_comments" => {
-            let n = scene.send_drafts();
+            let n = match scene.library.send(None) {
+                Ok(on_library) => on_library + scene.send_drafts(),
+                Err(e) => return IpcResponse::error(e),
+            };
             IpcResponse::success(
                 format!("Sent {n} comment(s) to the agent"),
-                json!({"sent": n, "feedback_batch": scene.feedback_batch}),
+                json!({"sent": n, "feedback_batch": scene.batch()}),
             )
         }
 
@@ -2580,7 +2584,7 @@ fn dispatch(
                     history.record("Request changes", &before);
                     IpcResponse::success(
                         "Revision reverted; the comment is open again with your notes",
-                        json!({"revision_id": id, "feedback_batch": scene.feedback_batch}),
+                        json!({"revision_id": id, "feedback_batch": scene.batch()}),
                     )
                 }
                 Err(e) => IpcResponse::error(e),

@@ -168,6 +168,9 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
                 .get("comment_id")
                 .and_then(|v| v.as_u64())
                 .ok_or("frame=comment needs comment_id")?;
+            if crate::library_feedback::is_library(id) {
+                return Err(crate::library_feedback::not_in_scene(id));
+            }
             let c = scene
                 .comments
                 .iter()

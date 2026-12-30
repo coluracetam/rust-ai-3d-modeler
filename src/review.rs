@@ -278,6 +278,9 @@ impl Scene {
 
     fn check_comments(&self, ids: &[u64]) -> Result<(), String> {
         for &id in ids {
+            if crate::library_feedback::is_library(id) {
+                return Err(crate::library_feedback::not_in_scene(id));
+            }
             let Some(c) = self.comments.iter().find(|c| c.id == id) else {
                 return Err(format!("Comment #{id} not found"));
             };

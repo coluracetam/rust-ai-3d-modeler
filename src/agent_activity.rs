@@ -239,7 +239,7 @@ impl AgentActivity {
 
     /// The agent has been given these comments.
     pub fn read_comments(&mut self, scene: &Scene) {
-        self.read = scene.comments.iter().filter(|c| !c.draft).map(|c| (c.id, version(c))).collect();
+        self.read = scene.every_comment().filter(|c| !c.draft).map(|c| (c.id, version(c))).collect();
     }
 
     /// Takes over what an agent was given by a command that ran on a copy of the scene, in the
@@ -256,10 +256,10 @@ impl AgentActivity {
         self.read.get(&c.id) == Some(&version(c))
     }
 
-    /// Another project was opened.
+    /// Another project was opened. The comments on the library stay the same.
     pub fn forget_comments(&mut self) {
-        self.read.clear();
-        self.focus = None;
+        self.read.retain(|&id, _| crate::library_feedback::is_library(id));
+        self.focus = self.focus.filter(|&id| crate::library_feedback::is_library(id));
         self.note = None;
     }
 
@@ -296,7 +296,7 @@ impl AgentActivity {
         let open = scene.revisions.iter().rev().find(|r| r.status == RevisionStatus::InProgress);
         // The next revision has to wait until the user has reviewed this one.
         let blocked = scene.revisions.iter().any(|r| r.status == RevisionStatus::ReadyForReview);
-        let to_do = || scene.comments.iter().filter(|c| c.awaits_agent() && self.has_read(c));
+        let to_do = || scene.every_comment().filter(|c| c.awaits_agent() && self.has_read(c));
         let listening = self.listening.is_some_and(|t| ago(t) < LISTENING);
         if self.running.is_none() && open.is_none() && listening && self.turn.is_none() {
             return Presence::Listening;
@@ -318,7 +318,7 @@ impl AgentActivity {
         let current = self.running.is_some() || last < SETTLE;
         // Once it has answered, it thinks about something else.
         let focus = self.focus.filter(|id| {
-            scene.comments.iter().any(|c| c.id == *id && !c.resolved && (current || open.is_some() || c.awaits_agent()))
+            scene.every_comment().any(|c| c.id == *id && !c.resolved && (current || open.is_some() || c.awaits_agent()))
         });
         let comments = match (focus, open) {
             (Some(id), None) => vec![id],
@@ -371,7 +371,7 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
         one.or_else(|| named("group")).or_else(several).unwrap_or_else(|| "the selected part".into())
     };
     let new = |kind: &str| named("name").unwrap_or_else(|| kind.to_string());
-    let about = args["comment_id"].as_u64().map(|id| format!(" #{id:02}"));
+    let about = args["comment_id"].as_u64().map(|id| format!(" {}", crate::library_feedback::tag(id)));
     let (phase, text) = match tool {
         "get_comments" | "wait_for_feedback" => (Reading, "Reading your comments".into()),
         "select_comment_region" => (Reading, format!("Finding the place you marked in{}", about.unwrap_or(" a comment".into()))),
