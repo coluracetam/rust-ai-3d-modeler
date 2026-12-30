@@ -45,18 +45,16 @@ pub fn closest_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f32; 3] {
 
 /// Whether the segment from `p` to `q` goes through triangle `abc`.
 fn pierces(p: Vec3, q: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
-    let (along, e1, e2) = (q - p, b - a, c - a);
-    let h = along.cross(e2);
-    let det = e1.dot(h);
-    if det == 0.0 {
+    let normal = (b - a).cross(c - a);
+    // Looking at the side of each end first keeps rounding out of it: along a segment that runs
+    // beside the triangle, the place where it meets the plane is noise and can be anywhere.
+    let (from, to) = (normal.dot(p - a), normal.dot(q - a));
+    if (from > 0.0 && to > 0.0) || (from < 0.0 && to < 0.0) || from == to {
         return false;
     }
-    let s = p - a;
-    let u = s.dot(h) / det;
-    let across = s.cross(e1);
-    let v = along.dot(across) / det;
-    let t = e2.dot(across) / det;
-    u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)
+    let at = p + (q - p) * (from / (from - to));
+    let within = |a: Vec3, b: Vec3| (b - a).cross(at - a).dot(normal) >= 0.0;
+    within(a, b) && within(b, c) && within(c, a)
 }
 
 /// Squared distance between the segments `p1 q1` and `p2 q2`.
@@ -477,6 +475,19 @@ mod tests {
             crossing += usize::from(gap == 0.0);
         }
         assert!((20..380).contains(&crossing), "both kinds are covered: {crossing}");
+    }
+
+    #[test]
+    fn boxes_turned_together_keep_their_distance() {
+        let cube = Mesh::cube(1.8);
+        let tris = triangles(&cube);
+        for step in 0..360 {
+            let turn = glam::Quat::from_euler(glam::EulerRot::XYZ, 0.0, (step as f32).to_radians(), (step / 90) as f32);
+            let place = |at: Vec3| cube.positions.iter().map(|&p| turn * (p + at)).collect::<Vec<_>>();
+            let (low, high) = (place(Vec3::ZERO), place(Vec3::new(0.3, 2.0, 0.0)));
+            let gap = Bvh::new(&low, &tris).gap(&low, &Bvh::new(&high, &tris), &high, 0.0, f32::INFINITY);
+            assert!((gap.unwrap() - 0.2).abs() < 1e-4, "{gap:?} after {step} degrees");
+        }
     }
 
     #[test]

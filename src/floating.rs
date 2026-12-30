@@ -226,6 +226,22 @@ mod tests {
     }
 
     #[test]
+    fn a_part_beside_another_floats_whichever_way_both_are_turned() {
+        for degrees in 0..360 {
+            let mut scene = Scene::empty();
+            let turn = glam::Quat::from_rotation_y((degrees as f32).to_radians());
+            // The boxes around them overlap at most angles.
+            for (name, at) in [("Post", Vec3::new(0.0, 0.5, 0.0)), ("Crate", Vec3::new(1.2, 1.0, 0.0))] {
+                let i = add(&mut scene, name, Mesh::cube(1.0), (turn * at).into());
+                scene.objects[i].transform.rotation_deg.y = degrees as f32;
+            }
+            assert_eq!(names(&scene), [["Crate"]], "after {degrees} degrees");
+            let gap = find(&scene)[0].nearest.unwrap().1;
+            assert!((gap - 0.2).abs() < 1e-4, "{gap} after {degrees} degrees");
+        }
+    }
+
+    #[test]
     fn parts_that_only_hold_each_other_float_together() {
         let mut scene = Scene::empty();
         add(&mut scene, "Box on the ground", Mesh::cube(1.0), [0.0, 0.5, 0.0]);
