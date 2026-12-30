@@ -401,6 +401,34 @@ fn a_scene_with_many_parts_stays_readable() {
     assert_eq!((listed.len(), &listed[0]["object_id"], &checked["parts_with_issues"]), (1, &id, &json!(1)), "{listed:?}");
     assert_eq!(checked["parts_left_out"], "719 without issues");
     assert!(size(&checked) < 20_000, "{} characters", size(&checked));
+
+    // When more of them have something to fix than an answer holds, the rest can be asked for.
+    let broken: Vec<Value> = last["objects"].as_array().unwrap()[..99].iter().map(|o| o["id"].clone()).collect();
+    for ids in broken.chunks(50) {
+        let open = ids.iter().flat_map(|id| {
+            [
+                json!({"tool": "select_faces", "args": {"object_id": id, "mode": "indices", "faces": [0]}}),
+                json!({"tool": "edit_mesh", "args": {"object_id": id, "operation": "delete_selected"}}),
+            ]
+        });
+        ok(&mut e, "batch", json!({ "commands": open.collect::<Vec<_>>() }));
+    }
+    let mut found = Vec::new();
+    for (offset, listed, left_out) in [
+        (0, 40, "60 with issues and 620 without. Pass offset 40 to go on"),
+        (40, 40, "20 with issues and 620 without. Pass offset 80 to go on"),
+        (80, 20, "620 without issues"),
+        (500, 0, "620 without issues"),
+    ] {
+        let page = ok(&mut e, "check_mesh", json!({ "offset": offset }));
+        let parts = page["parts"].as_array().unwrap();
+        assert_eq!((parts.len(), &page["parts_left_out"], &page["parts_with_issues"]), (listed, &json!(left_out), &json!(100)));
+        found.extend(parts.iter().map(|p| p["object_id"].clone()));
+    }
+    assert_eq!(found, [vec![id.clone()], broken].concat());
+    // One part is checked whatever the offset.
+    let one = ok(&mut e, "check_mesh", json!({ "object_id": id, "offset": 40 }));
+    assert_eq!(one["parts"].as_array().unwrap().len(), 1);
 }
 
 #[test]
