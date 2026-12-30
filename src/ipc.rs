@@ -655,6 +655,8 @@ pub fn execute_ipc_command(
         }
     }));
     let crashed = answer.is_err();
+    // The files a batch gave to projects that had none, which go when it is taken back.
+    let created: Vec<String> = answer.iter().filter(|_| req.tool == "batch").flat_map(|r| created_files(&r.data)).collect();
     let mut response = answer.unwrap_or_else(|_| {
         IpcResponse::error(format!(
             "{} stopped because of an error in the app, and nothing was changed. Try it with other values",
@@ -674,6 +676,7 @@ pub fn execute_ipc_command(
         if !response.ok && (undone_on_error || crashed) {
             *scene = scene_before;
             *history = history_before;
+            created.iter().for_each(|path| crate::project::take_back_file(path));
             if let Some((cam, sh, wf, gr)) = view_before {
                 *camera = cam;
                 *shading = sh;
@@ -702,6 +705,12 @@ pub fn execute_ipc_command(
         ui_state.last_error = Some(response.message.clone());
     }
     response
+}
+
+/// The new project files among the results of a batch.
+fn created_files(batch: &Value) -> Vec<String> {
+    let results = batch["results"].as_array().into_iter().flatten().filter(|r| r["data"]["created"] == true);
+    results.filter_map(|r| r["data"]["path"].as_str().map(String::from)).collect()
 }
 
 /// Refuses a result that could be saved but not opened again. Parts whose geometry is still the
@@ -806,33 +815,32 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .or_else(|| scene.project_path.clone());
-            let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
-                return IpcResponse::error("Choose a project file path");
+            let created = path.is_none();
+            let saved = match path {
+                None => crate::project::create_file(scene, camera),
+                Some(path) if path.trim().is_empty() => Err("Choose a project file path".into()),
+                Some(path) => crate::project::absolute_path(&path).and_then(|path| {
+                    // The projects folder is only made when the first project goes there.
+                    let projects = crate::project::projects_dir();
+                    if Path::new(&path).parent() == Some(&projects) {
+                        let _ = std::fs::create_dir_all(&projects);
+                    }
+                    let old_path = scene.project_path.replace(path.clone());
+                    crate::project::save(Path::new(&path), scene, camera)
+                        .inspect_err(|_| scene.project_path = old_path)
+                        .map(|()| path)
+                }),
             };
-            let path = match crate::project::absolute_path(&path) {
-                Ok(p) => p,
-                Err(e) => return IpcResponse::error(e),
-            };
-            // The projects folder is only made when the first project goes there.
-            let projects = crate::project::projects_dir();
-            if Path::new(&path).parent() == Some(&projects) {
-                let _ = std::fs::create_dir_all(&projects);
-            }
-            let old_path = scene.project_path.clone();
-            scene.project_path = Some(path.clone());
-            match crate::project::save(Path::new(&path), scene, camera) {
-                Ok(()) => {
+            match saved {
+                Ok(path) => {
                     crate::project::remember_recent(&crate::project::projects_dir(), &path);
                     if args["thumbnail"].as_bool().unwrap_or(false) {
                         let _ = crate::project::render_thumbnail(scene, camera, Path::new(&path));
                     }
                     ui_state.status_message = format!("Saved {path}");
-                    IpcResponse::success("Project saved", json!({"path":path}))
+                    IpcResponse::success("Project saved", json!({"path": path, "created": created}))
                 }
-                Err(e) => {
-                    scene.project_path = old_path;
-                    IpcResponse::error(e)
-                }
+                Err(e) => IpcResponse::error(e),
             }
         }
         "open_project" => {
