@@ -273,8 +273,8 @@ fn main_facts(scene: &Scene, idx: usize) -> Value {
     facts
 }
 
-/// The groups among `parts` (`Group/Part` names), in the order of the scene.
-fn sum_up_groups(scene: &Scene, parts: &[usize]) -> Vec<Value> {
+/// The groups among `parts` (`Group/Part` names), in the order of the scene, and how many are left out.
+fn sum_up_groups(scene: &Scene, parts: &[usize]) -> (Vec<Value>, usize) {
     use crate::agent_tools::{parts_bounds, round3, triangle_count};
     let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
     let mut places: HashMap<&str, usize> = HashMap::new();
@@ -296,7 +296,8 @@ fn sum_up_groups(scene: &Scene, parts: &[usize]) -> Vec<Value> {
             "world_bounds_max": bounds.map(|b| round3(b.1)),
         })
     };
-    groups.into_iter().take(LISTED_GROUPS).map(describe).collect()
+    let left_out = groups.len().saturating_sub(LISTED_GROUPS);
+    (groups.into_iter().take(LISTED_GROUPS).map(describe).collect(), left_out)
 }
 
 /// With more parts than this an answer keeps to the main facts of each. A part with every detail
@@ -408,7 +409,11 @@ pub fn summarize_scene(
         info["objects_left_out"] = json!(format!("{} more. Pass offset {next} to go on, or a group", parts.len() - next));
     }
     if parts.len() > LISTED_PARTS && offset == 0 {
-        info["groups"] = json!(sum_up_groups(scene, parts));
+        let (groups, left_out) = sum_up_groups(scene, parts);
+        info["groups"] = json!(groups);
+        if left_out > 0 {
+            info["groups_left_out"] = json!(format!("{left_out} more. Their parts are listed with the next offsets"));
+        }
     }
     info
 }

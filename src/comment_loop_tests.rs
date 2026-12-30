@@ -390,6 +390,7 @@ fn a_scene_with_many_parts_stays_readable() {
         "group": "Row 23", "parts": 30, "triangles": 360,
         "world_bounds_min": [-0.25, 0.0, 22.75], "world_bounds_max": [29.25, 0.5, 23.25],
     }));
+    assert!(large["groups_left_out"].is_null());
     assert!(size(&large) < 40_000, "{} characters", size(&large));
 
     // Checking the meshes lists the parts with something to fix, and counts the others.
@@ -429,6 +430,16 @@ fn a_scene_with_many_parts_stays_readable() {
     // One part is checked whatever the offset.
     let one = ok(&mut e, "check_mesh", json!({ "object_id": id, "offset": 40 }));
     assert_eq!(one["parts"].as_array().unwrap().len(), 1);
+
+    // An answer that does not sum up every group says so.
+    ok(&mut e, "clear_scene", json!({}));
+    for from in [0, 105] {
+        let part = |i: usize| json!({"tool": "add_primitive", "args": {"shape": "cube", "name": format!("Tent {}/Part {i}", i / 2)}});
+        ok(&mut e, "batch", json!({ "commands": (from..from + 105).map(part).collect::<Vec<_>>() }));
+    }
+    let tents = ok(&mut e, "get_scene_info", json!({}));
+    assert_eq!(tents["groups"].as_array().unwrap().len(), 100);
+    assert_eq!(tents["groups_left_out"], "5 more. Their parts are listed with the next offsets");
 }
 
 #[test]
