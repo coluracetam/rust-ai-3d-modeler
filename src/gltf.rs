@@ -355,6 +355,7 @@ impl MaterialKey {
     }
 }
 
+#[derive(Default)]
 struct Writer {
     bin: Vec<u8>,
     views: Vec<Value>,
@@ -400,6 +401,24 @@ impl Writer {
             accessor["max"] = json!(max.to_array());
         }
         self.accessors.push(accessor);
+        self.accessors.len() - 1
+    }
+
+    fn index_accessor(&mut self, indices: &[u32]) -> usize {
+        // glTF reserves the largest value of each index type for primitive restart.
+        // Check the actual references: a mesh can have many more indices than vertices.
+        let (view, component) = if indices.iter().all(|&i| i < u16::MAX as u32) {
+            let short: Vec<u16> = indices.iter().map(|&i| (i as u16).to_le()).collect();
+            (self.view(bytemuck::cast_slice(&short), 34963), 5123)
+        } else {
+            (self.view(bytemuck::cast_slice(indices), 34963), 5125)
+        };
+        self.accessors.push(json!({
+            "bufferView": view,
+            "componentType": component,
+            "count": indices.len(),
+            "type": "SCALAR",
+        }));
         self.accessors.len() - 1
     }
 
@@ -501,14 +520,7 @@ impl Writer {
             self.report.vertices += geometry.positions.len();
             self.report.triangles += indices.len() / 3;
         }
-        let view = self.view(bytemuck::cast_slice(indices), 34963);
-        self.accessors.push(json!({
-            "bufferView": view,
-            "componentType": 5125,
-            "count": indices.len(),
-            "type": "SCALAR",
-        }));
-        primitive["indices"] = json!(self.accessors.len() - 1);
+        primitive["indices"] = json!(self.index_accessor(indices));
         primitive["attributes"] = attributes;
         primitive
     }
@@ -623,14 +635,6 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     let (min, max) = bounds(world_points(placement)).unwrap();
 
     let mut w = Writer {
-        bin: Vec::new(),
-        views: Vec::new(),
-        accessors: Vec::new(),
-        materials: Vec::new(),
-        material_index: HashMap::new(),
-        meshes: Vec::new(),
-        nodes: Vec::new(),
-        emissive_strength: false,
         report: ExportReport {
             parts: parts.len(),
             source_triangles,
@@ -641,6 +645,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             texels_per_metre: baked.as_ref().map_or(0.0, |b| b.texels_per_unit * b.painted as u8 as f32 / options.scale),
             ..Default::default()
         },
+        ..Default::default()
     };
     let textured = baked.is_some();
     if let Some(baked) = baked.as_ref().filter(|b| b.detail < 0.75) {
@@ -901,6 +906,26 @@ mod tests {
         scene
     }
 
+    #[test]
+    fn index_width_follows_the_largest_reference_in_each_primitive() {
+        let mut w = Writer::default();
+        let short = w.index_accessor(&[0, 65534, 1]);
+        let wide = w.index_accessor(&[65535, 2, 0]);
+        assert_eq!(w.accessors[short]["componentType"], 5123);
+        assert_eq!(w.views[0]["byteLength"], 6);
+        assert_eq!(&w.bin[..6], &[0, 0, 254, 255, 1, 0]);
+        // Padding belongs to neither view. A 32-bit index must start on a word boundary.
+        assert_eq!(w.accessors[wide]["componentType"], 5125);
+        assert_eq!(w.views[1]["byteOffset"], 8);
+        assert_eq!(w.views[1]["byteLength"], 12);
+        assert_eq!(&w.bin[8..], &[255, 255, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let many = w.index_accessor(&[0, 1, 2].repeat(22_000));
+        assert_eq!(w.accessors[many]["componentType"], 5123);
+        assert_eq!(w.accessors[many]["count"], 66_000);
+        assert_eq!(w.views[2]["byteLength"], 132_000);
+    }
+
     /// Vertices are only repeated where a sharp edge needs two normals.
     #[test]
     fn sharp_edges_are_exported_and_gentle_ones_stay_shared() {
@@ -1098,15 +1123,16 @@ mod tests {
         let uvs = floats(&glb, &doc, attributes["TEXCOORD_0"].as_u64().unwrap(), 2);
         assert_eq!(positions.len(), uvs.len());
         assert_eq!(positions.len(), 24, "four corners per side: hard edges and chart seams");
+        let indices = &doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize];
+        assert_eq!(indices["componentType"], 5123);
+        let count = indices["count"].as_u64().unwrap();
+        let index_view = &doc["bufferViews"][indices["bufferView"].as_u64().unwrap() as usize];
+        let at = index_view["byteOffset"].as_u64().unwrap() as usize;
         let texel = |point: Vec3| {
-            let count = doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
-            let index_view = &doc["bufferViews"]
-                [doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize]["bufferView"].as_u64().unwrap() as usize];
-            let at = index_view["byteOffset"].as_u64().unwrap() as usize;
             for t in 0..count as usize / 3 {
                 let corner = |k: usize| {
-                    let i = at + (t * 3 + k) * 4;
-                    u32::from_le_bytes(bin[i..i + 4].try_into().unwrap()) as usize
+                    let i = at + (t * 3 + k) * 2;
+                    u16::from_le_bytes(bin[i..i + 2].try_into().unwrap()) as usize
                 };
                 let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_slice(&positions[corner(k)]));
                 let normal = (b - a).cross(c - a);
@@ -1221,6 +1247,7 @@ mod tests {
         let indices = collision["indices"].as_u64().unwrap() as usize;
         assert_eq!(report.triangles, 20);
         assert_eq!(doc["accessors"][indices]["count"], 72);
+        assert_eq!(doc["accessors"][indices]["componentType"], 5123);
         assert!(collision["attributes"]["TEXCOORD_0"].is_null());
     }
 
