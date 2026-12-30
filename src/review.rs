@@ -1,5 +1,7 @@
 use crate::scene::{CommentStatus, Scene, SceneObject};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +117,23 @@ pub fn objects_match(a: &[SceneObject], b: &[SceneObject]) -> bool {
             .all(|(a, b)| a.id == b.id && object_hash(a) == object_hash(b))
 }
 
+fn by_id(parts: &[SceneObject]) -> HashMap<u64, &SceneObject> {
+    parts.iter().map(|part| (part.id, part)).collect()
+}
+
+/// Edited and added parts in their new order, then deleted parts in their old order.
+fn changes_between(before: &[SceneObject], after: &[SceneObject]) -> Vec<u64> {
+    let mut old = by_id(before);
+    let mut changed = Vec::new();
+    for part in after {
+        if old.remove(&part.id).is_none_or(|other| object_hash(other) != object_hash(part)) {
+            changed.push(part.id);
+        }
+    }
+    changed.extend(before.iter().filter(|p| old.contains_key(&p.id)).map(|p| p.id));
+    changed
+}
+
 impl RevisionStatus {
     /// The agent is working on it, or the user has yet to decide.
     pub fn is_pending(self) -> bool {
@@ -148,29 +167,8 @@ impl Revision {
         let Some(after) = self.after.as_mut() else {
             return;
         };
-        let changed: Vec<u64> = match &self.changed_object_ids {
-            Some(c) => c.clone(),
-            None => {
-                let c = after
-                    .iter()
-                    .filter(|o| {
-                        self.before
-                            .iter()
-                            .find(|b| b.id == o.id)
-                            .is_none_or(|b| object_hash(b) != object_hash(o))
-                    })
-                    .map(|o| o.id)
-                    .chain(
-                        self.before
-                            .iter()
-                            .filter(|o| !after.iter().any(|a| a.id == o.id))
-                            .map(|o| o.id),
-                    )
-                    .collect();
-                self.changed_object_ids = Some(c);
-                self.changed_object_ids.clone().unwrap()
-            }
-        };
+        let ids = self.changed_object_ids.get_or_insert_with(|| changes_between(&self.before, after));
+        let changed: HashSet<_> = ids.iter().copied().collect();
         self.object_order = self.before.iter().map(|o| o.id).collect();
         self.before.retain(|o| changed.contains(&o.id));
         after.retain(|o| changed.contains(&o.id));
@@ -181,6 +179,15 @@ impl Revision {
         self.changed_object_ids.as_deref().unwrap_or(&[])
     }
 
+    /// Finished revisions can lend their change list to the UI on every frame.
+    pub fn changes(&self, live: &[SceneObject]) -> Cow<'_, [u64]> {
+        match &self.changed_object_ids {
+            Some(ids) => Cow::Borrowed(ids),
+            None if self.geometry_pruned => Cow::Borrowed(&[]),
+            None => Cow::Owned(changes_between(&self.before, self.after.as_deref().unwrap_or(live))),
+        }
+    }
+
     /// The scene objects after this revision, with unchanged parts taken from `live`.
     pub fn after_objects(&self, live: &[SceneObject]) -> Vec<SceneObject> {
         let Some(after) = &self.after else {
@@ -189,22 +196,18 @@ impl Revision {
         if !self.partial {
             return after.clone();
         }
-        let changed = self.changed();
-        let mut out: Vec<SceneObject> = live
-            .iter()
-            .filter_map(|o| {
-                if changed.contains(&o.id) {
-                    after.iter().find(|a| a.id == o.id).cloned()
-                } else {
-                    Some(o.clone())
-                }
-            })
-            .collect();
-        for a in after {
-            if !out.iter().any(|o| o.id == a.id) {
-                out.push(a.clone());
+        let changed: HashSet<_> = self.changed().iter().copied().collect();
+        let mut replacements = by_id(after);
+        let mut out = Vec::with_capacity(live.len());
+        for part in live {
+            if let Some(replacement) = replacements.remove(&part.id) {
+                out.push(replacement.clone());
+            } else if !changed.contains(&part.id) {
+                out.push(part.clone());
             }
         }
+        // The revision may have been reverted. Append its missing parts in snapshot order.
+        out.extend(after.iter().filter(|p| replacements.contains_key(&p.id)).cloned());
         out
     }
 
@@ -213,24 +216,15 @@ impl Revision {
         if !self.partial {
             return self.before.clone();
         }
-        let changed = self.changed();
-        let mut out: Vec<SceneObject> = self
-            .object_order
-            .iter()
-            .filter_map(|id| {
-                self.before
-                    .iter()
-                    .find(|b| b.id == *id)
-                    .or_else(|| live.iter().find(|o| o.id == *id && !changed.contains(id)))
-                    .cloned()
-            })
-            .collect();
-        // Parts added later by other work stay visible.
-        for o in live {
-            if !changed.contains(&o.id) && !self.object_order.contains(&o.id) {
-                out.push(o.clone());
-            }
+        let mut available = by_id(live);
+        for id in self.changed() {
+            available.remove(id);
         }
+        available.extend(self.before.iter().map(|p| (p.id, p)));
+        let mut out = Vec::with_capacity(self.object_order.len());
+        out.extend(self.object_order.iter().filter_map(|id| available.remove(id)).cloned());
+        // Unrelated work added later stays visible in its live order.
+        out.extend(live.iter().filter(|p| available.contains_key(&p.id)).cloned());
         out
     }
 
@@ -242,15 +236,12 @@ impl Revision {
         if !self.partial {
             return objects_match(live, after);
         }
-        self.changed().iter().all(|id| {
-            match (
-                live.iter().find(|o| o.id == *id),
-                after.iter().find(|o| o.id == *id),
-            ) {
-                (Some(l), Some(a)) => object_hash(l) == object_hash(a),
-                (None, None) => true,
-                _ => false,
-            }
+        let live = by_id(live);
+        let after = by_id(after);
+        self.changed().iter().all(|id| match (live.get(id), after.get(id)) {
+            (Some(l), Some(a)) => object_hash(l) == object_hash(a),
+            (None, None) => true,
+            _ => false,
         })
     }
 
@@ -507,32 +498,9 @@ impl Scene {
     }
 
     pub fn changed_objects(&self, id: u64) -> Vec<u64> {
-        let Some(r) = self.revisions.iter().find(|r| r.id == id) else {
-            return Vec::new();
-        };
-        if let Some(changed) = &r.changed_object_ids {
-            return changed.clone();
-        }
-        if r.geometry_pruned {
-            return Vec::new();
-        }
-        let after = r.after.as_deref().unwrap_or(&self.objects);
-        after
-            .iter()
-            .filter(|o| {
-                r.before
-                    .iter()
-                    .find(|b| b.id == o.id)
-                    .is_none_or(|b| object_hash(b) != object_hash(o))
-            })
-            .map(|o| o.id)
-            .chain(
-                r.before
-                    .iter()
-                    .filter(|o| !after.iter().any(|a| a.id == o.id))
-                    .map(|o| o.id),
-            )
-            .collect()
+        self.revisions.iter().find(|r| r.id == id)
+            .map(|r| r.changes(&self.objects).into_owned())
+            .unwrap_or_default()
     }
 
     /// Read-only scene showing a revision's before or after state, if it still has geometry.
@@ -548,8 +516,9 @@ impl Scene {
         };
         // Follow live visibility toggles on parts that exist in the live scene so the eye icon
         // and Isolate work consistently on both changed and unchanged parts during comparison.
+        let live = by_id(&self.objects);
         for o in &mut objects {
-            if let Some(live) = self.objects.iter().find(|live| live.id == o.id) {
+            if let Some(live) = live.get(&o.id) {
                 o.visible = live.visible;
             }
         }
@@ -565,7 +534,7 @@ impl Scene {
         }
         display.clip_plane = self.clip_plane;
         if self.highlight_changes {
-            let changed = self.changed_objects(id);
+            let changed: HashSet<_> = r.changes(&self.objects).iter().copied().collect();
             for o in &mut display.objects {
                 if changed.contains(&o.id) {
                     o.color = [0.2, 0.85, 0.7];
@@ -579,23 +548,31 @@ impl Scene {
 
     /// The space the changed parts take up, before and after together, or that of one of them.
     pub fn changed_bounds(&self, id: u64, part: Option<u64>) -> Option<(glam::Vec3, glam::Vec3)> {
-        let changed = self.changed_objects(id);
         let r = self.revisions.iter().find(|r| r.id == id && !r.geometry_pruned)?;
-        r.before_objects(&self.objects)
-            .iter()
-            .chain(&r.after_objects(&self.objects))
-            .filter(|o| part.map_or(changed.contains(&o.id), |p| p == o.id))
+        // A compact revision already stores both sides of every changed part.
+        // Framing one part should not rebuild two entire display scenes.
+        if let Some(part) = part && r.partial && !r.changed().contains(&part) {
+            return self.objects.iter().find(|o| o.id == part).and_then(crate::agent_tools::world_bounds);
+        }
+        let changed = (part.is_none() && !r.partial)
+            .then(|| r.changes(&self.objects).iter().copied().collect::<HashSet<_>>());
+        r.before.iter()
+            .chain(r.after.as_deref().unwrap_or(&self.objects))
+            .filter(|o| match part {
+                Some(id) => o.id == id,
+                None => changed.as_ref().is_none_or(|ids| ids.contains(&o.id)),
+            })
             .filter_map(crate::agent_tools::world_bounds)
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
-    pub fn display_scene(&self) -> std::borrow::Cow<'_, Scene> {
+    pub fn display_scene(&self) -> Cow<'_, Scene> {
         match self
             .preview_revision
             .and_then(|(id, before)| self.revision_view(id, before))
         {
-            Some(view) => std::borrow::Cow::Owned(view),
-            None => std::borrow::Cow::Borrowed(self),
+            Some(view) => Cow::Owned(view),
+            None => Cow::Borrowed(self),
         }
     }
 }
@@ -605,6 +582,71 @@ mod tests {
     use super::*;
     use crate::mesh::Mesh;
     use glam::Vec3;
+
+    #[test]
+    fn mixed_changes_keep_order_and_later_work_on_both_sides() {
+        let mut scene = Scene::empty();
+        let add = |scene: &mut Scene, x| {
+            let i = scene.add_mesh_object("Block", Mesh::cube(1.0), [0.5; 3]);
+            scene.objects[i].transform.translation.x = x;
+        };
+        for x in [100.0, -7.0, 0.0, -3.0] {
+            add(&mut scene, x);
+        }
+        let id = scene.begin_revision("Rebuild".into(), None).unwrap();
+        scene.objects.retain(|o| o.id % 2 == 1);
+        scene.objects[1].transform.translation.x = 5.0;
+        add(&mut scene, 8.0);
+        add(&mut scene, 10.0);
+        assert_eq!(scene.changed_objects(id), [3, 5, 6, 2, 4]);
+        let bounds = (Vec3::new(-7.5, -0.5, -0.5), Vec3::new(10.5, 0.5, 0.5));
+        assert_eq!(scene.changed_bounds(id, None), Some(bounds));
+        scene.finish_revision(id, "Done".into(), vec![]).unwrap();
+        scene.objects[0].visible = false;
+        add(&mut scene, 200.0);
+        scene.highlight_changes = true;
+        let ids = |s: &Scene| s.objects.iter().map(|p| p.id).collect::<Vec<_>>();
+        let before = scene.revision_view(id, true).unwrap();
+        assert_eq!(ids(&before), [1, 2, 3, 4, 7]);
+        assert!(!before.objects[0].visible);
+        assert_eq!(before.objects[1].color, [0.2, 0.85, 0.7]);
+        assert_eq!(before.objects[4].color, [0.5; 3]);
+        assert_eq!(scene.changed_bounds(id, None), Some(bounds));
+        scene.review_revision(id, false).unwrap();
+        assert_eq!(ids(&scene), ids(&before));
+        let after = scene.revision_view(id, false).unwrap();
+        assert_eq!(ids(&after), [1, 3, 7, 5, 6]);
+        assert_eq!(after.objects[1].transform.translation.x, 5.0);
+        assert_eq!(scene.changed_bounds(id, None), Some(bounds));
+    }
+
+    /// Run with `cargo test --locked time_split_view -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "local comparison timing"]
+    fn time_split_view() {
+        let mut scene = Scene::empty();
+        let mesh = Mesh::cube(1.0);
+        for i in 0..6000 {
+            scene.add_mesh_object(format!("Block {i}"), mesh.clone(), [0.8; 3]);
+        }
+        let id = scene.begin_revision("Paint".into(), None).unwrap();
+        for part in scene.objects.iter_mut().step_by(2) {
+            part.color = [0.3; 3];
+        }
+        scene.finish_revision(id, String::new(), vec![]).unwrap();
+        scene.highlight_changes = true;
+        let mut times = [std::time::Duration::ZERO; 9];
+        for elapsed in &mut times {
+            let start = std::time::Instant::now();
+            for before in [true, false] {
+                let view = std::hint::black_box(scene.revision_view(id, before)).unwrap();
+                assert_eq!(view.objects.len(), 6000);
+            }
+            *elapsed = start.elapsed();
+        }
+        times.sort_unstable();
+        eprintln!("Median time to build both sides of a 6,000-part comparison: {:?}", times[4]);
+    }
 
     #[test]
     fn revision_view_follows_live_visibility_and_revert_clears_selection_volume() {

@@ -5027,17 +5027,9 @@ fn revisions_tab(
                     ui.label(RichText::new("When your agent changes the model it submits a revision here. You can compare before and after, then accept or revert it.").color(MUTED));
                 });
             }
-            let revision_ids: Vec<u64> = scene.revisions.iter().rev().map(|r| r.id).collect();
-            for rid in revision_ids {
-                let changed = {
-                    let r = scene.revisions.iter().find(|r| r.id == rid).unwrap();
-                    if r.status == RevisionStatus::InProgress {
-                        Vec::new()
-                    } else {
-                        scene.changed_objects(rid)
-                    }
-                };
-                let r = scene.revisions.iter().find(|r| r.id == rid).unwrap();
+            let live_names = std::cell::LazyCell::new(|| part_names(&scene.objects));
+            for r in scene.revisions.iter().rev() {
+                let rid = r.id;
                 let previewing = scene.preview_revision.filter(|(id, _)| *id == rid);
                 let (status_text, status_color) = revision_status(r.status);
                 let shown = card()
@@ -5086,7 +5078,7 @@ fn revisions_tab(
                             clamped_text(ui, &r.summary, 14.5, 21.0, TEXT, usize::MAX, true);
                         }
                         if r.status != RevisionStatus::InProgress {
-                            changed_parts(ui, &scene.objects, state, r, &changed);
+                            changed_parts(ui, &live_names, state, r, &r.changes(&scene.objects));
                         }
                         ui.add_space(2.0);
                         if r.geometry_pruned {
@@ -5225,25 +5217,38 @@ fn revisions_tab(
     }
 }
 
+fn part_names(parts: &[crate::scene::SceneObject]) -> HashMap<u64, &str> {
+    parts.iter().map(|part| (part.id, part.name.as_str())).collect()
+}
+
 /// The parts a revision touched; a click shows one of them.
-fn changed_parts(ui: &mut egui::Ui, live: &[crate::scene::SceneObject], state: &mut UiState, r: &crate::review::Revision, changed: &[u64]) {
+fn changed_parts(
+    ui: &mut egui::Ui,
+    live: &HashMap<u64, &str>,
+    state: &mut UiState,
+    r: &crate::review::Revision,
+    changed: &[u64],
+) {
     const SHOWN: usize = 8;
+    const TOOLTIP: usize = 40;
     if changed.is_empty() {
         ui.label(small_muted("No parts changed"));
         return;
     }
-    let find = |parts: &[crate::scene::SceneObject], id: u64| parts.iter().find(|o| o.id == id).map(|o| o.name.clone());
-    let after = r.after.as_deref().unwrap_or(live);
-    let parts: Vec<(u64, String, &str)> = changed
+    let before = part_names(&r.before);
+    let after = r.after.as_deref().map(part_names);
+    let after = after.as_ref().unwrap_or(live);
+    let parts: Vec<_> = changed
         .iter()
         .filter_map(|&id| {
-            Some(match (find(&r.before, id), find(after, id)) {
-                (Some(_), Some(name)) => (id, name, ""),
-                (None, Some(name)) => (id, name, "new"),
-                (Some(name), None) => (id, name, "removed"),
-                (None, None) => (id, find(live, id)?, ""),
+            Some(match (before.get(&id), after.get(&id)) {
+                (Some(_), Some(&name)) => (id, name, ""),
+                (None, Some(&name)) => (id, name, "new"),
+                (Some(&name), None) => (id, name, "removed"),
+                (None, None) => (id, *live.get(&id)?, ""),
             })
         })
+        .take(SHOWN + TOOLTIP)
         .collect();
     ui.label(RichText::new(plural(changed.len(), "changed part", "changed parts")).small().color(ACCENT));
     ui.horizontal_wrapped(|ui| {
@@ -5261,8 +5266,8 @@ fn changed_parts(ui: &mut egui::Ui, live: &[crate::scene::SceneObject], state: &
             }
         }
         if parts.len() > SHOWN {
-            let rest: Vec<&str> = parts[SHOWN..].iter().take(40).map(|p| p.1.as_str()).collect();
-            ui.label(small_muted(format!("+ {} more", parts.len() - SHOWN))).on_hover_text(rest.join("\n"));
+            let rest: Vec<&str> = parts[SHOWN..].iter().map(|p| p.1).collect();
+            ui.label(small_muted(format!("+ {} more", changed.len() - SHOWN))).on_hover_text(rest.join("\n"));
         }
     });
 }
