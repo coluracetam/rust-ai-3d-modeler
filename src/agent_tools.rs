@@ -332,7 +332,7 @@ fn object_report(obj: &SceneObject) -> Value {
         issues.push(format!("{} open boundary edges (holes); edit_mesh fill_holes closes them", r.boundary_edges));
     }
     if r.non_manifold_edges > 0 {
-        issues.push(format!("{} edges shared by more than two faces", r.non_manifold_edges));
+        issues.push(format!("{} edges shared by more than two faces: pieces touch there, or there is a wall inside the part", r.non_manifold_edges));
     }
     if r.degenerate_faces > 0 {
         issues.push(format!("{} zero-area faces; edit_mesh weld removes them", r.degenerate_faces));
