@@ -1735,12 +1735,12 @@ fn a_tool_that_crashes_answers_and_changes_nothing() {
     e.scene.add_general_comment("Keep this");
     for (tool, args) in [
         ("crash_halfway", json!({})),
-        ("batch", json!({ "commands": [{ "tool": "add_primitive" }, { "tool": "crash_halfway" }] })),
+        ("batch", json!({ "commands": [{ "tool": "add_primitive", "args": { "shape": "cube" } }, { "tool": "crash_halfway" }] })),
     ] {
         let r = e.call(tool, args);
         assert!(!r.ok && r.message.contains("error in the app"), "{}", r.message);
         assert_eq!((e.scene.objects.len(), e.scene.comments.len()), (1, 1));
         assert!(e.history.undo_id().is_none());
     }
-    assert!(e.call("add_primitive", json!({})).ok);
+    assert!(e.call("add_primitive", json!({"shape": "cube"})).ok);
 }
