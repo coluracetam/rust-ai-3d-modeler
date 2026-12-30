@@ -693,6 +693,21 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>If you were looking at a collection or folder, both fields are already filled in.</p>
 <p>If that place already has an asset with the name, the button says <b>Replace it</b>. Another collection or folder can have one with the same name, so each of your games can have its own Torch.</p>
 
+<h3 id="library-update">Update an asset</h3>
+<p>When a model is in the library already, <b>Update in library</b> appears in the top bar, beside <b>Save</b>. After you or your agent changed the model:</p>
+<ol>
+  <li>If the scene has several copies, select a part of the one you changed.</li>
+  <li>Click <b>Update in library</b>. Point at it first to see which asset it replaces, and with how many parts.</li>
+  <li>For an older project or copy it can ask which asset this is. Click the right one. It asks only once, or again when you deleted that asset and another one has the same name.</li>
+</ol>
+<ul>
+  <li>The asset keeps its name, collections, description and tags. Copies you added before stay as they are.</li>
+  <li>Parts you add to the copy's group are saved with it. In a project you started with <b>Open</b>, or saved as a <b>Whole model</b>, everything visible is.</li>
+  <li>Where a copy stands and which way it faces are left out. A new size is saved.</li>
+  <li>The version before is kept beside the asset's file, with <code>.bak</code> at the end of its name.</li>
+  <li>Older projects and copies are known by their name. If you gave one another name, save it once with <b>Save model to library</b>.</li>
+</ul>
+
 <h3>Find it and use it again</h3>
 <figure class="clip">
   <video src="guide/media/library-browse.mp4" poster="guide/media/library-browse.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Scrolling through the library, choosing a collection and a folder in it, hiding the folders, and searching for light"></video>
@@ -705,7 +720,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   </ol>
 </figure>
 <ul>
-  <li><b>Add</b> puts a copy in the scene, on the spot you last clicked. With nothing selected it stands beside what is already there. Changing the copy does not change the asset.</li>
+  <li><b>Add</b> puts a copy in the scene, on the spot you last clicked. With nothing selected it stands beside what is already there. Changing the copy does not change the asset until you <a href="#library-update">update it</a>.</li>
   <li><b>Open</b> starts a new project with just that asset, to work on it alone. Your current project is saved first. You find it on the <a href="#projects">Projects screen</a>, not in the library.</li>
   <li><b>The Library tab</b> has the same collections and folders in less room. Click one to fold it. <b>+</b> or a double-click adds an asset.</li>
   <li><b>The search field</b> looks at names, descriptions and tags. Agents can write descriptions and tags when they save an asset. If you can't find something, choose <b>All assets</b> first.</li>

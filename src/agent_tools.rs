@@ -1187,7 +1187,9 @@ pub fn dispatch(
                 source.transform.rotation_quat(),
                 Vec3::ZERO,
             );
-            let template = source.clone();
+            let mut template = source.clone();
+            // Many small copies are not the asset itself.
+            template.library = None;
             history.record("MCP: scatter_object", scene);
             let default_name = format!("{} Scatter", template.name);
             // When `object_id` is omitted, `name` identifies the source part rather than naming the output.

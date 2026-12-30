@@ -896,10 +896,8 @@ fn dispatch(
             let asset = match &args["asset"] {
                 Value::Null => None,
                 Value::String(reference) => {
-                    match crate::library::find_asset(&crate::library::root(), reference)
-                        .and_then(|info| crate::library::load_asset(&info))
-                    {
-                        Ok(asset) => Some(asset),
+                    match crate::library::open_asset(&crate::library::root(), reference) {
+                        Ok((_, asset)) => Some(asset),
                         Err(e) => return IpcResponse::error(e),
                     }
                 }
@@ -932,6 +930,7 @@ fn dispatch(
             };
             if let Some(asset) = asset {
                 crate::library::insert_asset(&mut next, &asset, Vec3::ZERO, 0.0, 1.0);
+                next.library_asset = Some(asset.id).filter(|id| !id.is_empty());
                 crate::ui::frame_all(&next, &mut next_camera);
             }
             if let Some(filename) = filename {
@@ -1202,6 +1201,7 @@ fn dispatch(
             history.record("MCP: Clear Scene", scene);
             scene.objects.clear();
             scene.selected_object = None;
+            scene.library_asset = None;
             ui_state.status_message = "Cleared the scene".to_string();
             IpcResponse::success("Cleared all objects from scene", json!({}))
         }

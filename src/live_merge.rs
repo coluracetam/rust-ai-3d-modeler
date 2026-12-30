@@ -33,6 +33,8 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
         ) {
             object.visible = if object.visible == before.visible { now.visible } else { object.visible };
             object.locked = if object.locked == before.locked { now.locked } else { object.locked };
+            // The user can save parts to the library meanwhile.
+            object.library = if object.library == before.library { now.library.clone() } else { object.library.take() };
             if !selection_changed && object.mesh.topology_hash() == before.mesh.topology_hash() {
                 object.mesh.selected_faces = now.mesh.selected_faces.clone();
             }

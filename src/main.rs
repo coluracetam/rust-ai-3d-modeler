@@ -102,6 +102,8 @@ struct BackgroundResult {
     after: Workspace,
     history: UndoHistory,
     library_opened: bool,
+    /// What the command saved to the library.
+    library_saved: Vec<ui::SavedAsset>,
     /// Knows which comments the command gave to the agent.
     agent: agent_activity::AgentActivity,
     cleared_request_changes: bool,
@@ -136,6 +138,7 @@ impl BackgroundOperation {
         let mut after = before.clone();
         let mut history = history.clone();
         let mut state = ui_state.clone();
+        state.library.saved.clear();
         let (tx, receiver) = mpsc::channel();
         let started = std::time::Instant::now();
         let tool = request.tool.clone();
@@ -183,6 +186,7 @@ impl BackgroundOperation {
                 after,
                 history,
                 library_opened,
+                library_saved: state.library.saved,
                 agent: state.agent,
                 cleared_request_changes,
                 speaks,
@@ -368,6 +372,7 @@ impl ModelerApp {
         }
         if result.response.ok {
             self.ui_state.last_error = None;
+            self.ui_state.library.saved.extend(result.library_saved);
             if result.library_opened {
                 self.ui_state.library.open = true;
                 self.ui_state.library.scanned = None;
@@ -1851,39 +1856,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     hover_preview,
                 );
 
-                gpu.egui_renderer.update_buffers(
+                renderer::submit_ui(
+                    &mut gpu.egui_renderer,
                     &gpu.device,
                     &gpu.queue,
-                    &mut encoder,
+                    encoder,
+                    &view,
                     &tris,
                     &screen_descriptor,
+                    &full_output.textures_delta.free,
                 );
-
-                {
-                    let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Egui Render Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    let mut rpass_static = rpass.forget_lifetime();
-                    gpu.egui_renderer
-                        .render(&mut rpass_static, &tris, &screen_descriptor);
-                }
-
-                for id in &full_output.textures_delta.free {
-                    gpu.egui_renderer.free_texture(id);
-                }
-
-                gpu.queue.submit(std::iter::once(encoder.finish()));
                 gpu.window.pre_present_notify();
                 frame.present();
                 if self.follow_ups > 0 {

@@ -409,10 +409,10 @@ impl Scene {
             r.changed_object_ids = Some(changed);
         }
         if !accept {
-            let visibility: std::collections::HashMap<_, _> = self
+            let kept: std::collections::HashMap<_, _> = self
                 .objects
                 .iter()
-                .map(|o| (o.id, (o.visible, o.locked)))
+                .map(|o| (o.id, (o.visible, o.locked, o.library.clone())))
                 .collect();
             self.objects = self
                 .revisions
@@ -421,9 +421,10 @@ impl Scene {
                 .unwrap()
                 .before_objects(&self.objects);
             for o in &mut self.objects {
-                if let Some(&(visible, locked)) = visibility.get(&o.id) {
-                    o.visible = visible;
-                    o.locked = locked;
+                if let Some((visible, locked, library)) = kept.get(&o.id) {
+                    o.visible = *visible;
+                    o.locked = *locked;
+                    o.library.clone_from(library);
                 }
             }
             self.clear_all_selections();

@@ -7,6 +7,39 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
+/// Draws the interface over what `encoder` drew into `view`, and sends the frame. Pictures the
+/// interface let go of are released after that: the same frame can still show them, and wgpu stops
+/// the program when it gets a frame with a picture that is gone.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_ui(
+    painter: &mut egui_wgpu::Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    triangles: &[egui::ClippedPrimitive],
+    screen: &egui_wgpu::ScreenDescriptor,
+    free: &[egui::TextureId],
+) {
+    painter.update_buffers(device, queue, &mut encoder, triangles, screen);
+    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Egui Render Pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    painter.render(&mut pass.forget_lifetime(), triangles, screen);
+    queue.submit(std::iter::once(encoder.finish()));
+    for id in free {
+        painter.free_texture(id);
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GlobalUniforms {
@@ -2287,5 +2320,50 @@ mod tests {
             max_r.saturating_sub(min_r) > 40,
             "expected brick/mortar variation across rotated face, got red range {min_r}..{max_r}"
         );
+    }
+
+    /// "Update in library" replaces the picture that its own list still shows in that frame.
+    #[test]
+    fn a_picture_let_go_of_in_the_frame_that_shows_it_does_not_stop_the_program() {
+        let Ok((device, queue)) = headless_device() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut painter = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::new([4, 4], egui::Color32::RED);
+        let mut picture = Some(ctx.load_texture("picture", image, Default::default()));
+        let id = picture.as_ref().unwrap().id();
+        for last in [false, true] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                ctx.debug_painter().image(id, ctx.screen_rect(), whole, egui::Color32::WHITE);
+                if last {
+                    picture = None;
+                }
+            });
+            assert_eq!(output.textures_delta.free.contains(&id), last);
+            for (id, delta) in &output.textures_delta.set {
+                painter.update_texture(&device, &queue, *id, delta);
+            }
+            let triangles = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: output.pixels_per_point };
+            let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
+        }
+        assert!(painter.texture(&id).is_none(), "it is released in the end");
     }
 }

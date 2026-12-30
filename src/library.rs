@@ -12,10 +12,11 @@ use crate::camera::OrbitCamera;
 use crate::history::UndoHistory;
 use crate::ipc::{IpcRequest, IpcResponse, parse_vec3};
 use crate::renderer::ViewportShading;
-use crate::scene::{Scene, SceneObject};
+use crate::scene::{AssetLink, Scene, SceneObject, Transform, split_number};
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,8 @@ pub const DEFAULT_SUBSECTION: &str = "General";
 const ASSET_EXT: &str = ".asset.json";
 const META_EXT: &str = ".meta.json";
 const THUMB_EXT: &str = ".png";
+/// The version an asset had before it was last replaced (`project::backup_path`).
+const BACKUP_EXT: &str = ".asset.json.bak";
 const TRASH_DIR: &str = ".trash";
 const COLLECTIONS_FILE: &str = "projects.json";
 
@@ -66,11 +69,17 @@ pub struct Asset {
     pub tags: Vec<String>,
     /// Parts in asset space: the centre of the asset's base sits at the origin.
     pub objects: Vec<SceneObject>,
+    /// `AssetInfo::id`; empty when it has none.
+    #[serde(skip)]
+    pub id: String,
 }
 
 /// The summary stored next to an asset so listing never parses geometry.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AssetMeta {
+    /// Names the asset for the parts that came from it, whatever it is called and wherever it is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -88,6 +97,9 @@ struct AssetMeta {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AssetInfo {
+    /// Empty for an asset from before there were ids, until it is used or saved again.
+    #[serde(skip)]
+    pub id: String,
     pub name: String,
     pub section: String,
     pub subsection: String,
@@ -226,6 +238,7 @@ fn asset_info(dir: &Path, section: &str, subsection: &str, name: &str) -> AssetI
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     AssetInfo {
+        id: meta.id,
         name: name.to_string(),
         section: section.to_string(),
         subsection: subsection.to_string(),
@@ -519,6 +532,7 @@ fn read_meta(info: &AssetInfo) -> Result<AssetMeta, String> {
     let asset = load_asset(info)?;
     let (min, max) = bounds_of(&asset.objects).unwrap_or_default();
     Ok(AssetMeta {
+        id: String::new(),
         parts: asset.objects.len(),
         faces: asset.objects.iter().map(|o| o.mesh.faces.len()).sum(),
         size: (max - min).to_array(),
@@ -623,6 +637,37 @@ pub fn find_asset(root: &Path, reference: &str) -> Result<AssetInfo, String> {
     }
 }
 
+fn new_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{now:x}-{:x}-{count:x}", std::process::id())
+}
+
+/// The asset with this id. Files copied with a file manager share one, and then it is none of them:
+/// an update must never replace the wrong asset.
+pub fn find_by_id<'a>(sections: &'a [Section], id: &str) -> Option<&'a AssetInfo> {
+    let mut found =
+        sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets).filter(|a| !id.is_empty() && a.id == id);
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// Finds an asset and loads it to put it in a scene. One from before there were ids gets its id
+/// here; in a library that cannot be written the copy is just not tied to it.
+pub fn open_asset(root: &Path, reference: &str) -> Result<(AssetInfo, Asset), String> {
+    let mut info = find_asset(root, reference)?;
+    if info.id.is_empty()
+        && let Ok(mut meta) = read_meta(&info)
+    {
+        meta.id = new_id();
+        if write_meta(&info, &meta).is_ok() {
+            info.id = meta.id;
+        }
+    }
+    let asset = load_asset(&info)?;
+    Ok((info, asset))
+}
+
 fn bounds_of(objects: &[SceneObject]) -> Option<(Vec3, Vec3)> {
     objects
         .iter()
@@ -641,15 +686,14 @@ pub struct SaveOptions<'a> {
 
 /// Saves the parts at `indices` as one asset and returns its listing entry.
 pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOptions) -> Result<AssetInfo, String> {
+    write_asset(root, indices.iter().filter_map(|&i| scene.objects.get(i)).cloned().collect(), options)
+}
+
+fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions) -> Result<AssetInfo, String> {
     let section = clean_name(options.section, "section")?;
     let subsection = clean_name(options.subsection, "subsection")?;
     let name = clean_name(options.name, "asset")?;
-    let mut objects: Vec<SceneObject> = indices
-        .iter()
-        .filter_map(|&i| scene.objects.get(i))
-        .filter(|o| !o.mesh.faces.is_empty())
-        .cloned()
-        .collect();
+    objects.retain(|o| !o.mesh.faces.is_empty());
     let Some((min, max)) = bounds_of(&objects) else {
         return Err("Choose at least one part with geometry to save".into());
     };
@@ -658,6 +702,7 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
         object.id = i as u64 + 1;
         object.visible = true;
         object.locked = false;
+        object.library = None;
         object.mesh.clear_selection();
         object.transform.translation -= base;
     }
@@ -678,13 +723,15 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
         _ => return Err("Several assets match that name. Enter the exact name to replace it.".into()),
     };
     let path = dir.join(format!("{name}{ASSET_EXT}"));
-    // A replaced asset stays in its collections.
-    let collections = if matching.is_empty() {
-        Vec::new()
+    // A replaced asset stays the same one, in the same collections.
+    let (id, collections) = if matching.is_empty() {
+        Default::default()
     } else {
-        asset_info(&dir, &section, &subsection, &name).collections
+        let replaced = asset_info(&dir, &section, &subsection, &name);
+        (replaced.id, replaced.collections)
     };
     let meta = AssetMeta {
+        id: if id.is_empty() { new_id() } else { id },
         description: options.description.trim().to_string(),
         tags: options.tags,
         parts: objects.len(),
@@ -698,12 +745,14 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
         description: meta.description.clone(),
         tags: meta.tags.clone(),
         objects,
+        id: meta.id.clone(),
     };
-    let write = |path: &Path, bytes: Result<Vec<u8>, serde_json::Error>| {
-        crate::project::atomic_write(path, &bytes.map_err(|e| e.to_string())?, false)
+    let write = |path: &Path, bytes: Result<Vec<u8>, serde_json::Error>, backup: bool| {
+        crate::project::atomic_write(path, &bytes.map_err(|e| e.to_string())?, backup)
     };
-    write(&path, serde_json::to_vec(&asset))?;
-    write(&dir.join(format!("{name}{META_EXT}")), serde_json::to_vec(&meta))?;
+    // Every project shares the asset, so the version it replaces is kept.
+    write(&path, serde_json::to_vec(&asset), true)?;
+    write(&dir.join(format!("{name}{META_EXT}")), serde_json::to_vec(&meta), false)?;
     // A thumbnail from an earlier version would show the wrong model.
     let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
     Ok(asset_info(&dir, &section, &subsection, &name))
@@ -718,6 +767,7 @@ pub fn load_asset(info: &AssetInfo) -> Result<Asset, String> {
     }
     // The library filename is authoritative after an asset is renamed or moved.
     asset.name.clone_from(&info.name);
+    asset.id.clone_from(&info.id);
     // Reuse the project checks (finite positions, face indices, voxel grids, transforms).
     let mut check = Scene::empty();
     for (i, object) in asset.objects.iter_mut().enumerate() {
@@ -776,7 +826,7 @@ pub fn delete_asset(root: &Path, info: &AssetInfo) -> Result<(), String> {
 fn move_files(info: &AssetInfo, to_dir: &Path, prefix: &str, new_name: &str) -> Result<(), String> {
     let from_dir = Path::new(&info.path).parent().unwrap_or(Path::new("."));
     // The asset file goes last so a failure part-way never leaves a listed asset without data.
-    for ext in [THUMB_EXT, META_EXT, ASSET_EXT] {
+    for ext in [THUMB_EXT, META_EXT, BACKUP_EXT, ASSET_EXT] {
         let from = from_dir.join(format!("{}{ext}", info.name));
         if !from.exists() {
             continue;
@@ -997,12 +1047,325 @@ pub fn insert_asset(scene: &mut Scene, asset: &Asset, position: Vec3, yaw_deg: f
     let turn = Quat::from_rotation_y(yaw_deg.to_radians());
     let mut objects = asset.objects.clone();
     for object in &mut objects {
-        let (x, y, z) = (turn * object.transform.rotation_quat()).to_euler(EulerRot::XYZ);
-        object.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
-        object.transform.translation = position + turn * (object.transform.translation * scale);
+        turn_part(object, turn);
+        object.transform.translation = position + object.transform.translation * scale;
         object.transform.scale *= scale;
     }
-    add_parts(scene, &asset.name, objects)
+    let parts = add_parts(scene, &asset.name, objects);
+    if !asset.id.is_empty() {
+        link_parts(scene, &asset.id, &parts);
+        // The turn is this copy's, not the asset's.
+        for (&i, object) in parts.iter().zip(&asset.objects) {
+            if let Some(link) = &mut scene.objects[i].library {
+                link.rotation_deg = object.transform.rotation_deg;
+            }
+        }
+    }
+    parts
+}
+
+/// Turns a part around the origin.
+fn turn_part(object: &mut SceneObject, turn: Quat) {
+    let (x, y, z) = (turn * object.transform.rotation_quat()).to_euler(EulerRot::XYZ);
+    object.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+    object.transform.translation = turn * object.transform.translation;
+}
+
+/// Ties parts to the asset they were just saved as, or copied from, as one copy of it.
+pub fn link_parts(scene: &mut Scene, asset: &str, parts: &[usize]) {
+    let copy = scene.alloc_id();
+    let tie = |scene: &mut Scene, whole_group: bool| {
+        for &i in parts {
+            let part = &mut scene.objects[i];
+            let rotation_deg = part.transform.rotation_deg;
+            part.library = Some(AssetLink { asset: asset.to_string(), copy, whole_group, rotation_deg });
+        }
+    };
+    tie(scene, parts.len() > 1);
+    // Saved out of a larger group, the rest of that group is not part of the asset.
+    if let Some(link) = parts.first().and_then(|&i| scene.objects[i].library.clone())
+        && copy_parts(scene, &link).iter().any(|i| !parts.contains(i))
+    {
+        tie(scene, false);
+    }
+}
+
+/// Ties copies of parts, given as (part, its copy). When every part of an asset's copy was copied that
+/// makes one more copy of the asset; fewer are parts like any other.
+pub fn relink_copies(scene: &mut Scene, copies: &[(usize, usize)]) {
+    let mut made: Vec<(AssetLink, Option<u64>)> = Vec::new();
+    for &(from, to) in copies {
+        let Some(link) = scene.objects[from].library.clone() else { continue };
+        let known = made.iter().find(|(l, _)| l.same_copy(&link)).map(|(_, copy)| *copy);
+        let copy = known.unwrap_or_else(|| {
+            let all_copied = scene.objects.iter().enumerate().all(|(i, o)| {
+                !o.library.as_ref().is_some_and(|l| l.same_copy(&link))
+                    || copies.iter().any(|&(from, to)| i == from || i == to)
+            });
+            let copy = all_copied.then(|| scene.alloc_id());
+            made.push((link.clone(), copy));
+            copy
+        });
+        scene.objects[to].library = copy.map(|copy| AssetLink { copy, ..link });
+    }
+}
+
+/// The copies of library assets in the scene, each with the path of its group (`chair/`), if it has one.
+fn copies(scene: &Scene) -> Vec<(&AssetLink, Option<String>)> {
+    let mut found: Vec<(&AssetLink, Vec<&str>)> = Vec::new();
+    let mut known: std::collections::HashMap<(&str, u64), usize> = Default::default();
+    for object in &scene.objects {
+        let Some(link) = &object.library else { continue };
+        let mut path: Vec<&str> = object.name.split('/').collect();
+        path.pop();
+        match known.entry((link.asset.as_str(), link.copy)) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(found.len());
+                found.push((link, path));
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let shared = &mut found[*entry.get()].1;
+                let same = shared.iter().zip(&path).take_while(|(a, b)| same_name(a, b)).count();
+                shared.truncate(same);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(link, path)| {
+            let group = (link.whole_group && !path.is_empty()).then(|| format!("{}/", path.join("/").to_lowercase()));
+            (link, group)
+        })
+        .collect()
+}
+
+/// The parts of one copy: those tied to it, also hidden, and the visible ones added to its group.
+fn copy_parts(scene: &Scene, link: &AssetLink) -> Vec<usize> {
+    let group = copies(scene).into_iter().find(|(l, _)| l.same_copy(link)).and_then(|(_, group)| group);
+    (0..scene.objects.len())
+        .filter(|&i| {
+            let o = &scene.objects[i];
+            o.library.as_ref().is_some_and(|l| l.same_copy(link))
+                || (o.visible && group.as_ref().is_some_and(|g| o.name.to_lowercase().starts_with(g.as_str())))
+        })
+        .filter(|&i| !scene.objects[i].mesh.faces.is_empty())
+        .collect()
+}
+
+/// What can be saved over the library asset it came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Update<'a> {
+    /// The whole model is the asset with this id.
+    Model(&'a str),
+    /// One copy of an asset, among other parts.
+    Copy(&'a AssetLink),
+    /// The project has the name of an asset, but nothing ties the two: it was made before there were
+    /// ties, or without the window, or the asset it was tied to was deleted. The user has to say that
+    /// it is that asset (`adopt`).
+    NamedModel(&'a str),
+    /// The same for a group, or a part of its own.
+    NamedGroup(&'a str),
+}
+
+impl Update<'_> {
+    /// The id of the asset, when the parts are tied to one.
+    pub fn asset(&self) -> Option<&str> {
+        match self {
+            Update::Model(asset) => Some(asset),
+            Update::Copy(link) => Some(&link.asset),
+            Update::NamedModel(_) | Update::NamedGroup(_) => None,
+        }
+    }
+
+    /// `missing` as in `updates`.
+    pub fn parts(&self, scene: &Scene, missing: &[String]) -> Vec<usize> {
+        match self {
+            // A part of the asset that is only hidden stays in it.
+            Update::Model(asset) => (0..scene.objects.len())
+                .filter(|&i| {
+                    let o = &scene.objects[i];
+                    let own = o.library.as_ref().is_some_and(|l| l.asset == *asset);
+                    (o.visible || own) && !o.mesh.faces.is_empty()
+                })
+                .collect(),
+            Update::Copy(link) => copy_parts(scene, link),
+            Update::NamedModel(_) => visible_parts(scene),
+            Update::NamedGroup(group) => visible_parts(scene)
+                .into_iter()
+                .filter(|&i| tie(&scene.objects[i], missing).is_none() && top_group(&scene.objects[i].name) == *group)
+                .collect(),
+        }
+    }
+}
+
+/// The ids of all assets that something in the scene is tied to.
+pub fn tied_assets(scene: &Scene) -> std::collections::BTreeSet<&str> {
+    let parts = scene.objects.iter().filter_map(|o| Some(o.library.as_ref()?.asset.as_str()));
+    parts.chain(scene.library_asset.as_deref()).collect()
+}
+
+/// The asset a part is tied to, unless the library does not have it any more.
+fn tie<'a>(part: &'a SceneObject, missing: &[String]) -> Option<&'a AssetLink> {
+    part.library.as_ref().filter(|link| !missing.contains(&link.asset))
+}
+
+fn top_group(name: &str) -> &str {
+    name.split('/').next().unwrap_or(name)
+}
+
+/// The names of all assets, in lower case.
+pub fn asset_name_set(sections: &[Section]) -> HashSet<String> {
+    sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets).map(|a| a.name.to_lowercase()).collect()
+}
+
+/// The name of the asset that something in a scene is called after: `Oak chair 2` is an `Oak chair`,
+/// unless there is an asset of that very name.
+fn named_after(name: &str, assets: &HashSet<String>) -> Option<String> {
+    let name = name.trim();
+    [name, split_number(name).0].into_iter().map(str::to_lowercase).find(|name| assets.contains(name))
+}
+
+/// The assets a `NamedModel` or `NamedGroup` can be. Those with about as many parts come first, and of
+/// these the one saved last.
+pub fn candidates(sections: &[Section], scene: &Scene, update: Update, missing: &[String]) -> Vec<AssetInfo> {
+    let (Update::NamedModel(name) | Update::NamedGroup(name)) = update else { return Vec::new() };
+    let Some(name) = named_after(name, &asset_name_set(sections)) else { return Vec::new() };
+    let parts = update.parts(scene, missing).len();
+    let assets = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let mut found: Vec<AssetInfo> = assets.filter(|a| a.name.to_lowercase() == name).cloned().collect();
+    found.sort_by_key(|a| (a.parts.abs_diff(parts), std::cmp::Reverse(a.modified)));
+    found
+}
+
+/// The models from the library that the user may mean: those with something selected, or all of them.
+/// In a project that is an asset itself that is the whole model, unless another asset is selected.
+/// `assets` are the names in the library, to know models that nothing ties to it. `missing` are the ids
+/// that it does not have: what is tied to a deleted asset counts as not tied. The ties stay in the
+/// scene, because the library can be on a disk that is only away for now.
+pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String]) -> Vec<Update<'a>> {
+    let title = || {
+        let any = scene.objects.iter().any(|o| o.visible && !o.mesh.faces.is_empty());
+        any.then(|| named_after(&scene.project_name, assets)).flatten().map(|_| Update::NamedModel(&scene.project_name))
+    };
+    let model = scene.library_asset.as_deref().filter(|id| !missing.iter().any(|m| m == id));
+    let model_update = model.map(Update::Model).or_else(title);
+    let known = |l: &AssetLink| Some(l.asset.as_str()) != model && !missing.contains(&l.asset);
+    let copies: Vec<_> = copies(scene).into_iter().filter(|(l, _)| known(l)).collect();
+    // The top bar asks every frame, so large selections must not search every copy for every part.
+    let by_link: std::collections::HashMap<(&str, u64), usize> =
+        copies.iter().enumerate().map(|(n, (l, _))| ((l.asset.as_str(), l.copy), n)).collect();
+    let by_group: std::collections::HashMap<&str, usize> =
+        copies.iter().enumerate().filter_map(|(n, (_, group))| Some((group.as_deref()?, n))).collect();
+    // The groups of a model are its parts, whatever they are called: a cat's head and a "Head".
+    let mut named: Vec<&str> = Vec::new();
+    if model_update.is_none() {
+        let mut seen = HashSet::new();
+        for part in scene.objects.iter().filter(|o| tie(o, missing).is_none() && o.visible && !o.mesh.faces.is_empty()) {
+            let group = top_group(&part.name);
+            if seen.insert(group) && named_after(group, assets).is_some() {
+                named.push(group);
+            }
+        }
+    }
+    let by_name: std::collections::HashMap<&str, usize> =
+        named.iter().enumerate().map(|(n, group)| (*group, copies.len() + n)).collect();
+    let mut chosen = std::collections::BTreeSet::new();
+    for i in selected_parts(scene) {
+        let Some(part) = scene.objects.get(i) else { continue };
+        let copy = match tie(part, missing) {
+            Some(link) => by_link.get(&(link.asset.as_str(), link.copy)),
+            None => {
+                let name = part.name.to_lowercase();
+                // The innermost group first.
+                let group = name.rmatch_indices('/').find_map(|(end, _)| by_group.get(&name[..=end]));
+                group.or_else(|| by_name.get(top_group(&part.name)))
+            }
+        };
+        match (copy, model_update) {
+            (Some(&n), _) => _ = chosen.insert(n),
+            (None, Some(model)) => return vec![model],
+            (None, None) => {}
+        }
+    }
+    if chosen.is_empty() {
+        if let Some(model) = model_update {
+            return vec![model];
+        }
+        chosen.extend(0..copies.len() + named.len());
+    }
+    let update = |n: usize| match copies.get(n) {
+        Some((link, _)) => Update::Copy(link),
+        None => Update::NamedGroup(named[n - copies.len()]),
+    };
+    chosen.into_iter().map(update).collect()
+}
+
+/// Ties what only has an asset's name to that asset, after the user said that it is the one.
+/// `whole_model` makes the project the asset, otherwise the parts are a copy of it.
+pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], whole_model: bool, info: &AssetInfo) -> Result<(), String> {
+    let (info, asset) = open_asset(root, &info.reference())?;
+    if info.id.is_empty() {
+        return Err(format!("Could not write to the library at {}", root.display()));
+    }
+    link_parts(scene, &info.id, parts);
+    if whole_model {
+        scene.library_asset = Some(info.id);
+        return Ok(());
+    }
+    // Parts still called as in the asset tell how the copy was turned since.
+    let own_name = |name: &str| name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    for &i in parts {
+        let part = &mut scene.objects[i];
+        let single = parts.len() == 1 && asset.objects.len() == 1;
+        let name = own_name(&part.name);
+        if let Some(original) = asset.objects.iter().find(|o| single || own_name(&o.name) == name)
+            && let Some(link) = &mut part.library
+        {
+            link.rotation_deg = original.transform.rotation_deg;
+        }
+    }
+    Ok(())
+}
+
+/// How far a copy was turned around the vertical axis since it left the library, when more than half
+/// of its parts agree. Parts that were turned on their own do not count as turning the copy.
+fn turn_of(scene: &Scene, link: &AssetLink) -> Quat {
+    let linked = || scene.objects.iter().filter_map(|o| Some((o, o.library.as_ref().filter(|l| l.same_copy(link))?)));
+    let turns: Vec<Quat> = linked()
+        .map(|(o, l)| {
+            let before = Transform { rotation_deg: l.rotation_deg, ..Default::default() };
+            o.transform.rotation_quat() * before.rotation_quat().inverse()
+        })
+        .filter(|turn| turn.x.abs() < 1e-3 && turn.z.abs() < 1e-3)
+        .collect();
+    let agree = |a: &Quat| turns.iter().filter(|b| a.dot(**b).abs() > 1.0 - 1e-6).count();
+    turns.iter().find(|turn| agree(turn) * 2 > linked().count()).copied().unwrap_or(Quat::IDENTITY)
+}
+
+/// Saves parts over the asset they came from. It keeps its name, place, collections, description and
+/// tags. Where a copy stands in the scene and which way it faces are not part of the asset.
+pub fn update_asset(root: &Path, scene: &Scene, update: Update) -> Result<AssetInfo, String> {
+    let sections = list(root);
+    let info = update.asset().and_then(|id| find_by_id(&sections, id)).ok_or("This asset is no longer in the library")?;
+    let mut objects: Vec<SceneObject> = update.parts(scene, &[]).into_iter().map(|i| scene.objects[i].clone()).collect();
+    if let Update::Copy(link) = update {
+        let back = turn_of(scene, link).inverse();
+        if back.dot(Quat::IDENTITY).abs() < 1.0 - 1e-7 {
+            objects.iter_mut().for_each(|object| turn_part(object, back));
+        }
+    }
+    write_asset(
+        root,
+        objects,
+        SaveOptions {
+            section: &info.section,
+            subsection: &info.subsection,
+            name: &info.name,
+            description: &info.description,
+            tags: info.tags.clone(),
+            overwrite: true,
+        },
+    )
 }
 
 /// Parts named by `all` (the whole model), `object_ids`, `names` or `group` (a `Group/Part`
@@ -1204,14 +1567,20 @@ pub fn dispatch(
             if args["thumbnail"].as_bool().unwrap_or(true) {
                 info.thumbnail = render_thumbnail(&info).ok();
             }
+            // The window ties the parts to the asset; the tool itself leaves the scene alone.
+            ui_state.library.saved.push(crate::ui::SavedAsset {
+                asset: info.id.clone(),
+                parts: indices.iter().map(|&i| scene.objects[i].id).collect(),
+                whole_model: args["all"].as_bool().unwrap_or(false),
+                project: scene.project_generation,
+            });
             Ok(IpcResponse::success(
                 format!("Saved {} part(s) to the library as '{}'", info.parts, info.reference()),
                 info_json(&info),
             ))
         }
         "library_insert_asset" => {
-            let info = find_asset(&root, text("asset").ok_or("Missing 'asset'")?)?;
-            let asset = load_asset(&info)?;
+            let (info, asset) = open_asset(&root, text("asset").ok_or("Missing 'asset'")?)?;
             let position = parse_vec3(&args["position"], Vec3::ZERO);
             let yaw = args["rotation_y_deg"].as_f64().unwrap_or(0.0) as f32;
             let scale = args["scale"].as_f64().unwrap_or(1.0) as f32;
@@ -1444,6 +1813,325 @@ mod tests {
         scene.objects[1].transform.translation = Vec3::new(4.0, 1.0, -3.0);
         scene.objects[0].mesh.selected_faces.insert(2);
         scene
+    }
+
+    /// A library with a chair of two parts in it, and an empty scene.
+    fn with_chair(tag: &str) -> (PathBuf, crate::comment_loop_tests::Editor) {
+        let root = temp_root(tag);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let options = SaveOptions {
+            description: "Four legs would be better",
+            tags: vec!["wood".into()],
+            ..options("Furniture", "Chairs", "Oak chair")
+        };
+        let info = save_asset(&root, &chair_scene(), &[0, 1], options).unwrap();
+        set_in_collection(&info, "Castle game/Props", true).unwrap();
+        let mut e = crate::comment_loop_tests::Editor::new();
+        e.scene = Scene::empty();
+        (root, e)
+    }
+
+    fn part(scene: &Scene, name: &str) -> usize {
+        scene.objects.iter().position(|o| o.name == name).unwrap_or_else(|| panic!("no part '{name}'"))
+    }
+
+    fn stored(root: &Path) -> Asset {
+        load_asset(&find_asset(root, "Oak chair").unwrap()).unwrap()
+    }
+
+    fn names(scene: &Scene, update: Update) -> Vec<String> {
+        update.parts(scene, &[]).into_iter().map(|i| scene.objects[i].name.clone()).collect()
+    }
+
+    /// The only update there is.
+    fn update(scene: &Scene) -> Update<'_> {
+        let updates = updates(scene, &HashSet::new(), &[]);
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        updates[0]
+    }
+
+    #[test]
+    fn a_changed_copy_updates_its_asset() {
+        let (root, mut e) = with_chair("update_copy");
+        let before = find_asset(&root, "Oak chair").unwrap();
+        let old = stored(&root);
+        e.scene.add_mesh_object("Floor", Mesh::plane(8.0, 1), [0.5; 3]);
+        assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty(), "nothing here is from the library");
+        for (x, turn) in [(3.0, 90.0), (-3.0, 0.0)] {
+            assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair", "position": [x, 0, 1], "rotation_y_deg": turn })).ok);
+        }
+
+        // With two copies the selection says which one; the floor says nothing.
+        e.scene.clear_all_selections();
+        e.scene.selected_object = Some(part(&e.scene, "Floor"));
+        assert_eq!(updates(&e.scene, &HashSet::new(), &[]).len(), 2);
+        e.scene.selected_object = Some(part(&e.scene, "Oak chair/Leg"));
+        assert_eq!(names(&e.scene, update(&e.scene)), ["Oak chair/Seat", "Oak chair/Leg"]);
+
+        // The turned copy is repainted and turned further, and gets a cushion. Its leg is only hidden.
+        assert!(e.call("transform_object", json!({ "group": "Oak chair", "rotate_delta_deg": [0, 30, 0] })).ok);
+        let (seat, leg) = (part(&e.scene, "Oak chair/Seat"), part(&e.scene, "Oak chair/Leg"));
+        e.scene.objects[seat].color = [0.1, 0.2, 0.3];
+        e.scene.objects[leg].visible = false;
+        let cushion = e.scene.add_mesh_object("Oak chair/Cushion", Mesh::cube(0.3), [0.9, 0.1, 0.1]);
+        e.scene.objects[cushion].transform.translation = e.scene.objects[seat].transform.translation + Vec3::Y * 0.65;
+        assert_eq!(names(&e.scene, update(&e.scene)), ["Oak chair/Seat", "Oak chair/Leg", "Oak chair/Cushion"], "a new part leads to its group");
+        let updated = update_asset(&root, &e.scene, update(&e.scene)).unwrap();
+
+        let new = stored(&root);
+        assert_eq!((new.objects.len(), new.objects[0].color), (3, [0.1, 0.2, 0.3]));
+        for (new, old) in new.objects.iter().zip(&old.objects) {
+            assert!(new.visible && new.library.is_none());
+            assert!(new.transform.rotation_quat().dot(old.transform.rotation_quat()).abs() > 0.99999, "it faces as before");
+            assert!((new.transform.translation - old.transform.translation).length() < 1e-3, "{new:?} {old:?}");
+        }
+        assert_eq!((&updated.id, updated.reference()), (&before.id, before.reference()));
+        assert_eq!((updated.description, updated.tags), (before.description, before.tags));
+        assert_eq!(updated.collections, ["Castle game/Props"]);
+        let kept: Asset = serde_json::from_slice(&fs::read(crate::project::backup_path(Path::new(&updated.path))).unwrap()).unwrap();
+        assert_eq!(kept.objects.len(), 2, "the version before is kept");
+        assert_eq!(list(&root)[0].subsections[0].assets.len(), 1, "and is no asset itself");
+
+        // Renamed and moved it is still the same asset; deleted there is nothing left to update.
+        let moved = move_asset(&root, &find_asset(&root, "Oak chair").unwrap(), "Seats", "Wood", "Throne").unwrap();
+        assert!(delete_section(&root, "Furniture", None).is_ok(), "the kept version moved too");
+        assert_eq!(update_asset(&root, &e.scene, update(&e.scene)).unwrap().reference(), "Seats/Wood/Throne");
+        delete_asset(&root, &moved).unwrap();
+        assert!(update_asset(&root, &e.scene, update(&e.scene)).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_part_turned_on_its_own_stays_turned_in_the_asset() {
+        let (root, mut e) = with_chair("update_turned_part");
+        // One more part, so that the leg is outvoted.
+        let mut chair = chair_scene();
+        chair.objects[2].name = "Chair/Back".into();
+        let info = find_asset(&root, "Oak chair").unwrap();
+        let replace = SaveOptions { overwrite: true, ..options(&info.section, &info.subsection, &info.name) };
+        save_asset(&root, &chair, &[0, 1, 2], replace).unwrap();
+        assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair", "rotation_y_deg": 45 })).ok);
+        let leg = part(&e.scene, "Oak chair/Leg");
+        e.scene.objects[leg].transform.rotation_deg.y += 20.0;
+        update_asset(&root, &e.scene, update(&e.scene)).unwrap();
+        let turns: Vec<i32> = stored(&root).objects.iter().map(|o| o.transform.rotation_deg.y.round() as i32).collect();
+        assert_eq!(turns, [0, 20, 0]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_of_a_copy_do_not_double_the_asset() {
+        let (root, mut e) = with_chair("update_duplicates");
+        assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair" })).ok);
+        assert!(e.call("duplicate_object", json!({ "group": "Oak chair" })).ok);
+        for group in ["Oak chair", "Oak chair 2"] {
+            e.scene.selected_object = Some(part(&e.scene, &format!("{group}/Seat")));
+            assert_eq!(names(&e.scene, update(&e.scene)), [format!("{group}/Seat"), format!("{group}/Leg")]);
+        }
+        // One more leg is a part of the chair, until it is taken out of its group.
+        assert!(e.call("duplicate_object", json!({ "name": "Oak chair/Leg" })).ok);
+        let leg = part(&e.scene, "Oak chair/Leg Copy");
+        assert_eq!(update(&e.scene).parts(&e.scene, &[]).len(), 3);
+        e.scene.objects[leg].name = "Stick".into();
+        e.scene.selected_object = Some(part(&e.scene, "Oak chair/Seat"));
+        assert_eq!(update(&e.scene).parts(&e.scene, &[]).len(), 2);
+        // A part that was renamed out of the group is still the asset's.
+        let own_leg = part(&e.scene, "Oak chair/Leg");
+        e.scene.objects[own_leg].name = "Left leg".into();
+        assert_eq!(names(&e.scene, update(&e.scene)), ["Oak chair/Seat", "Left leg"]);
+        // Scattered copies are not the asset.
+        e.scene.add_mesh_object("Floor", Mesh::plane(8.0, 1), [0.5; 3]);
+        let (source, floor) = (e.scene.objects[own_leg].id, e.scene.objects[part(&e.scene, "Floor")].id);
+        assert!(e.call("scatter_object", json!({ "object_id": source, "target_object_id": floor, "count": 5, "merge": false })).ok);
+        assert_eq!(e.scene.objects.iter().filter(|o| o.library.is_some()).count(), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_made_from_an_asset_updates_as_a_whole() {
+        let (root, mut e) = with_chair("update_project");
+        assert!(e.call("new_project", json!({ "asset": "Oak chair" })).ok);
+        // A new part counts without being in the group, and so does a hidden one of the asset.
+        e.scene.add_mesh_object("Cushion", Mesh::cube(0.3), [0.9, 0.1, 0.1]);
+        e.scene.objects[1].visible = false;
+        assert!(matches!(update(&e.scene), Update::Model(_)));
+        assert_eq!(update(&e.scene).parts(&e.scene, &[]), [0, 1, 2]);
+        // Turning the model here is a change to it.
+        e.scene.objects[0].transform.rotation_deg.y = 90.0;
+        let bytes = serde_json::to_vec(&e.scene).unwrap();
+        let reopened: Scene = serde_json::from_slice(&bytes).unwrap();
+        update_asset(&root, &reopened, update(&reopened)).unwrap();
+        let new = stored(&root);
+        assert_eq!((new.objects.len(), new.objects[0].transform.rotation_deg.y), (3, 90.0));
+
+        // An empty scene is a new model; undo brings the chair back with its asset.
+        assert!(e.call("clear_scene", json!({})).ok);
+        e.scene.add_mesh_object("Table", Mesh::cube(1.0), [0.5; 3]);
+        assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty());
+        assert!(e.call("undo", json!({})).ok);
+        assert!(matches!(update(&e.scene), Update::Model(_)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_parts_belong_to_their_new_asset_after_an_undo() {
+        let (root, mut e) = with_chair("update_saved");
+        assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair" })).ok);
+        assert!(e.call("set_material", json!({ "group": "Oak chair", "color": [0.2, 0.1, 0.1] })).ok);
+        let walnut = save_asset(&root, &e.scene, &[0, 1], options("Furniture", "Chairs", "Walnut chair")).unwrap();
+        assert_ne!(walnut.id, find_asset(&root, "Oak chair").unwrap().id);
+        link_parts(&mut e.scene, &walnut.id, &[0, 1]);
+        assert_eq!(update(&e.scene).asset(), Some(walnut.id.as_str()));
+        assert!(e.call("undo", json!({})).ok);
+        assert_eq!(update(&e.scene).asset(), Some(walnut.id.as_str()), "never the chair it was made from");
+
+        // Two of three parts: the third is in the same group and still not part of the asset.
+        let mut table = Scene::empty();
+        for name in ["Table/Top", "Table/Leg 1", "Table/Leg 2"] {
+            table.add_mesh_object(name, Mesh::cube(1.0), [0.5; 3]);
+        }
+        link_parts(&mut table, "legs", &[1, 2]);
+        assert_eq!(names(&table, update(&table)), ["Table/Leg 1", "Table/Leg 2"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn models_from_before_there_were_ties_are_known_by_name() {
+        let (root, mut e) = with_chair("update_named");
+        let old = stored(&root);
+        let assets = asset_name_set(&list(&root));
+        // A second asset of that name, in another place and with one part more.
+        let mut other = chair_scene();
+        other.objects[2].name = "Chair/Back".into();
+        let second = save_asset(&root, &other, &[0, 1, 2], options("Furniture", "Old", "Oak chair")).unwrap();
+
+        assert!(e.call("library_insert_asset", json!({ "asset": "Furniture/Chairs/Oak chair", "position": [2, 0, 0], "rotation_y_deg": 40 })).ok);
+        assert!(e.call("duplicate_object", json!({ "group": "Oak chair" })).ok);
+        e.scene.objects.iter_mut().for_each(|o| o.library = None);
+        e.scene.add_mesh_object("Table/Top", Mesh::cube(1.0), [0.5; 3]);
+        e.scene.clear_all_selections();
+        e.scene.selected_object = None;
+        assert_eq!(updates(&e.scene, &assets, &[]), [Update::NamedGroup("Oak chair"), Update::NamedGroup("Oak chair 2")]);
+        let seat = part(&e.scene, "Oak chair 2/Seat");
+        e.scene.selected_object = Some(seat);
+        e.scene.objects[seat].color = [0.1, 0.2, 0.3];
+        let [named] = updates(&e.scene, &assets, &[])[..] else { panic!() };
+        assert_eq!(names(&e.scene, named), ["Oak chair 2/Seat", "Oak chair 2/Leg"]);
+
+        // Nothing is replaced before the user said which it is; the likelier one comes first.
+        assert!(update_asset(&root, &e.scene, named).is_err());
+        let found = candidates(&list(&root), &e.scene, named, &[]);
+        assert_eq!(found.iter().map(|a| a.parts).collect::<Vec<_>>(), [2, 3]);
+        let parts = named.parts(&e.scene, &[]);
+        adopt(&root, &mut e.scene, &parts, false, &found[0]).unwrap();
+        let [tied] = updates(&e.scene, &assets, &[])[..] else { panic!() };
+        update_asset(&root, &e.scene, tied).unwrap();
+        let new = load_asset(&found[0]).unwrap();
+        assert_eq!(new.objects[0].color, [0.1, 0.2, 0.3]);
+        for (new, old) in new.objects.iter().zip(&old.objects) {
+            assert!(new.transform.rotation_quat().dot(old.transform.rotation_quat()).abs() > 0.99999, "it faces as before");
+        }
+        assert_eq!(load_asset(&second).unwrap().objects.len(), 3, "the other one is as it was");
+
+        // A project called after an asset is that asset, and its groups are only parts of it.
+        let mut cat = Scene::empty();
+        cat.project_name = "oak chair".into();
+        for name in ["Oak chair/Seat", "Lamp/Shade"] {
+            cat.add_mesh_object(name, Mesh::cube(1.0), [0.5; 3]);
+        }
+        let assets: HashSet<String> = ["oak chair", "lamp"].map(String::from).into();
+        assert_eq!(updates(&cat, &assets, &[]), [Update::NamedModel("oak chair")]);
+        adopt(&root, &mut cat, &[0, 1], true, &second).unwrap();
+        assert!(matches!(updates(&cat, &assets, &[])[..], [Update::Model(_)]));
+        cat.library_asset = None;
+        cat.project_name = "Untitled project".into();
+        cat.objects.iter_mut().for_each(|o| o.library = None);
+        cat.objects[0].name = "Oak chair 12/Seat".into();
+        assert_eq!(updates(&cat, &assets, &[]), [Update::NamedGroup("Lamp")], "the selected one");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_built_in_a_cleared_scene_is_not_the_asset() {
+        let (root, mut e) = with_chair("update_cleared");
+        assert!(e.call("new_project", json!({ "asset": "Furniture/Chairs/Oak chair" })).ok);
+        let chair = e.scene.library_asset.clone();
+        assert!(chair.is_some());
+        assert!(e.call("clear_scene", json!({})).ok);
+        assert!(e.call("undo", json!({})).ok);
+        assert_eq!(e.scene.library_asset, chair, "the chair is back");
+        assert!(e.call("redo", json!({})).ok);
+        assert!(e.call("add_primitive", json!({ "shape": "cube", "name": "Stool" })).ok);
+        assert_eq!(e.scene.library_asset, None);
+        // Saved as an asset of its own, it does not make the chair that asset either.
+        e.scene.library_asset = Some("stool".into());
+        assert!(e.call("duplicate_object", json!({ "name": "Stool" })).ok);
+        assert!(e.call("undo", json!({})).ok);
+        assert_eq!(e.scene.library_asset.as_deref(), Some("stool"), "saving is not undone");
+        for _ in 0..2 {
+            assert!(e.call("undo", json!({})).ok);
+        }
+        assert_eq!((e.scene.objects.len(), e.scene.library_asset.clone()), (2, chair));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_deleted_asset_leaves_is_known_by_name_again() {
+        let (root, mut e) = with_chair("update_deleted");
+        let first = stored(&root);
+        let second = save_asset(&root, &chair_scene(), &[0, 1], options("Furniture", "Old", "Oak chair")).unwrap();
+        for x in [2, 4] {
+            assert!(e.call("library_insert_asset", json!({ "asset": "Furniture/Chairs/Oak chair", "position": [x, 0, 0] })).ok);
+        }
+        e.scene.clear_all_selections();
+        e.scene.selected_object = Some(part(&e.scene, "Oak chair 2/Seat"));
+        let assets = asset_name_set(&list(&root));
+        let gone: Vec<String> = tied_assets(&e.scene).into_iter().map(String::from).collect();
+        assert_eq!(gone.len(), 1, "two copies of one asset");
+        assert!(matches!(updates(&e.scene, &assets, &[])[..], [Update::Copy(_)]));
+
+        // With its asset deleted, the copy can become the other asset of that name, and only this copy.
+        let [named] = updates(&e.scene, &assets, &gone)[..] else { panic!() };
+        assert_eq!(named, Update::NamedGroup("Oak chair 2"));
+        let parts = named.parts(&e.scene, &gone);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(candidates(&list(&root), &e.scene, named, &gone).len(), 2);
+        adopt(&root, &mut e.scene, &parts, false, &second).unwrap();
+        let [Update::Copy(link)] = updates(&e.scene, &assets, &gone)[..] else { panic!() };
+        assert!(!gone.contains(&link.asset));
+        assert_eq!(tied_assets(&e.scene).len(), 2, "the other copy keeps its tie");
+        assert_eq!(first.objects.len(), 2);
+
+        // The same for a whole model, and nothing is left when the name is gone as well.
+        let mut model = chair_scene();
+        model.project_name = "Oak chair".into();
+        model.library_asset = Some(gone[0].clone());
+        assert!(matches!(updates(&model, &assets, &[])[..], [Update::Model(_)]));
+        assert_eq!(updates(&model, &assets, &gone), [Update::NamedModel("Oak chair")]);
+        assert!(updates(&model, &HashSet::new(), &gone).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn older_and_copied_assets_get_the_right_id() {
+        let (root, mut e) = with_chair("update_ids");
+        let info = find_asset(&root, "Oak chair").unwrap();
+        let mut meta = read_meta(&info).unwrap();
+        meta.id.clear();
+        write_meta(&info, &meta).unwrap();
+        assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair" })).ok);
+        let given = find_asset(&root, "Oak chair").unwrap();
+        assert_eq!((update(&e.scene).asset(), &given.collections), (Some(given.id.as_str()), &info.collections));
+        assert!(!given.id.is_empty());
+
+        // Two assets with one id, after copying the files: better none than the wrong one.
+        for ext in [ASSET_EXT, META_EXT] {
+            let file = |name: &str| Path::new(&info.path).with_file_name(format!("{name}{ext}"));
+            fs::copy(file("Oak chair"), file("Pine chair")).unwrap();
+        }
+        assert!(find_by_id(&list(&root), &given.id).is_none());
+        assert!(update_asset(&root, &e.scene, update(&e.scene)).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn options<'a>(section: &'a str, subsection: &'a str, name: &'a str) -> SaveOptions<'a> {

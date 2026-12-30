@@ -1,5 +1,5 @@
 use crate::mesh::Shared;
-use crate::scene::{Scene, SceneObject};
+use crate::scene::{AssetLink, Scene, SceneObject};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,6 +101,19 @@ fn restore(current: &mut Scene, mut restored: Scene) {
         restored.saved_views = current.saved_views.clone();
         restored.project_name = current.project_name.clone();
         restored.units = current.units.clone();
+        // What was saved to the library stays saved, so the parts still belong to that asset.
+        // A cleared scene, or what was built in it since, is another model.
+        let ids: HashSet<u64> = current.objects.iter().map(|o| o.id).collect();
+        if restored.objects.iter().any(|o| ids.contains(&o.id)) {
+            restored.library_asset = current.library_asset.clone().or(restored.library_asset);
+        }
+        let links: HashMap<u64, &AssetLink> =
+            current.objects.iter().filter_map(|o| Some((o.id, o.library.as_ref()?))).collect();
+        for part in &mut restored.objects {
+            if let Some(link) = links.get(&part.id) {
+                part.library = Some((*link).clone());
+            }
+        }
         use crate::{review::RevisionStatus, scene::CommentStatus};
         let mut statuses = Vec::new();
         for r in &current.revisions {

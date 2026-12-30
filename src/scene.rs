@@ -150,6 +150,27 @@ fn default_texture_scale() -> f32 {
     2.5
 }
 
+/// Ties a part to the library asset it is a copy of, or was last saved as.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssetLink {
+    /// The asset's id, which stays the same when it is renamed or moved.
+    pub asset: String,
+    /// The same number on every part of one copy, so two copies of an asset are told apart.
+    pub copy: u64,
+    /// Parts added to the copy's group belong to it too.
+    #[serde(default)]
+    pub whole_group: bool,
+    /// The part's rotation in the asset, which tells how far the copy has been turned since.
+    #[serde(default)]
+    pub rotation_deg: Vec3,
+}
+
+impl AssetLink {
+    pub fn same_copy(&self, other: &AssetLink) -> bool {
+        self.copy == other.copy && self.asset == other.asset
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneObject {
     pub id: u64,
@@ -180,6 +201,8 @@ pub struct SceneObject {
     /// Images projected onto the part (titles, labels, signs), lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<crate::texture::TextureLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<AssetLink>,
 }
 
 /// Smallest scale a part can have on an axis; below it the part cannot be placed or picked.
@@ -251,6 +274,7 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            library: None,
         }
     }
 
@@ -275,6 +299,7 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            library: None,
         }
     }
 
@@ -609,6 +634,9 @@ pub struct Scene {
     pub last_camera: Option<crate::camera::OrbitCamera>,
     #[serde(default = "default_units")]
     pub units: String,
+    /// The id of the library asset that this whole model is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_asset: Option<String>,
     #[serde(default)]
     pub revisions: Vec<crate::review::Revision>,
     #[serde(default = "default_next_comment_id")]
@@ -691,6 +719,7 @@ impl Default for Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            library_asset: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),
@@ -739,6 +768,7 @@ impl Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            library_asset: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),
@@ -1321,6 +1351,7 @@ impl Scene {
         self.objects.push(clone);
         let new_idx = self.objects.len() - 1;
         self.make_name_free(new_idx);
+        crate::library::relink_copies(self, &[(idx, new_idx)]);
         new_idx
     }
 

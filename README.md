@@ -158,6 +158,8 @@ Asset library
 
 Select some parts, open the **Library** tab and click **Save model to library**. Give the asset a name, a collection and, if you like, a folder. **Library** in the top bar, or `Ctrl+L`, shows everything you have, and **Add** puts a copy where you last clicked.
 
+When you change a copy, **Update in library** beside **Save** in the top bar saves it over its asset in one click. The version before is kept as a `.bak` file.
+
 ![Saving a lamp to the folder Lighting of the collection Living room, then adding an armchair from the library to the scene](docs/images/guide/library.gif)
 
 ### Make a collection
