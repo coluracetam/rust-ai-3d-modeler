@@ -633,8 +633,9 @@ pub fn execute_ipc_command(
         _ => req,
     };
     scene.library.sync();
-    // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway.
-    let undone_on_error = is_geometry_tool(&req.tool) || req.tool == "batch";
+    // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway. A save
+    // that fails has not made the project another asset.
+    let undone_on_error = is_geometry_tool(&req.tool) || ["batch", "save_project"].contains(&req.tool.as_str());
     let before = (!is_read_only(&req.tool)).then(|| (scene.clone(), history.clone()));
     let view_before = (req.tool == "batch")
         .then(|| (camera.clone(), *shading, *show_wireframe, *show_grid));
@@ -657,6 +658,7 @@ pub fn execute_ipc_command(
     let crashed = answer.is_err();
     // The files a batch gave to projects that had none, which go when it is taken back.
     let created: Vec<String> = answer.iter().filter(|_| req.tool == "batch").flat_map(|r| created_files(&r.data)).collect();
+    let added: Vec<String> = answer.iter().filter(|_| req.tool == "batch").flat_map(|r| added_projects(&r.data)).collect();
     let mut response = answer.unwrap_or_else(|_| {
         IpcResponse::error(format!(
             "{} stopped because of an error in the app, and nothing was changed. Try it with other values",
@@ -677,6 +679,7 @@ pub fn execute_ipc_command(
             *scene = scene_before;
             *history = history_before;
             created.iter().for_each(|path| crate::project::take_back_file(path));
+            added.iter().for_each(|asset| crate::library::take_back_asset(asset));
             if let Some((cam, sh, wf, gr)) = view_before {
                 *camera = cam;
                 *shading = sh;
@@ -705,6 +708,65 @@ pub fn execute_ipc_command(
         ui_state.last_error = Some(response.message.clone());
     }
     response
+}
+
+/// Puts the project that is being saved in the library too. Returns what to say about both, and what the
+/// answer says about the library. Nothing that goes wrong there keeps the project from being saved.
+fn keep_in_library(scene: &mut Scene, asset: Option<&str>, ui_state: &mut UiState) -> (String, Value) {
+    use crate::library::{self, Keep, Kept};
+    let keep = match asset {
+        Some("none") => return ("Project saved".into(), json!({ "status": "left alone" })),
+        Some("new") => Keep::New,
+        Some(asset) => Keep::As(asset),
+        None => Keep::Save,
+    };
+    let kept = library::keep_project(&library::root(), scene, keep);
+    ui_state.library.scanned = None;
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(e) => {
+            let said = format!("Project saved, but not in the library: {e}");
+            ui_state.last_error = Some(said.clone());
+            return (said, json!({ "status": "failed", "error": e }));
+        }
+    };
+    if let Some(info) = kept.without_picture()
+        && let Ok(picture) = library::render_project_thumbnail(info, scene)
+    {
+        ui_state.forget_picture(&picture);
+    }
+    let about = |status: &str, info: &library::AssetInfo| {
+        json!({ "status": status, "asset": info.reference(), "collections": info.collections })
+    };
+    match &kept {
+        Kept::Nothing => ("Project saved".into(), json!({ "status": "nothing to add" })),
+        Kept::Same(info) => ("Project saved. The library has it already".into(), about("unchanged", info)),
+        Kept::Updated(info) => ("Project saved, and updated in the library".into(), about("updated", info)),
+        Kept::Added(info) => {
+            let place = match info.collections.first() {
+                Some(place) => format!("Project saved, and added to {} in the library", place.replace('/', " › ")),
+                None => "Project saved, and added to the library. It is not in a collection yet".into(),
+            };
+            (place, about("added", info))
+        }
+        Kept::Which(assets) => (
+            format!(
+                "Project saved. The library already has '{}', which was not changed. Say which asset the project is",
+                assets[0].name
+            ),
+            json!({
+                "status": "which asset",
+                "candidates": assets.iter().map(|a| about("", a)["asset"].clone()).collect::<Vec<_>>(),
+                "next": "Call save_project again with library_asset: one of the candidates to replace it, or \"new\" to add one more.",
+            }),
+        ),
+    }
+}
+
+/// The assets that projects in a batch were added to the library as.
+fn added_projects(batch: &Value) -> Vec<String> {
+    let results = batch["results"].as_array().into_iter().flatten().map(|r| &r["data"]["library"]);
+    results.filter(|l| l["status"] == "added").filter_map(|l| l["asset"].as_str().map(String::from)).collect()
 }
 
 /// The new project files among the results of a batch.
@@ -816,20 +878,42 @@ fn dispatch(
                 .map(String::from)
                 .or_else(|| scene.project_path.clone());
             let created = path.is_none();
+            let path = match path {
+                Some(path) if path.trim().is_empty() => return IpcResponse::error("Choose a project file path"),
+                Some(path) => match crate::project::absolute_path(&path) {
+                    Ok(path) => Some(path),
+                    Err(e) => return IpcResponse::error(e),
+                },
+                None => None,
+            };
+            match args["collection"].as_str().map(crate::library::clean_collection_path) {
+                Some(Ok(place)) => scene.library_place = Some(place),
+                Some(Err(e)) => return IpcResponse::error(e),
+                None => {}
+            }
+            if let Some(path) = &path {
+                let file = crate::project::project_name(Path::new(path));
+                if crate::library::is_untitled(&scene.project_name) && !file.is_empty() {
+                    scene.project_name = file;
+                }
+                // Saved as another file it is another project, so it does not replace the asset of this one.
+                if scene.project_path.as_deref().is_some_and(|old| !crate::project::same_project(old, path)) {
+                    crate::library::untie_project(scene);
+                }
+            }
+            // First, so that the file says which asset the project is.
+            let (said, library) = keep_in_library(scene, args["library_asset"].as_str(), ui_state);
             let saved = match path {
                 None => crate::project::create_file(scene, camera),
-                Some(path) if path.trim().is_empty() => Err("Choose a project file path".into()),
-                Some(path) => crate::project::absolute_path(&path).and_then(|path| {
+                Some(path) => {
                     // The projects folder is only made when the first project goes there.
                     let projects = crate::project::projects_dir();
                     if Path::new(&path).parent() == Some(&projects) {
                         let _ = std::fs::create_dir_all(&projects);
                     }
-                    let old_path = scene.project_path.replace(path.clone());
-                    crate::project::save(Path::new(&path), scene, camera)
-                        .inspect_err(|_| scene.project_path = old_path)
-                        .map(|()| path)
-                }),
+                    scene.project_path = Some(path.clone());
+                    crate::project::save(Path::new(&path), scene, camera).map(|()| path)
+                }
             };
             match saved {
                 Ok(path) => {
@@ -837,10 +921,15 @@ fn dispatch(
                     if args["thumbnail"].as_bool().unwrap_or(false) {
                         let _ = crate::project::render_thumbnail(scene, camera, Path::new(&path));
                     }
-                    ui_state.status_message = format!("Saved {path}");
-                    IpcResponse::success("Project saved", json!({"path": path, "created": created}))
+                    ui_state.status_message = said.clone();
+                    IpcResponse::success(said, json!({"path": path, "created": created, "library": library}))
                 }
-                Err(e) => IpcResponse::error(e),
+                Err(e) => {
+                    if library["status"] == "added" {
+                        crate::library::take_back_asset(library["asset"].as_str().unwrap_or_default());
+                    }
+                    IpcResponse::error(e)
+                }
             }
         }
         "open_project" => {
@@ -896,10 +985,8 @@ fn dispatch(
             let asset = match &args["asset"] {
                 Value::Null => None,
                 Value::String(reference) => {
-                    match crate::library::find_asset(&crate::library::root(), reference)
-                        .and_then(|info| crate::library::load_asset(&info))
-                    {
-                        Ok(asset) => Some(asset),
+                    match crate::library::open_asset(&crate::library::root(), reference) {
+                        Ok((_, asset)) => Some(asset),
                         Err(e) => return IpcResponse::error(e),
                     }
                 }
@@ -910,6 +997,10 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .or_else(|| asset.as_ref().map(|asset| asset.name.as_str()))
                 .unwrap_or_default();
+            let place = match args["collection"].as_str().map(crate::library::clean_collection_path).transpose() {
+                Ok(place) => place,
+                Err(e) => return IpcResponse::error(e),
+            };
             let save = args["save"].as_bool().unwrap_or(false);
             let filename = if save {
                 match crate::project::clean_project_name(name) {
@@ -926,12 +1017,14 @@ fn dispatch(
                 }
             }
             let mut next = scene.new_project(name);
+            next.library_place = place;
             let mut next_camera = OrbitCamera {
                 aspect: camera.aspect,
                 ..OrbitCamera::default()
             };
             if let Some(asset) = asset {
                 crate::library::insert_asset(&mut next, &asset, Vec3::ZERO, 0.0, 1.0);
+                next.library_asset = Some(asset.id).filter(|id| !id.is_empty());
                 crate::ui::frame_all(&next, &mut next_camera);
             }
             if let Some(filename) = filename {
@@ -1202,6 +1295,7 @@ fn dispatch(
             history.record("MCP: Clear Scene", scene);
             scene.objects.clear();
             scene.selected_object = None;
+            scene.library_asset = None;
             ui_state.status_message = "Cleared the scene".to_string();
             IpcResponse::success("Cleared all objects from scene", json!({}))
         }

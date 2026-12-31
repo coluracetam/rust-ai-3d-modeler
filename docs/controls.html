@@ -80,7 +80,8 @@
 <tr><td><i class="ic" aria-hidden="true">&#xe762;</i></td><td>The agent</td><td>What the agent is doing, or <q>Review ready</q>, <q>Agent replied</q>, <q>Agent is silent</q> or <q>No agent</q>. Click it to go to what it is about, point at it for the last steps. It is not there when there is nothing to say</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe038;</i></td><td><b>Undo</b></td><td>Takes back the last change. After a project switch, restores the previous project and its view. <kbd>Ctrl</kbd>+<kbd>Z</kbd></td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe036;</i></td><td><b>Redo</b></td><td>Restores the change, including the view when switching projects. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td></tr>
-<tr><td><i class="ic" aria-hidden="true">&#xe248;</i></td><td><b>Save</b></td><td>Writes the project file, or asks for one the first time. <kbd>Ctrl</kbd>+<kbd>S</kbd></td></tr>
+<tr><td></td><td><b>Update in library</b></td><td>Replaces an asset in the library with the changed copy you selected. It names the asset, and is only there when a copy from the library is selected. Your project itself is updated by <b>Save</b></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe248;</i></td><td><b>Save</b></td><td>Writes the project file, or asks for one the first time, and <a href="./#library-projects">updates the project in the library</a>. It can ask once which asset the project is. <kbd>Ctrl</kbd>+<kbd>S</kbd></td></tr>
 </tbody></table></div>
 <h3>Project menu</h3>
 <div class="wide"><table class="controls">
@@ -263,7 +264,7 @@
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Save model to library</b></td><td>Opens the <a href="#save-asset">form</a></td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search assets…</b></td><td>Looks at names, descriptions and tags</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>New collection</b></td><td>Type a name and press <kbd>Enter</kbd></td></tr>
-<tr><td></td><td>A collection</td><td>Its folders and assets are below it. Click it to fold them. <b>Not in a collection</b> has the rest</td></tr>
+<tr><td></td><td>A collection</td><td>Its folders and assets are below it. Click it to fold them. <b>No collection</b> has the rest</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe16e;</i></td><td>The speech bubble</td><td>Comments on that collection or folder, in the large view</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Add to the scene</b></td><td>Puts a copy in the scene. A double-click on the asset does the same</td></tr>
 </tbody></table></div>
@@ -376,6 +377,7 @@
 <tbody>
 <tr><td><i class="ic" aria-hidden="true">&#xe30c;</i></td><td><b>Search projects…</b></td><td>By name</td></tr>
 <tr><td></td><td><b>New project</b></td><td>Type a name and click <b>Create</b></td></tr>
+<tr><td></td><td><b>Collection in the library (optional)</b></td><td>Where the project goes when you save it. With a collection there is a field for a folder too. Empty is <b>No collection</b></td></tr>
 <tr><td></td><td>Card</td><td>Click it to switch. The current project is saved first. <b>Open now</b> marks the one you are in</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Delete this project</b></td><td>Click twice. It goes to the <code>.trash</code> folder. For a file from elsewhere it is <b>Remove from this list (the file stays where it is)</b></td></tr>
 <tr><td></td><td><b>Open a project file from somewhere else</b></td><td>Type its path and click <b>Open</b></td></tr>
@@ -388,7 +390,7 @@
 <tbody>
 <tr><td></td><td><b>All assets</b></td><td>Everything, collection by collection. Your collections and their folders are below it. Click one to see only that, or its arrow to hide its folders</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>New collection</b></td><td>Beside <b>Collections</b>. Type a name and press <kbd>Enter</kbd></td></tr>
-<tr><td></td><td><b>Not in a collection</b></td><td>The assets that are in none</td></tr>
+<tr><td></td><td><b>No collection</b></td><td>The assets that are in none, such as projects you saved without choosing a collection</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Save current model</b></td><td>Opens the <a href="#save-asset">form</a></td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe17e;</i></td><td><b>Feedback</b></td><td>Shows or hides your comments on what you have chosen on the left. In a narrow window only the speech bubbles are there</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xeaf0;</i></td><td><b>Export</b></td><td><a href="#export-assets">Exports</a> what the view is showing</td></tr>
@@ -400,6 +402,7 @@
 <tbody>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Add assets</b></td><td>Lists all your assets. Switch one on or off</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe258;</i></td><td><b>New folder</b></td><td>Makes a folder in it. A name like Props/Lighting makes both</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe236;</i></td><td><b>New project</b></td><td>Starts a <a href="#projects">project</a> that goes in there when you save it</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe16e;</i></td><td><b>Comment</b></td><td><a href="./#library-feedback">Tells your agent</a> what to change there. The number counts the open comments</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3b2;</i></td><td><b>Rename this collection</b></td><td>On the one you have chosen. <b>Rename this folder</b> on a folder</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe4a6;</i></td><td><b>Delete this collection</b></td><td>On the one you have chosen, then <b>Click again to delete</b>. Its assets stay in the library. <b>Delete this folder</b> moves them up one level</td></tr>
@@ -407,8 +410,10 @@
 <h3>On each asset</h3>
 <div class="wide"><table class="controls">
 <tbody>
-<tr><td></td><td>The card</td><td>Drag it to a collection or folder, on the left or on the right. In the same collection it <a href="./#library-folders">moves</a>, in another one it is <a href="./#library-share">added</a>. On <b>Not in a collection</b> it leaves the collection it was in</td></tr>
+<tr><td></td><td>The card</td><td>Drag it to a collection or folder, on the left or on the right. In the same collection it <a href="./#library-folders">moves</a>, in another one it is <a href="./#library-share">added</a>. On <b>No collection</b> it leaves the collection it was in</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe16e;</i></td><td>The speech bubble</td><td>On the picture when you point at the card: comments on this asset</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe1a0;</i></td><td><b>Earlier versions</b></td><td>On the picture when you point at the card of an asset that was replaced. Click a version to <a href="./#library-versions">bring it back</a></td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe466;</i></td><td><b>Move to…</b></td><td>On the picture of an asset in no collection. Choose a collection or folder, or type a name for a new one</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe3d4;</i></td><td><b>Add</b></td><td>Puts a copy in the scene</td></tr>
 <tr><td></td><td><b>Open</b></td><td>Starts a new <a href="#projects">project</a> with just this asset. The current one is saved first</td></tr>
 <tr><td><i class="ic" aria-hidden="true">&#xe466;</i></td><td><b>Add to a collection</b></td><td>Lists your collections. Switch one on or off, choose a folder in it, or type a name for a new one</td></tr>
@@ -461,7 +466,8 @@
 <div class="wide"><table class="controls">
 <tbody>
 <tr><td></td><td><b>Project file (.spatial.json)</b></td><td>Where to save. It starts with the file you have open, or with a name in your projects folder</td></tr>
-<tr><td></td><td><b>Save project</b></td><td>Writes it, and keeps the version before as <code>.bak</code></td></tr>
+<tr><td></td><td><b>Save project</b></td><td>Writes it, and keeps the version before as <code>.bak</code>. The model is <a href="./#library-projects">updated in the library</a> too</td></tr>
+<tr><td></td><td><b>In the library</b></td><td>The collection and folder it goes to, for a project that is not there yet</td></tr>
 <tr><td></td><td><b>Recover autosave</b></td><td>Loads the <code>.autosave</code> copy beside that file</td></tr>
 </tbody></table></div>
 </section>
@@ -503,7 +509,7 @@
 <tr><td><b>Toggle section plane</b></td><td></td><td>Cuts the model open</td></tr>
 <tr><td><b>Undo</b></td><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Takes back the last change</td></tr>
 <tr><td><b>Redo</b></td><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Brings it back</td></tr>
-<tr><td><b>Save project</b></td><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Writes the project file</td></tr>
+<tr><td><b>Save project</b></td><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Writes the project file and updates the library</td></tr>
 <tr><td><b>Save project as…</b></td><td></td><td>Writes another file and goes on in that one</td></tr>
 <tr><td><b>Open project…</b></td><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Shows all projects</td></tr>
 <tr><td><b>New project…</b></td><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>Shows all projects, ready to type a name</td></tr>

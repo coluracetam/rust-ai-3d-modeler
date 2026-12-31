@@ -226,6 +226,8 @@ pub fn duplicate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> 
         scene.objects[copy].mesh.selected_faces.clear();
         copies.push(copy);
     }
+    let pairs: Vec<(usize, usize)> = parts.iter().copied().zip(copies.iter().copied()).collect();
+    crate::library::relink_copies(scene, &pairs);
     scene.selected_object = copies.first().copied();
     let mut data = place(scene, &copies);
     let mut message = format!("Duplicated {what}");

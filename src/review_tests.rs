@@ -481,6 +481,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
             after: workspace(&changed),
             history: UndoHistory::default(),
             library_opened: false,
+            library_saved: Vec::new(),
             agent: Default::default(),
             cleared_request_changes: false,
             speaks: false,
@@ -541,6 +542,7 @@ fn background_export_keeps_inspection_changes() {
         after: workspace(&snapshot),
         history: UndoHistory::default(),
         library_opened: false,
+        library_saved: Vec::new(),
         agent: Default::default(),
         cleared_request_changes: false,
         speaks: false,
@@ -663,6 +665,7 @@ fn new_project_keeps_saved_file_and_undo_reopens_it() {
     let dir = std::env::temp_dir().join(format!("spatial-new-project-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("kept.spatial.json");
+    project::set_test_folder("RUST_MODELER_LIBRARY", &dir.join("library"));
     let mut e = Editor::new();
     assert!(e.call("save_project", json!({"path":path})).ok);
     let saved = std::fs::read(&path).unwrap();

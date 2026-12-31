@@ -21,6 +21,8 @@ pub(super) struct Studio {
     scale: f32,
     time: f64,
     output: Option<egui::FullOutput>,
+    /// Every frame is drawn, as in the window, also when no picture of it is saved.
+    target: wgpu::Texture,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -32,7 +34,18 @@ impl Studio {
         apply_theme(&ctx);
         ctx.set_pixels_per_point(scale);
         let pixels = (egui::vec2(width, height) * scale).round();
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Preview"),
+            size: wgpu::Extent3d { width: pixels.x as u32, height: pixels.y as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
         Self {
+            target,
             ctx,
             scene,
             camera: OrbitCamera::default(),
@@ -65,6 +78,8 @@ impl Studio {
         for (id, delta) in &output.textures_delta.set {
             self.painter.update_texture(&self.device, &self.queue, *id, delta);
         }
+        let encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.draw(&output, encoder, &output.textures_delta.free);
         self.output = Some(output);
         for request in std::mem::take(&mut self.state.actions) {
             let previous = self.history.undo_id();
@@ -73,6 +88,16 @@ impl Studio {
             after_action(&mut self.state, &request, &response, &mut self.camera, undo_id);
             self.state.status_message = response.message;
         }
+    }
+
+    fn draw(&mut self, output: &egui::FullOutput, encoder: wgpu::CommandEncoder, free: &[egui::TextureId]) {
+        let triangles = self.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.target.width(), self.target.height()],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
+        crate::renderer::submit_ui(&mut self.painter, &self.device, &self.queue, encoder, &view, &triangles, &screen, free);
     }
 
     pub fn settle(&mut self) {
@@ -174,47 +199,18 @@ impl Studio {
     }
 
     pub fn save(&mut self, path: &std::path::Path) {
-        let (w, h) = (
-            (self.size.x * self.scale).round() as u32,
-            (self.size.y * self.scale).round() as u32,
-        );
         let r = self.state.viewport_rect;
         self.camera.aspect = r.width() / r.height().max(1.0);
         self.frame(Vec::new());
         self.renderer.viewport = Some([r.left(), r.top(), r.width(), r.height()].map(|v| v * self.scale));
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Preview"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.renderer.render_scene(&self.device, &self.queue, &mut encoder, &view, &self.camera, &self.scene, &self.gizmo, None, None);
         let output = self.output.take().unwrap();
-        let triangles = self.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: output.pixels_per_point };
+        self.draw(&output, encoder, &[]);
         self.output = Some(output);
-        self.painter.update_buffers(&self.device, &self.queue, &mut encoder, &triangles, &screen);
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Preview UI"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            self.painter.render(&mut pass.forget_lifetime(), &triangles, &screen);
-        }
-        crate::renderer::save_texture(&self.device, &self.queue, encoder, &texture, path).unwrap();
+        let encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        crate::renderer::save_texture(&self.device, &self.queue, encoder, &self.target, path).unwrap();
     }
 }
 
@@ -364,6 +360,232 @@ fn ui_preview() {
     s.click("Done");
     shot(&mut s, "done");
     panel_strips(&dir, 2.0, 400.0);
+}
+
+/// A copy from the library that is changed and saved back with one click.
+#[test]
+#[ignore = "writes pictures of updating a library asset to UI_PREVIEW"]
+fn ui_preview_library_update() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("rust_modeler_library_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+    let mut s = Studio::new(reading_corner(), 1440.0, 900.0, 1.0);
+    s.agent("library_save_asset", json!({"name": "Oak table", "group": "Table", "collection": "Living room"}));
+    s.agent("delete_object", json!({"group": "Table"}));
+    s.state.scene_tab = 3;
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    s.settle();
+    s.save(&dir.join("update-1-no-copy.png"));
+    let stored = || crate::library::load_asset(&crate::library::find_asset(&root, "Oak table").unwrap()).unwrap().objects;
+
+    s.agent("library_insert_asset", json!({"asset": "Oak table", "position": [0.6, 0, 0.3], "rotation_y_deg": 30}));
+    s.agent("set_material", json!({"group": "Oak table", "color": [0.25, 0.45, 0.55]}));
+    s.settle();
+    s.point_at("Update “Oak table” in library");
+    for _ in 0..4 {
+        s.frame(Vec::new());
+    }
+    s.save(&dir.join("update-2-button.png"));
+    s.click("Update “Oak table” in library");
+    s.save(&dir.join("update-3-updated.png"));
+    assert_eq!(s.state.last_error, None);
+    assert!(stored().iter().all(|o| o.color == [0.25, 0.45, 0.55] && o.transform.rotation_deg.y.abs() < 0.01));
+
+    s.agent("library_insert_asset", json!({"asset": "Oak table", "position": [-0.8, 0, 0.6]}));
+    s.scene.clear_all_selections();
+    s.scene.selected_object = None;
+    s.settle();
+    assert!(!s.texts().iter().any(|(t, _)| t.contains("Update “") || t.contains("Update in library")), "nothing is selected");
+    s.save(&dir.join("update-4-nothing-selected.png"));
+
+    // Saved as a whole, the tables in it are still copies of the table.
+    s.click("Save model to library");
+    s.state.library.asset_name = "Reading corner with a bookcase and two blue tables".into();
+    s.settle();
+    s.click("Save to library");
+    let top = |s: &Studio| s.scene.objects.iter().position(|o| o.name == "Oak table/Top");
+    s.scene.selected_object = top(&s);
+    s.agent("set_material", json!({"group": "Oak table", "color": [0.5, 0.3, 0.2]}));
+    s.settle();
+    s.click("Update “Oak table” in library");
+    s.save(&dir.join("update-5-in-a-saved-room.png"));
+    assert_eq!(s.state.last_error, None);
+    assert!(stored().len() == 5 && stored().iter().all(|o| o.color == [0.5, 0.3, 0.2]));
+
+    // A long name is cut.
+    let room = crate::library::find_asset(&root, "Reading corner with a bookcase and two blue tables").unwrap();
+    let mut long = Studio::new(crate::scene::Scene::empty(), 1440.0, 900.0, 1.0);
+    long.agent("library_insert_asset", json!({"asset": room.reference()}));
+    long.settle();
+    long.point_at("Update “Reading corner with a bo…” in library");
+    long.save(&dir.join("update-6-long-name.png"));
+
+    // Only the icon fits in the smallest window.
+    let mut small = Studio::new(s.scene.clone(), 1100.0, 700.0, 1.0);
+    small.settle();
+    frame_all(&small.scene, &mut small.camera);
+    small.point_at(icon::ARROWS_CLOCKWISE);
+    for _ in 0..4 {
+        small.frame(Vec::new());
+    }
+    small.save(&dir.join("update-7-small-window.png"));
+
+    // A copy from before there were ties, with the name of two assets in different folders.
+    let mut old = Studio::new(reading_corner(), 1440.0, 900.0, 1.0);
+    for collection in ["Ember Rails/Train/On board", "Ember Rails"] {
+        old.agent("library_save_asset", json!({"name": "Reading nook", "all": true, "collection": collection}));
+        old.agent("delete_object", json!({"name": "Lamp"}));
+        old.agent("add_primitive", json!({"shape": "cylinder", "name": "Lamp", "scale": [0.16, 0.1, 0.16], "position": [1.1, 1.25, 0.1]}));
+        old.agent("add_primitive", json!({"shape": "cylinder", "name": "Vase", "scale": [0.1, 0.2, 0.1], "position": [0.6, 0.95, 0.1]}));
+    }
+    old.state.library.saved.clear();
+    for object in &mut old.scene.objects {
+        object.name = format!("Reading nook/{}", object.name);
+        object.library = None;
+    }
+    old.scene.library_asset = None;
+    old.settle();
+    frame_all(&old.scene, &mut old.camera);
+    old.click("Update in library");
+    old.save(&dir.join("update-8-which.png"));
+    old.click("Ember Rails › Train › On board");
+    old.save(&dir.join("update-9-answered.png"));
+    assert_eq!(old.state.last_error, None);
+    let tied = old.scene.objects[0].library.clone();
+    assert!(tied.is_some());
+
+    // The chosen one is deleted: the button stays and offers the other one.
+    let find = |place: &str| {
+        let sections = crate::library::list(&crate::library::root());
+        let mut assets = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+        assets.find(|a| a.name.starts_with("Reading nook") && a.is_at(place)).cloned()
+    };
+    crate::library::delete_asset(&crate::library::root(), &find("Ember Rails/Train/On board").unwrap()).unwrap();
+    old.state.library.scanned = None;
+    old.settle();
+    old.click("Update in library");
+    old.save(&dir.join("update-10-asset-deleted.png"));
+    old.click("Ember Rails");
+    assert_eq!(old.state.last_error, None);
+    assert_ne!(old.scene.objects[0].library, tied);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A project from its start in a collection to its earlier versions in the library.
+#[test]
+#[ignore = "writes pictures of saving projects to the library to UI_PREVIEW"]
+fn ui_preview_saved_project() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("rust_modeler_project_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root.join("library"));
+    crate::project::set_test_folder("RUST_MODELER_PROJECTS", &root.join("projects"));
+    let library = root.join("library");
+    let save = icon_text(icon::FLOPPY_DISK, "Save");
+    let find = |name: &str| crate::library::find_asset(&library, name).unwrap();
+    // The title of the dialog says the same as its button.
+    let press_save = |s: &mut Studio| {
+        let pos = s.texts().into_iter().filter(|(t, _)| t == "Save project").map(|t| t.1).max_by(|a, b| a.y.total_cmp(&b.y));
+        s.click_at(pos.unwrap());
+    };
+    crate::library::create_collection(&library, "Living room/Furniture").unwrap();
+    crate::library::create_collection(&library, "Garden").unwrap();
+
+    // Saved without a collection, with the question for a file that the first save asks.
+    let mut s = Studio::new(reading_corner(), 1440.0, 900.0, 1.0);
+    s.scene.project_name = "Reading corner".into();
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    s.click_first(&save);
+    s.save(&dir.join("project-1-first-save.png"));
+    press_save(&mut s);
+    s.save(&dir.join("project-2-saved.png"));
+    assert_eq!(s.state.last_error, None);
+    assert!(find("Reading corner").collections.is_empty());
+
+    // Changed and saved: the library follows, and keeps what it was.
+    for color in [[0.25, 0.45, 0.55], [0.7, 0.3, 0.2]] {
+        s.agent("set_material", json!({"group": "Table", "color": color}));
+        s.click_first(&save);
+        assert_eq!(s.state.last_error, None);
+        assert!(s.state.status_message.contains("updated in the library"), "{}", s.state.status_message);
+    }
+    s.save(&dir.join("project-3-saved-again.png"));
+    assert_eq!(find("Reading corner").versions, 2);
+
+    // In the library it waits under No collection, and goes to a folder with one click.
+    s.state.library.open = true;
+    s.state.library.collection = None;
+    s.settle();
+    let over_card = |s: &mut Studio| {
+        let card = s.point_at("Reading corner") - egui::vec2(0.0, 80.0);
+        s.frame(vec![Event::PointerMoved(card)]);
+        s.frame(Vec::new());
+    };
+    over_card(&mut s);
+    s.save(&dir.join("project-4-no-collection.png"));
+    s.click("Move to…");
+    s.save(&dir.join("project-5-move-to.png"));
+    s.click("Furniture");
+    assert_eq!(find("Reading corner").collections, ["Living room/Furniture"]);
+    s.key(Key::Escape, Modifiers::NONE);
+    over_card(&mut s);
+    s.save(&dir.join("project-6-moved.png"));
+
+    // The version before, brought back.
+    s.click(icon::CLOCK_COUNTER_CLOCKWISE);
+    s.save(&dir.join("project-7-versions.png"));
+    let table = || {
+        let asset = crate::library::load_asset(&find("Reading corner")).unwrap();
+        asset.objects.iter().find(|o| o.name == "Table/Top").unwrap().color
+    };
+    assert_eq!(table(), [0.7, 0.3, 0.2]);
+    s.click_first("Saved ");
+    assert_eq!((s.state.last_error.take(), table()), (None, [0.25, 0.45, 0.55]));
+    s.save(&dir.join("project-8-brought-back.png"));
+    assert_eq!(find("Reading corner").versions, 3);
+
+    // A new project that belongs to a folder from the start.
+    s.state.library.collection = Some("Living room/Furniture".into());
+    s.settle();
+    s.click("New project");
+    s.type_text("Oak stool");
+    s.save(&dir.join("project-9-new.png"));
+    s.click("Create");
+    assert_eq!((s.state.last_error.take(), s.scene.library_place.as_deref()), (None, Some("Living room/Furniture")));
+    s.agent("add_primitive", json!({"shape": "cylinder", "name": "Seat", "scale": [0.4, 0.1, 0.4]}));
+    s.click_first(&save);
+    assert_eq!(find("Oak stool").collections, ["Living room/Furniture"]);
+    s.settle();
+    s.save(&dir.join("project-10-in-its-folder.png"));
+
+    // One with the name of an asset that it may not be.
+    s.agent("new_project", json!({"name": "Oak stool"}));
+    s.agent("add_primitive", json!({"shape": "cube", "name": "Seat", "scale": [0.4, 0.1, 0.4]}));
+    s.agent("add_primitive", json!({"shape": "cube", "name": "Leg", "scale": [0.05, 0.4, 0.05], "position": [0, -0.2, 0]}));
+    frame_all(&s.scene, &mut s.camera);
+    s.click_first(&save);
+    press_save(&mut s);
+    s.save(&dir.join("project-11-which.png"));
+    assert_eq!(find("Oak stool").parts, 1);
+    s.click("Add as a new asset");
+    assert_eq!((s.state.last_error.take(), find("Oak stool").parts, find("Oak stool 2").parts), (None, 1, 2));
+    s.click_first(&save);
+    s.save(&dir.join("project-12-answered.png"));
+    assert!(s.state.library.asking.is_none() && s.scene.library_asset == Some(find("Oak stool 2").id));
+    let file = crate::project::load(std::path::Path::new(s.scene.project_path.as_deref().unwrap())).unwrap();
+    assert_eq!(file.scene.library_asset, s.scene.library_asset, "the file knows the answer");
+
+    let mut small = Studio::new(s.scene.clone(), 1100.0, 700.0, 1.0);
+    small.state.library.open = true;
+    small.state.library.collection = Some("Living room/Furniture".into());
+    small.settle();
+    small.save(&dir.join("project-13-small-window.png"));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The same loop in the smallest window the app allows.

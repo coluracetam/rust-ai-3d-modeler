@@ -33,6 +33,8 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
         ) {
             object.visible = if object.visible == before.visible { now.visible } else { object.visible };
             object.locked = if object.locked == before.locked { now.locked } else { object.locked };
+            // The user can save parts to the library meanwhile.
+            object.library = if object.library == before.library { now.library.clone() } else { object.library.take() };
             if !selection_changed && object.mesh.topology_hash() == before.mesh.topology_hash() {
                 object.mesh.selected_faces = now.mesh.selected_faces.clone();
             }
@@ -95,6 +97,8 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
     take_changed!(
         project_name,
         project_path,
+        library_asset,
+        library_place,
         units,
         mode,
         selection_volume,
@@ -456,6 +460,21 @@ mod tests {
             assert_eq!(app.ui_state.agent.has_read(&app.scene.comments[0]), read);
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_project_saved_in_a_batch_stays_tied_to_its_asset() {
+        let tied = |scene: &Scene| (scene.library_asset.clone(), scene.objects[0].library.as_ref().map(|l| l.asset.clone()));
+        let base = scene();
+        let mut saved = base.clone();
+        crate::library::tie_project(&mut saved, "an asset");
+        assert_eq!(tied(&saved), (Some("an asset".into()), Some("an asset".into())));
+        let mut live = base.clone();
+        assert!(!super::merge(&mut live, &base, saved.clone()));
+        assert_eq!(tied(&live), tied(&saved));
+        // One that saved nothing leaves what the user saved meanwhile.
+        assert!(!super::merge(&mut live, &base, base.clone()));
+        assert_eq!(tied(&live), tied(&saved));
     }
 
     #[test]
