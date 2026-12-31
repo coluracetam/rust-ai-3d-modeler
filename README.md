@@ -17,7 +17,7 @@ Instead of forcing users to manually extrude vertices or wrestle with complex 3D
 
 ## How to select and comment
 
-You point at what should change and say what you want. The agent gets your words together with the exact faces you picked. Start the studio with `cargo run`, then follow the four steps below. Press `F1` in the app for every shortcut.
+You point at what should change and say what you want. The agent gets your words together with the exact faces you picked. Start the studio with `cargo run` — it opens straight into the **Asset library** (stocked with an **Examples** collection on your first run) where you can open an asset or click **New empty project** — then follow the four steps below. Press `F1` in the app for every shortcut.
 
 This is the whole loop, from marking a place to accepting the result:
 
@@ -140,6 +140,8 @@ You can turn, pan and zoom while comparing. Then decide:
 
 ## Asset library: collections and folders
 
+Anima Engine launches directly into the full-window **Asset library**, so every session starts by picking an asset to open or clicking **New empty project** to start from a blank scene. **Continue** goes back to what you had last, and when an agent starts to work on the scene the library makes way for it. First-time installs automatically seed an **Examples** collection from [`assets/library/`](assets/library/) (`Clockwork Astral Cathedral`, `Brass Desk Lamp`, `Oak Barrel`, and `Velvet Reading Chair`).
+
 The library has collections, and a collection has folders and assets. Save models you want to use again, make a collection for each game, and export all the models of a game together. Every scene and every agent shares the library. The manual explains [all of it](https://coluracetam.github.io/rust-ai-3d-modeler/#library), with the details left out here.
 
 ```text
@@ -157,6 +159,8 @@ Asset library
 ### Saved projects are there by themselves
 
 Every project you save is in the library too, and each save updates it. Choose a collection and folder when you make the project, or find it under **No collection** and click **Move to…** on its card. When the library already has an asset with that name, the app asks once which one it is.
+
+Hover over **Save** to see which asset and folder it updates. If several assets share that name, click **Save to…** beside **Save** and choose the one to replace. The project remembers that choice for future saves.
 
 The library keeps up to 10 earlier versions of an asset. The clock on its card brings one back.
 
@@ -270,7 +274,7 @@ cargo run --offline -- --preview-studio /tmp/anima-engine.png
 
 ## 📸 Showcase: Clockwork Astral Cathedral & Floating Archipelago
 
-Included out-of-the-box in [`assets/scenes/clockwork_astral_cathedral_scene.json`](assets/scenes/clockwork_astral_cathedral_scene.json) (~16,972 faces across 14 procedural & sculpted layers with tri-planar 3D shaders, emissive glow, and baked ambient occlusion / curvature wear):
+Included out-of-the-box in the starter **Examples** collection under [`assets/library/`](assets/library/) (alongside the brass desk lamp, oak barrel, and velvet reading chair) as well as [`assets/scenes/clockwork_astral_cathedral_scene.json`](assets/scenes/clockwork_astral_cathedral_scene.json) (~16,972 faces across 14 procedural & sculpted layers with tri-planar 3D shaders, emissive glow, and baked ambient occlusion / curvature wear):
 
 | Wide Studio Render | Close-Up Architectural Detail |
 | :---: | :---: |

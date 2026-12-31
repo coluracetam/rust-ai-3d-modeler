@@ -242,7 +242,7 @@ pub fn after_action(
             };
             state.toast = toast(&text);
         }
-        "new_project" if request.args["asset"].is_string() => {
+        "new_project" => {
             state.scene_tab = 0;
         }
         "undo" => state.toast = None,
@@ -251,8 +251,7 @@ pub fn after_action(
                 let candidates = response.data["library"]["candidates"].as_array().into_iter().flatten();
                 state.library.ask = Some(candidates.filter_map(|c| c.as_str().map(String::from)).collect());
             }
-            // Once, so that it is known where the project went.
-            Some("added") => state.toast = toast(&response.message),
+            Some("added" | "updated" | "unchanged") => state.toast = toast(&response.message),
             _ => {}
         },
         _ => {}
@@ -285,13 +284,70 @@ fn open_projects(state: &mut UiState, focus_new: bool) {
     state.projects.focus_new = focus_new;
     state.projects.choose_place("");
     state.library.open = false;
+    state.library.on_launch = false;
 }
 
 fn open_library(state: &mut UiState) {
     state.library.open = true;
+    state.library.on_launch = false;
     state.library.scanned = None;
     state.projects.open = false;
     state.palette_open = false;
+}
+
+/// Starts a blank project from the library, inheriting the selected collection if one is active.
+fn start_empty_project(state: &mut UiState) {
+    let place = state
+        .library
+        .collection
+        .as_deref()
+        .filter(|place| *place != NO_COLLECTION);
+    action(
+        state,
+        "new_project",
+        serde_json::json!({
+            "collection": place,
+            "save": false,
+            "save_current": true,
+            "thumbnail": true,
+        }),
+    );
+    state.library.leave_launch();
+}
+
+/// Opens a library asset in its own project and closes the library.
+fn open_library_asset(state: &mut UiState, asset: &crate::library::AssetInfo) {
+    action(
+        state,
+        "new_project",
+        serde_json::json!({
+            "asset": asset.reference(),
+            "save": true,
+            "save_current": true,
+            "thumbnail": true,
+        }),
+    );
+    state.library.leave_launch();
+}
+
+/// Goes back to the scene of the last session, from the library the app opens in.
+fn continue_button(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
+    if scene.is_blank() {
+        return;
+    }
+    let untitled = crate::library::is_untitled(&scene.project_name);
+    let label = if untitled || ui.ctx().screen_rect().width() < 1240.0 {
+        "Continue".to_string()
+    } else {
+        let short: String = scene.project_name.chars().take(24).collect();
+        let ellipsis = if short.len() < scene.project_name.len() { "…" } else { "" };
+        format!("Continue {short}{ellipsis}")
+    };
+    let what = if untitled { "your last scene".into() } else { format!("“{}”", scene.project_name) };
+    // Always enabled: it is also the way out while a revision waits for review.
+    if tool_button(ui, &icon_text(icon::ARROW_RIGHT, &label), true, &format!("Go back to {what}, as you left it"), "") {
+        state.library.leave_launch();
+    }
 }
 
 /// Ctrl+L opens the library from anywhere but a dialog, and closes it again.
@@ -300,8 +356,10 @@ fn library_shortcut(ctx: &egui::Context, state: &mut UiState) {
         return;
     }
     if state.library.open && !state.palette_open {
-        state.library.open = false;
-        state.library.picker = None;
+        if !state.library.on_launch {
+            state.library.open = false;
+            state.library.picker = None;
+        }
     } else if !state.show_io_modal && state.project_dialog.is_none() && state.lightbox.is_none() {
         open_library(state);
     }
@@ -319,6 +377,8 @@ pub struct LibraryUi {
     pub collapsed: HashSet<String>,
     /// The full-window library view is open.
     pub open: bool,
+    /// Shown on app launch so the user can pick an asset or start with an empty project.
+    pub on_launch: bool,
     /// Collection or folder (`Collection/Folder`) shown in the full view, or `NO_COLLECTION`;
     /// `None` shows everything.
     pub collection: Option<String>,
@@ -439,6 +499,15 @@ pub struct LibraryPicker {
 }
 
 impl LibraryUi {
+    /// Shows the scene instead of the library the app opened in. One the user opened stays.
+    pub fn leave_launch(&mut self) {
+        if self.on_launch {
+            self.on_launch = false;
+            self.open = false;
+            self.picker = None;
+        }
+    }
+
     /// What the chosen collection and the search leave visible.
     fn shows(&self, asset: &crate::library::AssetInfo, search: &str) -> bool {
         library_matches(asset, search)
@@ -1006,7 +1075,7 @@ fn action(state: &mut UiState, tool: &str, args: serde_json::Value) {
     });
 }
 
-fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
         egui::Button::new(
@@ -1025,7 +1094,10 @@ fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
             Color32::from_rgb(78, 68, 124)
         }),
     )
-    .clicked()
+}
+
+fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    primary_button(ui, text, enabled).clicked()
 }
 
 /// Secondary button with a tooltip and an explanation when it is disabled.
@@ -1763,6 +1835,9 @@ pub fn draw_ui(
         ctx.request_repaint_after(wait);
     }
 
+    if state.library.open && state.library.on_launch {
+        return;
+    }
     if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
         state.palette_open = !state.palette_open;
         state.palette_query.clear();
@@ -1920,6 +1995,13 @@ fn draw_header(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    library_scan(state, &crate::library::root(), RESCAN * 5);
+                    let sections = state.library.sections.clone();
+                    let target = scene.library_asset.as_deref().and_then(|id| crate::library::find_by_id(&sections, id));
+                    let mut tip = format!("Save project  ·  {}", command_key("S"));
+                    if let Some(asset) = target {
+                        tip.push_str(&format!("\nUpdates {} in the library", asset.destination()));
+                    }
                     let save = ui
                         .add_enabled(
                             !comparing,
@@ -1932,7 +2014,7 @@ fn draw_header(
                             .stroke(egui::Stroke::NONE)
                             .fill(ACCENT),
                         )
-                        .on_hover_text(format!("Save project  ·  {}", command_key("S")));
+                        .on_hover_text(tip);
                     if save.clicked() {
                         if scene.project_path.is_some() {
                             action(state, "save_project", json!({}));
@@ -1940,8 +2022,22 @@ fn draw_header(
                             ask_project_file(state, scene, "save");
                         }
                     }
-                    library_update_button(ui, scene, state, comparing);
+                    // Handle a pending choice before queuing a new one. The click on Save to…
+                    // would otherwise count as a click outside the popup anchored to Save.
                     library_which_project(ui, scene, state, &save);
+                    if let Some(asset) = target
+                        && scene.project_path.is_some()
+                    {
+                        let all = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+                        let matches = all.filter(|a| crate::library::same_name(&a.name, &asset.name));
+                        if matches.clone().nth(1).is_some()
+                            && tool_button(ui, "Save to…", !comparing, "Choose which library asset Save updates", "Return to the live scene first")
+                        {
+                            state.library.ask = Some(matches.map(|a| a.reference()).collect());
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    library_update_button(ui, scene, state, comparing);
                     ui.add_space(4.0);
                     let blocked = !comparing && !in_progress;
                     if icon_button(
@@ -3757,8 +3853,6 @@ fn library_picker(ctx: &egui::Context, state: &mut UiState, root: &std::path::Pa
 fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, comparing: bool) {
     use crate::library::{self, Update};
     let root = library::root();
-    // Only for the names, so it is not read as often as for an open library, and never while idle.
-    library_scan(state, &root, RESCAN * 5);
     let assets = library::tied_assets(scene);
     let missing = |state: &UiState| -> Vec<String> {
         let unknown = assets.iter().filter(|id| library::find_by_id(&state.library.sections, id).is_none());
@@ -3858,8 +3952,7 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
     state.library.scanned = None;
 }
 
-/// Asks under Save which asset a project is that was just saved and has the name of one. The answer saves
-/// it once more, because the project file has to say so.
+/// Asks under Save which asset to update, either on a name conflict or when switching the destination.
 fn library_which_project(ui: &egui::Ui, scene: &Scene, state: &mut UiState, save: &egui::Response) {
     let popup = egui::Id::new("library_which_project");
     if let Some(candidates) = state.library.ask.take() {
@@ -3875,12 +3968,14 @@ fn library_which_project(ui: &egui::Ui, scene: &Scene, state: &mut UiState, save
     let assets: Vec<_> = assets.map(|a| (a.reference(), a)).collect();
     let candidates: Vec<crate::library::AssetInfo> =
         names.iter().filter_map(|name| Some(assets.iter().find(|(reference, _)| reference == name)?.1.clone())).collect();
-    let about = match scene.library_asset {
-        Some(_) => "The project is saved. The asset it belonged to is no longer in the library. ",
-        None => "The project is saved. The library already has this name. ",
+    let current = candidates.iter().find(|a| Some(&a.id) == scene.library_asset.as_ref());
+    let about = match current {
+        Some(asset) => format!("Save currently updates {}. Choose the asset to replace now and on future saves. ", asset.destination()),
+        None if scene.library_asset.is_some() => "The project is saved. The asset it belonged to is no longer in the library. ".into(),
+        None => "The project is saved. The library already has this name. ".into(),
     };
     let parts = crate::library::visible_parts(scene).len();
-    if let Some(chosen) = library_choice(ui, state, popup, save, about, &candidates, parts, true) {
+    if let Some(chosen) = library_choice(ui, state, popup, save, &about, &candidates, parts, current.is_none()) {
         state.library.asking = None;
         let asset = chosen.map_or("new".into(), |asset| asset.reference());
         action(state, "save_project", serde_json::json!({ "library_asset": asset }));
@@ -4168,6 +4263,8 @@ fn library_asset_card(
     let inner = rect.shrink(8.0);
     let thumb = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), inner.width() * 0.75));
     paint_thumbnail(ui, state, asset, thumb, 40.0);
+    let on_launch = state.library.on_launch;
+    let mut overlay_clicked = false;
     let reference = asset.reference();
     let notes = library_notes_on(scene, |p| matches!(p, LibraryPlace::Asset(path) if path.to_lowercase() == reference.to_lowercase()));
     if hovered || notes > 0 {
@@ -4179,6 +4276,7 @@ fn library_asset_card(
         let color = if notes > 0 || comment.hovered() { ACCENT } else { TEXT };
         ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, icon::CHAT_CIRCLE_TEXT, FontId::proportional(17.0), color);
         if comment.clicked() {
+            overlay_clicked = true;
             state.library.notes.write(LibraryPlace::Asset(reference));
         }
     }
@@ -4192,6 +4290,7 @@ fn library_asset_card(
     if hovered && asset.versions > 0 {
         let rect = egui::Rect::from_min_size(egui::pos2(thumb.right() - 64.0, thumb.top() + 4.0), egui::vec2(28.0, 28.0));
         if on_picture(ui, rect, "versions", icon::CLOCK_COUNTER_CLOCKWISE.into(), "Earlier versions") {
+            overlay_clicked = true;
             toggle_library_picker(ui, state, PickerFor::Versions(asset.reference()), rect);
         }
     }
@@ -4199,6 +4298,7 @@ fn library_asset_card(
     if place == NO_COLLECTION {
         let rect = egui::Rect::from_min_size(egui::pos2(thumb.left() + 4.0, thumb.bottom() - 30.0), egui::vec2(94.0, 26.0));
         if on_picture(ui, rect, "move", icon_text(icon::STACK, "Move to…"), "Move it to a collection or folder") {
+            overlay_clicked = true;
             toggle_library_picker(ui, state, PickerFor::Asset(asset.reference()), rect);
         }
     }
@@ -4218,19 +4318,40 @@ fn library_asset_card(
         SUBTLE,
     );
     let strip = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 28.0), inner.max);
-    let add_rect = egui::Rect::from_min_size(strip.min, egui::vec2(62.0, 28.0));
-    let add = ui
-        .interact(add_rect, card.id.with("add"), if comparing { egui::Sense::hover() } else { egui::Sense::click() })
-        .on_hover_text(if comparing {
-            "Return to the live scene to add assets"
-        } else {
-            "Add a copy to the current scene, beside what is already there"
-        });
+    let tint = if comparing { SUBTLE } else { ACCENT };
+    let add_clicked = if on_launch {
+        false
+    } else {
+        let add_rect = egui::Rect::from_min_size(strip.min, egui::vec2(62.0, 28.0));
+        let add = ui
+            .interact(add_rect, card.id.with("add"), if comparing { egui::Sense::hover() } else { egui::Sense::click() })
+            .on_hover_text(if comparing {
+                "Return to the live scene to add assets"
+            } else {
+                "Add a copy to the current scene, beside what is already there"
+            });
+        ui.painter().rect(
+            add_rect,
+            7,
+            tint.gamma_multiply(if add.hovered() { 0.26 } else { 0.14 }),
+            egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            add_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon_text(icon::PLUS, "Add"),
+            medium_font(12.5),
+            tint,
+        );
+        add.clicked()
+    };
     // "Open" starts a new project holding just this asset; the current project is saved first.
-    let open_rect = egui::Rect::from_min_size(
-        egui::pos2(add_rect.right() + 4.0, strip.top()),
-        egui::vec2(52.0, 28.0),
-    );
+    let open_rect = if on_launch {
+        egui::Rect::from_min_size(strip.min, egui::vec2(72.0, 28.0))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(strip.min.x + 66.0, strip.top()), egui::vec2(52.0, 28.0))
+    };
     let open = ui
         .interact(open_rect, card.id.with("open"), if comparing { egui::Sense::hover() } else { egui::Sense::click() })
         .on_hover_text(if comparing {
@@ -4238,43 +4359,37 @@ fn library_asset_card(
         } else {
             "Open in a new project of its own. The current project is saved first."
         });
-    ui.painter().rect(
-        open_rect,
-        7,
-        if open.hovered() && !comparing { Color32::from_rgb(53, 55, 78) } else { Color32::TRANSPARENT },
-        egui::Stroke::new(1.0_f32, BORDER),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        open_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Open",
-        medium_font(12.5),
-        if comparing { SUBTLE } else { TEXT },
-    );
-    if open.clicked() {
-        action(
-            state,
-            "new_project",
-            serde_json::json!({ "asset": asset.reference(), "save": true, "save_current": true, "thumbnail": true }),
+    if on_launch {
+        ui.painter().rect(
+            open_rect,
+            7,
+            tint.gamma_multiply(if open.hovered() { 0.26 } else { 0.14 }),
+            egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
         );
-        state.library.open = false;
+        ui.painter().text(
+            open_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Open",
+            medium_font(12.5),
+            tint,
+        );
+    } else {
+        ui.painter().rect(
+            open_rect,
+            7,
+            if open.hovered() && !comparing { Color32::from_rgb(53, 55, 78) } else { Color32::TRANSPARENT },
+            egui::Stroke::new(1.0_f32, BORDER),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            open_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Open",
+            medium_font(12.5),
+            if comparing { SUBTLE } else { TEXT },
+        );
     }
-    let tint = if comparing { SUBTLE } else { ACCENT };
-    ui.painter().rect(
-        add_rect,
-        7,
-        tint.gamma_multiply(if add.hovered() { 0.26 } else { 0.14 }),
-        egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.5)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        add_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon_text(icon::PLUS, "Add"),
-        medium_font(12.5),
-        tint,
-    );
     let in_collections = if asset.collections.is_empty() { SUBTLE } else { ACCENT };
     let (pressed, buttons_left) = row_buttons(
         ui,
@@ -4286,8 +4401,16 @@ fn library_asset_card(
             delete,
         ],
     );
+    let card = if on_launch && !comparing {
+        card.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        card
+    };
+    let card_clicked = card.clicked();
     card.on_hover_ui(|ui| library_asset_tip(ui, asset));
-    let add = add.clicked();
+    if open.clicked() || (on_launch && !comparing && card_clicked && !overlay_clicked && pressed.is_none()) {
+        open_library_asset(state, asset);
+    }
     if pressed == Some(0) {
         let anchor = egui::Rect::from_min_size(egui::pos2(buttons_left, strip.top()), egui::vec2(26.0, 28.0));
         toggle_library_picker(ui, state, PickerFor::Asset(asset.reference()), anchor);
@@ -4296,7 +4419,7 @@ fn library_asset_card(
         library_open_export(state, root, Some(asset.reference()));
         state.library.export_collection = Some(crate::library::collection_of(place).to_string());
     }
-    library_asset_actions(ui, state, root, asset, insert_at, comparing, add, pressed == Some(2), armed)
+    library_asset_actions(ui, state, root, asset, insert_at, comparing, add_clicked, pressed == Some(2), armed)
 }
 
 fn draw_toast(ctx: &egui::Context, scene: &mut Scene, state: &mut UiState, undo_id: Option<u64>) {
@@ -4692,22 +4815,30 @@ fn draw_library_view(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, scrim) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(rect, 0, Color32::from_black_alpha(170));
-            let panel = egui::Rect::from_center_size(
-                screen.center(),
-                egui::vec2((screen.width() - 64.0).min(1280.0), screen.height() - 72.0),
-            );
+            let panel = if state.library.on_launch {
+                screen
+            } else {
+                ui.painter().rect_filled(rect, 0, Color32::from_black_alpha(170));
+                egui::Rect::from_center_size(
+                    screen.center(),
+                    egui::vec2((screen.width() - 64.0).min(1280.0), screen.height() - 72.0),
+                )
+            };
             // Clicks on the panel's own background must not fall through to the scrim.
             ui.interact(panel, ui.id().with("library_panel"), egui::Sense::click());
-            ui.painter().rect(
-                panel,
-                14,
-                PANEL,
-                egui::Stroke::new(1.0_f32, BORDER),
-                egui::StrokeKind::Inside,
-            );
+            if state.library.on_launch {
+                ui.painter().rect_filled(panel, 0, PANEL);
+            } else {
+                ui.painter().rect(
+                    panel,
+                    14,
+                    PANEL,
+                    egui::Stroke::new(1.0_f32, BORDER),
+                    egui::StrokeKind::Inside,
+                );
+            }
             // With an asset's collections open, a click beside them closes only that list.
-            close |= scrim.clicked() && state.library.picker.is_none();
+            close |= !state.library.on_launch && scrim.clicked() && state.library.picker.is_none();
 
             let inner = panel.shrink(18.0);
             let mut top = ui.new_child(
@@ -4723,8 +4854,22 @@ fn draw_library_view(
                 plural(total, "asset", "assets")
             )));
             top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close |= icon_button(ui, icon::X, "Close  ·  Esc", false, true).clicked();
-                if primary(ui, &icon_text(icon::PLUS, "Save current model"), !scene.objects.is_empty())
+                if !state.library.on_launch {
+                    close |= icon_button(ui, icon::X, "Close  ·  Esc", false, true).clicked();
+                }
+                if state.library.on_launch {
+                    let empty_tip = match state.library.collection.as_deref().filter(|p| *p != NO_COLLECTION) {
+                        Some(place) => format!("Start a new empty project in {}", place_label(place)),
+                        None => "Start a new empty project".into(),
+                    };
+                    if primary_button(ui, &icon_text(icon::FILE_PLUS, "New empty project"), !comparing)
+                        .on_hover_text(empty_tip)
+                        .clicked()
+                    {
+                        start_empty_project(state);
+                    }
+                    continue_button(ui, scene, state);
+                } else if primary(ui, &icon_text(icon::PLUS, "Save current model"), !scene.objects.is_empty())
                 {
                     state.library.export_scope = None;
                     library_open_save(scene, state);
@@ -4875,13 +5020,21 @@ fn draw_library_view(
                                 if total == 0 { "Your library is empty" } else { "Nothing to show here" },
                                 16.0,
                             ));
-                            ui.label(small_muted(if total == 0 {
+                            ui.label(small_muted(if total == 0 && state.library.on_launch {
+                                "Start with an empty project, or ask your agent to build assets for your library."
+                            } else if total == 0 {
                                 "Save the current model as an asset, or ask your agent to build some.\nAssets stay available in every project."
                             } else if !search.is_empty() {
                                 "No assets match your search."
                             } else {
                                 "Every asset is in a collection."
                             }));
+                            if total == 0 && state.library.on_launch {
+                                ui.add_space(10.0);
+                                if primary(ui, &icon_text(icon::FILE_PLUS, "Start empty project"), !comparing) {
+                                    start_empty_project(state);
+                                }
+                            }
                         });
                     }
                 });
@@ -4918,7 +5071,7 @@ fn draw_library_view(
             state.library.save_open = false;
         } else if state.library.export_scope.take().is_some() {
         } else if state.library.notes.on.take().is_some() {
-        } else {
+        } else if !state.library.on_launch {
             close = true;
         }
     }
@@ -4927,6 +5080,7 @@ fn draw_library_view(
     }
     if !state.library.open {
         state.library.picker = None;
+        state.library.on_launch = false;
     }
 }
 
@@ -7673,6 +7827,40 @@ mod library_view_tests {
             let info = crate::library::find_asset(&root, &format!("{section}/General/Ember")).unwrap();
             crate::library::load_asset(&info).unwrap().objects[0].color
         };
+        // A project already tied to the other Ember can switch without first overwriting it.
+        let projects = root.join(".projects");
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &projects);
+        let mut editor = crate::comment_loop_tests::Editor::new();
+        let original = crate::library::find_asset(&root, "Two/General/Ember").unwrap();
+        crate::library::tie_project(&mut editor.scene, &original.id);
+        editor.scene.project_name = "Ember".into();
+        let path = projects.join("Ember.spatial.json");
+        editor.scene.project_path = Some(path.to_string_lossy().into_owned());
+        editor.scene.objects[0].color = [0.2; 3];
+        press(&mut editor.scene, &mut editor.ui, false, "Save to…").unwrap();
+        assert!(editor.ui.actions.is_empty());
+        press(&mut editor.scene, &mut editor.ui, false, "Nothing");
+        press(&mut editor.scene, &mut editor.ui, false, "Save currently updates").unwrap();
+        press(&mut editor.scene, &mut editor.ui, false, "Game › Props").unwrap();
+        let request = editor.ui.actions.pop().unwrap();
+        assert_eq!(request.tool, "save_project");
+        assert_eq!(request.args["library_asset"], "One/General/Ember");
+        let result = editor.call(&request.tool, request.args.clone());
+        assert!(result.ok, "{}", result.message);
+        after_action(&mut editor.ui, &request, &result, &mut OrbitCamera::default(), None);
+        assert!(editor.ui.toast.as_ref().unwrap().text.contains("“Ember” · Game › Props"));
+        assert_eq!((ember("One"), ember("Two")), ([0.2; 3], [0.7; 3]));
+        editor.scene = crate::project::load(&path).unwrap().scene;
+        editor.scene.objects[0].color = [0.7; 3];
+        press(&mut editor.scene, &mut editor.ui, false, " Save").unwrap();
+        let request = editor.ui.actions.pop().unwrap();
+        assert_eq!(request.tool, "save_project");
+        assert!(request.args["library_asset"].is_null());
+        let result = editor.call(&request.tool, request.args);
+        assert!(result.ok && result.message.contains("Game › Props"), "{}", result.message);
+        assert_eq!((ember("One"), ember("Two")), ([0.7; 3], [0.7; 3]));
+        let _ = std::fs::remove_dir_all(&projects);
+
         scene = Scene::empty();
         scene.add_mesh_object("Floor", Mesh::cube(1.0), [0.5; 3]);
         state.library.scanned = None;
@@ -8143,6 +8331,163 @@ mod library_view_tests {
         state.show_io_modal = true;
         frame(&mut state, 1280.0, vec![key()]);
         assert!(!state.library.open);
+    }
+
+    #[test]
+    fn launch_starts_in_library_to_pick_asset_or_empty_project() {
+        let root = std::env::temp_dir().join(format!("rust_modeler_library_launch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Seat", Mesh::cube(1.0), [0.6; 3]);
+        let camera = OrbitCamera::default();
+        let mut state = UiState::default();
+        state.library.open = true;
+        state.library.on_launch = true;
+
+        let render = |scene: &mut Scene, state: &mut UiState, events: Vec<egui::Event>| -> Vec<(String, egui::Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| draw_library_view(ctx, scene, &camera, state, false));
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let click = |scene: &mut Scene, state: &mut UiState, label: &str| {
+            let _ = render(scene, state, vec![]);
+            let texts = render(scene, state, vec![]);
+            let pos = texts
+                .iter()
+                .find(|(t, _)| t.contains(label))
+                .unwrap_or_else(|| panic!("no '{label}' in {:?}", texts.iter().map(|(t, _)| t).collect::<Vec<_>>()))
+                .1
+                .center();
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            render(scene, state, vec![egui::Event::PointerMoved(pos)]);
+            render(scene, state, vec![btn(true)]);
+            render(scene, state, vec![btn(false)]);
+        };
+
+        // 1. Empty library on launch cannot be dismissed with X, Escape, scrim, or Ctrl+L;
+        //    only choosing an asset or starting a new empty project leaves it.
+        let _ = render(&mut scene, &mut state, vec![]);
+        let texts = render(&mut scene, &mut state, vec![]);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Start empty project")),
+            "texts: {:?}",
+            texts.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        assert!(!texts.iter().any(|(t, _)| t.contains("Save current model")));
+        assert!(!texts.iter().any(|(t, _)| t == icon::X), "no close button on launch");
+        // Scrim click and Escape must keep the launch library open.
+        let corner = egui::pos2(6.0, 6.0);
+        render(&mut scene, &mut state, vec![egui::Event::PointerMoved(corner)]);
+        render(&mut scene, &mut state, vec![egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        render(&mut scene, &mut state, vec![egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        render(&mut scene, &mut state, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(state.library.open && state.library.on_launch);
+        click(&mut scene, &mut state, "Start empty project");
+        assert!(!state.library.open && !state.library.on_launch);
+        let req = state.actions.pop().unwrap();
+        assert_eq!(req.tool, "new_project");
+        assert_eq!(req.args["save"], false);
+        assert!(req.args["asset"].is_null());
+
+        // 2. With an asset in a collection, clicking the card opens it, and New empty project inherits the collection.
+        let info = crate::library::save_asset(
+            &root,
+            &scene,
+            &[0],
+            crate::library::SaveOptions {
+                section: "Props",
+                subsection: "Seats",
+                name: "Oak stool",
+                description: "",
+                tags: vec![],
+                overwrite: false,
+            },
+        )
+        .unwrap();
+        crate::library::set_in_collection(&info, "Castle/Props", true).unwrap();
+
+        state.library.open = true;
+        state.library.on_launch = true;
+        state.library.scanned = None;
+        state.library.collection = Some("Castle/Props".into());
+        let texts = render(&mut scene, &mut state, vec![]);
+        let card_add = icon_text(icon::PLUS, "Add");
+        assert!(texts.iter().any(|(t, _)| t == "Open"));
+        assert!(!texts.iter().any(|(t, _)| t == &card_add));
+        click(&mut scene, &mut state, "Oak stool");
+        assert!(!state.library.open && !state.library.on_launch);
+        let req = state.actions.pop().unwrap();
+        assert_eq!(req.tool, "new_project");
+        assert_eq!(req.args["asset"], "Props/Seats/Oak stool");
+        assert_eq!(req.args["save"], true);
+
+        // 3. New empty project from a selected collection passes that collection along.
+        state.library.open = true;
+        state.library.on_launch = true;
+        state.library.collection = Some("Castle/Props".into());
+        click(&mut scene, &mut state, "New empty project");
+        let req = state.actions.pop().unwrap();
+        assert_eq!(req.tool, "new_project");
+        assert_eq!(req.args["collection"], "Castle/Props");
+        assert_eq!(req.args["save"], false);
+
+        // 4. The scene of the last session is one click away, also while a revision is compared, which
+        //    turns off everything else that leaves the library. A blank scene has nothing to go back to.
+        scene.project_name = "Reading corner".into();
+        state.library.open = true;
+        state.library.on_launch = true;
+        scene.preview_revision = Some((1, true));
+        click(&mut scene, &mut state, "Continue Reading corner");
+        assert!(!state.library.open && !state.library.on_launch && state.actions.is_empty());
+        assert_eq!(scene.objects.len(), 1);
+        state.library.open = true;
+        state.library.on_launch = true;
+        let texts = render(&mut Scene::empty(), &mut state, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t.contains("Continue")));
+
+        // 5. Reopening the library mid-session shows Save current model and Add again.
+        open_library(&mut state);
+        let texts = render(&mut scene, &mut state, vec![]);
+        assert!(!state.library.on_launch);
+        assert!(texts.iter().any(|(t, _)| t.contains("Save current model")));
+        assert!(texts.iter().any(|(t, _)| t == &card_add));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

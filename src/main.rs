@@ -108,6 +108,7 @@ struct BackgroundResult {
     agent: agent_activity::AgentActivity,
     cleared_request_changes: bool,
     speaks: bool,
+    works_on_scene: bool,
 }
 struct BackgroundOperation {
     receiver: mpsc::Receiver<BackgroundResult>,
@@ -162,6 +163,7 @@ impl BackgroundOperation {
         let speaks = subcommands.iter().any(|(t, a)| {
             t == "finish_revision" || (t == "update_comment" && a["reply"].is_string())
         });
+        let works_on_scene = ipc::works_on_scene(&request);
         std::thread::spawn(move || {
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_ipc_command(
@@ -190,6 +192,7 @@ impl BackgroundOperation {
                 agent: state.agent,
                 cleared_request_changes,
                 speaks,
+                works_on_scene,
             });
         });
         Self {
@@ -246,8 +249,19 @@ const FOLLOW_UP_FRAMES: u8 = 2;
 
 impl Default for ModelerApp {
     fn default() -> Self {
-        let (scene, notice) = mcp::load_fallback_scene();
-        let mut app = Self::with_scene(scene.unwrap_or_default());
+        library::seed_examples(&library::root());
+        let (scene, notice) = mcp::load_last_scene();
+        Self::launched_with(scene.unwrap_or_else(Scene::empty), notice)
+    }
+}
+
+impl ModelerApp {
+    /// The app as it opens: in the asset library, or on the scene when there is something to say about it,
+    /// because the library covers the toast and the status bar.
+    fn launched_with(scene: Scene, notice: Option<String>) -> Self {
+        let mut app = Self::with_scene(scene);
+        app.ui_state.library.open = notice.is_none();
+        app.ui_state.library.on_launch = notice.is_none();
         if let Some(notice) = notice {
             app.ui_state.toast = Some(ui::Toast {
                 text: "Your last scene could not be read and was set aside. The status bar names its file.".into(),
@@ -259,9 +273,7 @@ impl Default for ModelerApp {
         }
         app
     }
-}
 
-impl ModelerApp {
     fn with_scene(initial_scene: Scene) -> Self {
         let mut initial_camera = initial_scene.last_camera.clone().unwrap_or_default();
         if initial_scene.last_camera.is_none() {
@@ -373,6 +385,9 @@ impl ModelerApp {
         if result.response.ok {
             self.ui_state.last_error = None;
             self.ui_state.library.saved.extend(result.library_saved);
+            if result.works_on_scene && operation.call.is_some() {
+                self.ui_state.library.leave_launch();
+            }
             if result.library_opened {
                 self.ui_state.library.open = true;
                 self.ui_state.library.scanned = None;
@@ -1308,6 +1323,9 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         if resp.ok && !ipc::is_read_only(&event.request.tool) {
             self.persist();
         }
+        if resp.ok && ipc::works_on_scene(&event.request) {
+            self.ui_state.library.leave_launch();
+        }
 
         if let Some(gpu) = &mut self.gpu {
             if !ipc::is_read_only(&event.request.tool) {
@@ -2139,6 +2157,56 @@ mod tests {
         assert_eq!(app.ui_state.last_error, None);
         assert!(app.ui_state.library.open);
         assert!(app.ui_state.agent.has_read(&app.scene.comments[0]));
+    }
+
+    #[test]
+    fn the_launch_library_makes_way_for_agent_work_and_for_a_notice() {
+        let launched = |app: &ModelerApp| (app.ui_state.library.open, app.ui_state.library.on_launch);
+        let request = |tool: &str, args: serde_json::Value| IpcRequest { tool: tool.into(), args };
+        // What an agent runs in the background, as `user_event` starts it.
+        let run = |app: &mut ModelerApp, request: IpcRequest| {
+            let call = app.ui_state.agent.begin(&request.tool, &request.args, &app.scene);
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let event = IpcEvent { request, reply_tx };
+            let mut operation =
+                BackgroundOperation::start(event, &app.scene, &app.camera, &app.history, &mut app.ui_state, None);
+            operation.call = call;
+            app.background = Some(operation);
+            while app.background.is_some() {
+                app.poll_operation();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let response = reply_rx.recv().unwrap();
+            assert!(response.ok, "{}", response.message);
+        };
+        let launch = || {
+            let mut app = ModelerApp::launched_with(Scene::empty(), None);
+            app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+            app
+        };
+        let cube = || serde_json::json!({ "shape": "cube", "name": "Cube" });
+
+        let mut app = launch();
+        assert_eq!(launched(&app), (true, true));
+        run(&mut app, request("get_comments", serde_json::json!({})));
+        assert_eq!(launched(&app), (true, true), "looking at the scene changes nothing");
+        run(&mut app, request("add_primitive", cube()));
+        assert_eq!(launched(&app), (false, false));
+
+        // One the user opened in the middle of the work stays.
+        app.ui_state.library.open = true;
+        run(&mut app, request("add_primitive", cube()));
+        assert_eq!(launched(&app), (true, false));
+
+        let batch = |tool: &str| request("batch", serde_json::json!({ "commands": [{ "tool": tool, "args": {} }] }));
+        assert!(ipc::works_on_scene(&batch("add_primitive")) && !ipc::works_on_scene(&batch("get_comments")));
+        assert!(ipc::works_on_scene(&request("begin_revision", serde_json::json!({}))));
+        assert!(!ipc::works_on_scene(&request("update_comment", serde_json::json!({}))), "the library has comments too");
+
+        // The library covers the toast and the status bar, so a scene that was set aside comes first.
+        let app = ModelerApp::launched_with(Scene::empty(), Some("Kept as scene.unreadable-1.json.".into()));
+        assert_eq!(launched(&app), (false, false));
+        assert!(app.ui_state.toast.is_some() && app.ui_state.status_message.contains("scene.unreadable-1.json"));
     }
 
     #[test]

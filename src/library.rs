@@ -31,6 +31,8 @@ const BACKUP_EXT: &str = ".asset.json.bak";
 const VERSIONS_DIR: &str = ".versions";
 const TRASH_DIR: &str = ".trash";
 const COLLECTIONS_FILE: &str = "projects.json";
+/// Marker written after bundled example assets have been copied once so deleting them stays deleted.
+const SEEDED_MARKER: &str = ".examples_seeded";
 
 /// Tools that never change the scene (they only touch library files).
 pub const READ_ONLY: &[&str] = &[
@@ -129,6 +131,16 @@ impl AssetInfo {
         format!("{}/{}/{}", self.section, self.subsection, self.name)
     }
 
+    /// The library location shown to the user, which can differ from the folders on disk.
+    pub fn destination(&self) -> String {
+        let places = if self.collections.is_empty() {
+            "No collection".to_string()
+        } else {
+            self.collections.join(", ").replace('/', " › ")
+        };
+        format!("“{}” · {places}", self.name)
+    }
+
     /// In this collection or folder, or in a folder below it.
     pub fn in_collection(&self, collection: &str) -> bool {
         self.collections.iter().any(|p| is_within(p, collection))
@@ -165,6 +177,70 @@ pub struct Section {
 pub fn root() -> PathBuf {
     crate::project::env_folder("RUST_MODELER_LIBRARY")
         .unwrap_or_else(|| crate::project::data_dir().join("library"))
+}
+
+/// Finds the bundled `assets/library` folder shipped with the app, if present.
+fn bundled_examples_dir() -> Option<PathBuf> {
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("assets/library")));
+    // The folder the app was started in comes last: it can be any project with an `assets/library`.
+    let candidates = [
+        beside_exe,
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/library")),
+        Some(PathBuf::from("assets/library")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_dir())
+}
+
+/// Copies the bundled example assets into a fresh library on first launch.
+/// Never touches a library that already has assets, collections, trash, or was seeded before.
+pub fn seed_examples(root: &Path) {
+    if let Some(bundled) = bundled_examples_dir()
+        && let Err(e) = seed_examples_from(root, &bundled)
+    {
+        log::error!("The example assets are not all in the library: {e}");
+    }
+}
+
+pub fn seed_examples_from(root: &Path, bundled: &Path) -> Result<usize, String> {
+    if !bundled.is_dir() {
+        return Ok(0);
+    }
+    let marker = root.join(SEEDED_MARKER);
+    let already_used = marker.exists()
+        || root.join(TRASH_DIR).exists()
+        || root.join(COLLECTIONS_FILE).exists()
+        || !list(root).is_empty();
+    if already_used {
+        return Ok(0);
+    }
+    fs::create_dir_all(root).map_err(|e| format!("Could not create library {}: {e}", root.display()))?;
+    let mut copied = 0;
+    for (section, section_dir) in sorted_dirs(bundled) {
+        for (subsection, sub_dir) in sorted_dirs(&section_dir) {
+            let dest_dir = root.join(&section).join(&subsection);
+            fs::create_dir_all(&dest_dir)
+                .map_err(|e| format!("Could not create {}: {e}", dest_dir.display()))?;
+            for name in asset_names(&sub_dir) {
+                for ext in [ASSET_EXT, META_EXT, THUMB_EXT] {
+                    let src = sub_dir.join(format!("{name}{ext}"));
+                    let dst = dest_dir.join(format!("{name}{ext}"));
+                    if src.is_file() && !dst.exists() {
+                        fs::copy(&src, &dst)
+                            .map_err(|e| format!("Could not copy {}: {e}", src.display()))?;
+                    }
+                }
+                copied += 1;
+            }
+        }
+    }
+    let src_collections = bundled.join(COLLECTIONS_FILE);
+    let dst_collections = root.join(COLLECTIONS_FILE);
+    if src_collections.is_file() && !dst_collections.exists() {
+        fs::copy(&src_collections, &dst_collections)
+            .map_err(|e| format!("Could not copy {}: {e}", src_collections.display()))?;
+    }
+    let _ = fs::write(&marker, b"1\n");
+    Ok(copied)
 }
 
 /// Section, subsection and asset names become file names, so keep them to one safe path part.
@@ -332,8 +408,8 @@ pub fn place_for(sections: &[Section], name: &str, collection: &str) -> (String,
 }
 
 /// Names of sections, assets and collections that differ only in letter case are the same.
-fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+pub fn same_name(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 fn saved_collections(root: &Path) -> Result<Vec<String>, String> {
@@ -3130,5 +3206,54 @@ mod tests {
         assert!(crate::ipc::allowed_during_operation("library_show"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_example_assets_seed_once_and_validate() {
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/library");
+        assert!(bundled.is_dir(), "bundled example assets missing at {}", bundled.display());
+
+        let fresh = temp_root("seed_fresh");
+        let copied = seed_examples_from(&fresh, &bundled).unwrap();
+        assert!(copied >= 4, "expected at least 4 bundled examples, got {copied}");
+
+        let sections = list(&fresh);
+        let assets: Vec<AssetInfo> = sections
+            .iter()
+            .flat_map(|s| &s.subsections)
+            .flat_map(|s| &s.assets)
+            .cloned()
+            .collect();
+        assert_eq!(assets.len(), copied);
+        for info in &assets {
+            assert!(info.thumbnail.is_some(), "{} is missing a thumbnail", info.reference());
+            assert!(!info.collections.is_empty(), "{} should be in a collection", info.reference());
+            let loaded = load_asset(info).unwrap_or_else(|e| panic!("{} invalid: {e}", info.reference()));
+            assert!(!loaded.objects.is_empty());
+        }
+        let cols = collections(&fresh, &sections);
+        assert!(cols.iter().any(|c| c.name == "Examples"));
+
+        // Deleting all seeded examples must stay deleted on the next launch.
+        for info in &assets {
+            delete_asset(&fresh, info).unwrap();
+        }
+        let count_assets = |dir: &Path| {
+            list(dir).iter().flat_map(|s| &s.subsections).map(|s| s.assets.len()).sum::<usize>()
+        };
+        assert_eq!(count_assets(&fresh), 0);
+        assert_eq!(seed_examples_from(&fresh, &bundled).unwrap(), 0);
+        assert_eq!(count_assets(&fresh), 0);
+
+        // A library that already has user assets is left completely untouched.
+        let existing = temp_root("seed_existing");
+        let scene = chair_scene();
+        save_asset(&existing, &scene, &[0, 1], options("Custom", "General", "My Chair")).unwrap();
+        assert_eq!(seed_examples_from(&existing, &bundled).unwrap(), 0);
+        assert!(find_asset(&existing, "My Chair").is_ok());
+        assert!(find_asset(&existing, "Oak Barrel").is_err());
+
+        let _ = fs::remove_dir_all(&fresh);
+        let _ = fs::remove_dir_all(&existing);
     }
 }
