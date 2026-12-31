@@ -615,11 +615,7 @@ pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail:
             save(Path::new(path), scene, camera)?;
             path.clone()
         }
-        None if scene.objects.is_empty()
-            && scene.comments.is_empty()
-            && scene.revisions.is_empty()
-            && scene.saved_selections.is_empty()
-            && scene.saved_views.is_empty() => return Ok(None),
+        None if scene.is_blank() => return Ok(None),
         None => create_file(scene, camera)?,
     };
     scene.project_path = Some(text.clone());
@@ -634,6 +630,25 @@ pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail:
 mod tests {
     use super::*;
     use crate::mesh::Mesh;
+
+    #[test]
+    fn a_first_start_leaves_no_project_behind() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_first_start_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        set_test_folder("RUST_MODELER_PROJECTS", &dir);
+        set_test_folder("RUST_MODELER_LIBRARY", &dir.join("library"));
+        // What the window starts with when there is no last scene.
+        let mut scene = Scene::empty();
+        assert!(scene.is_blank());
+        assert_eq!(save_before_switching(&mut scene, &OrbitCamera::default(), false), Ok(None));
+        assert!(list_projects(&dir).is_empty());
+        // A comment alone is worth keeping.
+        scene.add_general_comment("Build a harbour");
+        assert!(!scene.is_blank());
+        assert!(save_before_switching(&mut scene, &OrbitCamera::default(), false).unwrap().is_some());
+        assert_eq!(list_projects(&dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_new_project_can_be_saved_without_naming_a_file() {

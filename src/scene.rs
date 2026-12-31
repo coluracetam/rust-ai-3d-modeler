@@ -766,6 +766,15 @@ impl Scene {
         fresh
     }
 
+    /// Nothing in it that leaving it could lose.
+    pub fn is_blank(&self) -> bool {
+        self.objects.is_empty()
+            && self.comments.is_empty()
+            && self.revisions.is_empty()
+            && self.saved_selections.is_empty()
+            && self.saved_views.is_empty()
+    }
+
     pub fn empty() -> Self {
         // Avoid constructing the default voxel object for display snapshots.
         Self {

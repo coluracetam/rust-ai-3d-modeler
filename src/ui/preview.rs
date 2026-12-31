@@ -602,6 +602,40 @@ fn ui_preview_saved_project() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+#[ignore = "writes pictures of the library the app opens in to UI_PREVIEW"]
+fn ui_preview_launch() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder")).join("launch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("rust_modeler_launch_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root.join("library"));
+    crate::project::set_test_folder("RUST_MODELER_PROJECTS", &root.join("projects"));
+    crate::library::seed_examples(&root.join("library"));
+    let launch = |scene: Scene, width: f32, height: f32| {
+        let mut s = Studio::new(scene, width, height, 1.0);
+        s.state.library.open = true;
+        s.state.library.on_launch = true;
+        s.settle();
+        s
+    };
+
+    launch(Scene::empty(), 1440.0, 900.0).save(&dir.join("1-first-start.png"));
+    launch(reading_corner(), 1100.0, 700.0).save(&dir.join("2-small-window.png"));
+    let mut s = launch(reading_corner(), 1440.0, 900.0);
+    s.save(&dir.join("3-with-a-last-scene.png"));
+    s.click("Continue Reading corner");
+    frame_all(&s.scene, &mut s.camera);
+    s.save(&dir.join("4-continued.png"));
+
+    let mut s = launch(Scene::empty(), 1440.0, 900.0);
+    s.click("Oak Barrel");
+    s.save(&dir.join("5-opened.png"));
+    assert_eq!((s.state.last_error.take(), s.scene.project_name.as_str()), (None, "Oak Barrel"));
+    assert_eq!(crate::project::list_projects(&root.join("projects")).len(), 1, "only the one that was opened");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The same loop in the smallest window the app allows.
 #[test]
 #[ignore = "writes pictures of a small window to UI_PREVIEW"]

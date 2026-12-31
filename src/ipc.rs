@@ -487,6 +487,16 @@ pub fn is_geometry_tool(tool: &str) -> bool {
         || crate::library::GEOMETRY.contains(&tool)
 }
 
+/// Whether this command, or one in this batch, does something in the scene that the user should see.
+/// Answers to comments and library commands do not.
+pub fn works_on_scene(req: &IpcRequest) -> bool {
+    let works = |tool: &str| is_geometry_tool(tool) || matches!(tool, "begin_revision" | "finish_revision");
+    match req.args["commands"].as_array() {
+        Some(commands) if req.tool == "batch" => commands.iter().any(|c| c["tool"].as_str().is_some_and(works)),
+        _ => works(&req.tool),
+    }
+}
+
 /// Clear per-project UI state (hover, clipping, measurements, comment focus, screenshots)
 /// when a different project replaces the scene.
 pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
@@ -505,10 +515,7 @@ pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.focus_comment = None;
     ui_state.feedback = Default::default();
     ui_state.review_tab = 0;
-    if ui_state.library.on_launch {
-        ui_state.library.open = false;
-        ui_state.library.on_launch = false;
-    }
+    ui_state.library.leave_launch();
     ui_state.focus_composer = false;
     ui_state.comment_draft.clear();
     ui_state.constraint_draft.clear();

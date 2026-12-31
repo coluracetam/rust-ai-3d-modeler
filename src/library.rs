@@ -181,21 +181,23 @@ pub fn root() -> PathBuf {
 
 /// Finds the bundled `assets/library` folder shipped with the app, if present.
 fn bundled_examples_dir() -> Option<PathBuf> {
-    let mut candidates = vec![PathBuf::from("assets/library")];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("assets/library"));
-    }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/library"));
-    candidates.into_iter().find(|p| p.is_dir())
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("assets/library")));
+    // The folder the app was started in comes last: it can be any project with an `assets/library`.
+    let candidates = [
+        beside_exe,
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/library")),
+        Some(PathBuf::from("assets/library")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_dir())
 }
 
 /// Copies the bundled example assets into a fresh library on first launch.
 /// Never touches a library that already has assets, collections, trash, or was seeded before.
 pub fn seed_examples(root: &Path) {
-    if let Some(bundled) = bundled_examples_dir() {
-        let _ = seed_examples_from(root, &bundled);
+    if let Some(bundled) = bundled_examples_dir()
+        && let Err(e) = seed_examples_from(root, &bundled)
+    {
+        log::error!("The example assets are not all in the library: {e}");
     }
 }
 

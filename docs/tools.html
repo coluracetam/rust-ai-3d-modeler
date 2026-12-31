@@ -1007,7 +1007,7 @@
 <section id="the-app-itself">
 <h2>The app itself</h2>
 <h3 id="launch_gui_window"><code>launch_gui_window</code></h3>
-<p>Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen.</p>
+<p>Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen. A new window opens in the asset library; the scene shows as soon as you change it, or when the user clicks Continue.</p>
 <h3 id="batch"><code>batch</code></h3>
 <p>Run many tool calls, at most 200, in one round trip: {commands: [{tool, args}, ...]}. Use it for long build sequences (dozens of add/transform/material calls). A failure stops the batch and undoes all of it, unless stop_on_error=false, which skips the failed commands and keeps the rest. Returns every command's result. Cannot contain batch, wait_for_feedback or launch_gui_window.</p>
 <div class="wide"><table class="arguments">

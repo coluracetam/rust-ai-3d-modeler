@@ -485,6 +485,7 @@ fn cancelled_background_result_cannot_change_live_geometry() {
             agent: Default::default(),
             cleared_request_changes: false,
             speaks: false,
+            works_on_scene: false,
         })
         .is_err()
     );
@@ -546,6 +547,7 @@ fn background_export_keeps_inspection_changes() {
         agent: Default::default(),
         cleared_request_changes: false,
         speaks: false,
+        works_on_scene: false,
     }).unwrap();
     app.poll_operation();
     assert!(reply_rx.recv().unwrap().ok);

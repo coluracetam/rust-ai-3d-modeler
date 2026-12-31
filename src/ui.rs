@@ -312,8 +312,7 @@ fn start_empty_project(state: &mut UiState) {
             "thumbnail": true,
         }),
     );
-    state.library.open = false;
-    state.library.on_launch = false;
+    state.library.leave_launch();
 }
 
 /// Opens a library asset in its own project and closes the library.
@@ -328,8 +327,27 @@ fn open_library_asset(state: &mut UiState, asset: &crate::library::AssetInfo) {
             "thumbnail": true,
         }),
     );
-    state.library.open = false;
-    state.library.on_launch = false;
+    state.library.leave_launch();
+}
+
+/// Goes back to the scene of the last session, from the library the app opens in.
+fn continue_button(ui: &mut egui::Ui, scene: &Scene, state: &mut UiState) {
+    if scene.is_blank() {
+        return;
+    }
+    let untitled = crate::library::is_untitled(&scene.project_name);
+    let label = if untitled || ui.ctx().screen_rect().width() < 1240.0 {
+        "Continue".to_string()
+    } else {
+        let short: String = scene.project_name.chars().take(24).collect();
+        let ellipsis = if short.len() < scene.project_name.len() { "…" } else { "" };
+        format!("Continue {short}{ellipsis}")
+    };
+    let what = if untitled { "your last scene".into() } else { format!("“{}”", scene.project_name) };
+    // Always enabled: it is also the way out while a revision waits for review.
+    if tool_button(ui, &icon_text(icon::ARROW_RIGHT, &label), true, &format!("Go back to {what}, as you left it"), "") {
+        state.library.leave_launch();
+    }
 }
 
 /// Ctrl+L opens the library from anywhere but a dialog, and closes it again.
@@ -481,6 +499,15 @@ pub struct LibraryPicker {
 }
 
 impl LibraryUi {
+    /// Shows the scene instead of the library the app opened in. One the user opened stays.
+    pub fn leave_launch(&mut self) {
+        if self.on_launch {
+            self.on_launch = false;
+            self.open = false;
+            self.picker = None;
+        }
+    }
+
     /// What the chosen collection and the search leave visible.
     fn shows(&self, asset: &crate::library::AssetInfo, search: &str) -> bool {
         library_matches(asset, search)
@@ -4841,6 +4868,7 @@ fn draw_library_view(
                     {
                         start_empty_project(state);
                     }
+                    continue_button(ui, scene, state);
                 } else if primary(ui, &icon_text(icon::PLUS, "Save current model"), !scene.objects.is_empty())
                 {
                     state.library.export_scope = None;
@@ -8438,7 +8466,21 @@ mod library_view_tests {
         assert_eq!(req.args["collection"], "Castle/Props");
         assert_eq!(req.args["save"], false);
 
-        // 4. Reopening the library mid-session shows Save current model and Add again.
+        // 4. The scene of the last session is one click away, also while a revision is compared, which
+        //    turns off everything else that leaves the library. A blank scene has nothing to go back to.
+        scene.project_name = "Reading corner".into();
+        state.library.open = true;
+        state.library.on_launch = true;
+        scene.preview_revision = Some((1, true));
+        click(&mut scene, &mut state, "Continue Reading corner");
+        assert!(!state.library.open && !state.library.on_launch && state.actions.is_empty());
+        assert_eq!(scene.objects.len(), 1);
+        state.library.open = true;
+        state.library.on_launch = true;
+        let texts = render(&mut Scene::empty(), &mut state, vec![]);
+        assert!(!texts.iter().any(|(t, _)| t.contains("Continue")));
+
+        // 5. Reopening the library mid-session shows Save current model and Add again.
         open_library(&mut state);
         let texts = render(&mut scene, &mut state, vec![]);
         assert!(!state.library.on_launch);

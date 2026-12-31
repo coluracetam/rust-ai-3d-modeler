@@ -140,7 +140,7 @@ You can turn, pan and zoom while comparing. Then decide:
 
 ## Asset library: collections and folders
 
-Anima Engine launches directly into the full-window **Asset library**, so every session starts by picking an asset to open or clicking **New empty project** to start from a blank scene. First-time installs automatically seed an **Examples** collection from [`assets/library/`](assets/library/) (`Clockwork Astral Cathedral`, `Brass Desk Lamp`, `Oak Barrel`, and `Velvet Reading Chair`).
+Anima Engine launches directly into the full-window **Asset library**, so every session starts by picking an asset to open or clicking **New empty project** to start from a blank scene. **Continue** goes back to what you had last, and when an agent starts to work on the scene the library makes way for it. First-time installs automatically seed an **Examples** collection from [`assets/library/`](assets/library/) (`Clockwork Astral Cathedral`, `Brass Desk Lamp`, `Oak Barrel`, and `Velvet Reading Chair`).
 
 The library has collections, and a collection has folders and assets. Save models you want to use again, make a collection for each game, and export all the models of a game together. Every scene and every agent shares the library. The manual explains [all of it](https://coluracetam.github.io/rust-ai-3d-modeler/#library), with the details left out here.
 

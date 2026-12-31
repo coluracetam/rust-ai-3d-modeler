@@ -80,7 +80,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "launch_gui_window",
-            "description": "Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen.",
+            "description": "Launch the interactive 3D Modeler GUI window if it is not already running, so all MCP operations are visible live on screen. A new window opens in the asset library; the scene shows as soon as you change it, or when the user clicks Continue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1100,15 +1100,7 @@ fn execute_headless_in(
     let prev_highlight = scene.highlight_changes;
     let prev_clip = scene.clip_plane;
     let live = folder.join("scene.json");
-    let (disk, notice) = load_live_scene(&live, || {
-        #[cfg(unix)]
-        if !cfg!(test) {
-            if let Some(scene) = read_scene_or_backup(Path::new(LEGACY_SCENE_PATH)) {
-                return Some(scene);
-            }
-        }
-        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
-    });
+    let (disk, notice) = load_live_scene(&live, || legacy_scene().or_else(sample_scene));
     if let Some(mut disk) = disk {
         *camera = disk.last_camera.clone().unwrap_or_else(|| camera.clone());
         // Preserve transient comparison/clip state when reloading the same project in headless MCP.
@@ -1143,15 +1135,26 @@ const LEGACY_SCENE_PATH: &str = "/tmp/rust_modeler_scene.json";
 /// The live scene: the last saved state, its backup, one left in `/tmp` by an older Unix version,
 /// or the bundled example. The text is for the user when their last scene could not be read.
 pub fn load_fallback_scene() -> (Option<Scene>, Option<String>) {
-    load_live_scene(&crate::project::live_scene_path(), || {
-        #[cfg(unix)]
-        if !cfg!(test) {
-            if let Some(scene) = read_scene_or_backup(Path::new(LEGACY_SCENE_PATH)) {
-                return Some(scene);
-            }
-        }
-        read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
-    })
+    load_live_scene(&crate::project::live_scene_path(), || legacy_scene().or_else(sample_scene))
+}
+
+/// The live scene for the window, blank when there is none. The window opens in the library, which has
+/// the sample scene as an asset. One the user never asked for would be saved as a project of theirs
+/// when they open something else.
+pub fn load_last_scene() -> (Option<Scene>, Option<String>) {
+    load_live_scene(&crate::project::live_scene_path(), || legacy_scene().or_else(|| Some(Scene::empty())))
+}
+
+fn legacy_scene() -> Option<Scene> {
+    #[cfg(unix)]
+    if !cfg!(test) {
+        return read_scene_or_backup(Path::new(LEGACY_SCENE_PATH));
+    }
+    None
+}
+
+fn sample_scene() -> Option<Scene> {
+    read_scene(Path::new("assets/scenes/clockwork_astral_cathedral_scene.json"))
 }
 
 /// Reads the scene at `live` or its backup, else saves and returns `starter`.
