@@ -637,6 +637,10 @@ pub struct Scene {
     /// The id of the library asset that this whole model is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_asset: Option<String>,
+    /// The collection or folder (`Collection/Folder`) a new project goes to when it is first saved to
+    /// the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_place: Option<String>,
     #[serde(default)]
     pub revisions: Vec<crate::review::Revision>,
     #[serde(default = "default_next_comment_id")]
@@ -720,6 +724,7 @@ impl Default for Scene {
             last_camera: None,
             units: default_units(),
             library_asset: None,
+            library_place: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),
@@ -769,6 +774,7 @@ impl Scene {
             last_camera: None,
             units: default_units(),
             library_asset: None,
+            library_place: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),

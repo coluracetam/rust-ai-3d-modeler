@@ -101,6 +101,7 @@ fn restore(current: &mut Scene, mut restored: Scene) {
         restored.saved_views = current.saved_views.clone();
         restored.project_name = current.project_name.clone();
         restored.units = current.units.clone();
+        restored.library_place = current.library_place.clone();
         // What was saved to the library stays saved, so the parts still belong to that asset.
         // A cleared scene, or what was built in it since, is another model.
         let ids: HashSet<u64> = current.objects.iter().map(|o| o.id).collect();

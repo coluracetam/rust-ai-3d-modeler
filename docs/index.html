@@ -670,8 +670,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li id="l2"><b>New collection.</b> The plus beside Collections.</li>
   <li id="l3"><b>A collection.</b> Click it to see only that. The number counts its assets, with the ones in its folders.</li>
   <li id="l4"><b>A folder.</b> The arrow in front of a collection or folder hides the folders in it.</li>
-  <li id="l5"><b>Not in a collection.</b> The assets you have not put anywhere yet.</li>
-  <li id="l6"><b>Add assets, New folder.</b> Beside every collection and folder. <b>Comment</b> beside them <a href="#library-feedback">tells your agent what to change</a>.</li>
+  <li id="l5"><b>No collection.</b> What you have not put anywhere yet, with every project you <a href="#library-projects">saved without choosing a place</a>. <b>Move to…</b> on a card puts it in a collection or folder.</li>
+  <li id="l6"><b>Add assets, New folder.</b> Beside every collection and folder. <b>New project</b> starts a project that goes there. <b>Comment</b> beside them <a href="#library-feedback">tells your agent what to change</a>.</li>
   <li id="l7"><b>Rename and delete.</b> Beside the collection or folder you have chosen.</li>
   <li id="l8"><b>A card.</b> Drag it to another collection or folder. Point at it to read its size, its tags and where it is.</li>
   <li id="l9"><b>Add and Open.</b> Put a copy in the scene, or work on the asset alone.</li>
@@ -693,6 +693,26 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>If you were looking at a collection or folder, both fields are already filled in.</p>
 <p>If that place already has an asset with the name, the button says <b>Replace it</b>. Another collection or folder can have one with the same name, so each of your games can have its own Torch.</p>
 
+<h3 id="library-projects">Saved projects are here too</h3>
+<p>Every project you save is also an asset in the library. You don't have to do anything for it.</p>
+<ul>
+  <li><b>The first time</b> you save a project, it is added. If you chose a collection or folder for it, it goes there. If not, it is under <b>No collection</b>.</li>
+  <li><b>Every save after that</b> updates the asset, also when you renamed it or moved it.</li>
+  <li><b>To choose the place first,</b> fill in the collection and folder when you make the project or save it for the first time. Or click <b>New project</b> beside a collection or folder in the library.</li>
+  <li><b>To move it later,</b> click <b>Move to…</b> on its card and choose a collection or folder. You can also type a new one, such as <code>Castle game/Props</code>, or drag the card.</li>
+  <li><b>When the library already has an asset with that name,</b> the app asks which one your project is. Click it to replace it, or click <b>Add as a new asset</b>. Until you answer, the library stays as it is. It asks only once.</li>
+</ul>
+<p>Autosave does not change the library, and an empty project is not added. Switching to another project adds the one you leave when it is not in the library yet, but does not update it. Projects from before this are added the next time you save them.</p>
+
+<h3 id="library-versions">Go back to an earlier version</h3>
+<p>When an asset is replaced, the library keeps what it was before.</p>
+<ol>
+  <li>Point at the card and click the clock on its picture. An asset that was never replaced has no clock.</li>
+  <li>Click the version you want.</li>
+</ol>
+<p>The version you had until then is kept too, so you can go back again. This changes the asset, not the project you have open: if that is the same model, your next save puts it in the library again.</p>
+<p>The library keeps up to 10 versions of an asset: the last 5, and before those the last one of each day. A very large asset has fewer.</p>
+
 <h3 id="library-update">Update an asset</h3>
 <p>When a model is in the library already, <b>Update in library</b> appears in the top bar, beside <b>Save</b>. After you or your agent changed the model:</p>
 <ol>
@@ -704,7 +724,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li>The asset keeps its name, collections, description and tags. Copies you added before stay as they are.</li>
   <li>Parts you add to the copy's group are saved with it. In a project you started with <b>Open</b>, or saved as a <b>Whole model</b>, everything visible is.</li>
   <li>Where a copy stands and which way it faces are left out. A new size is saved.</li>
-  <li>The version before is kept beside the asset's file, with <code>.bak</code> at the end of its name.</li>
+  <li>The version before is <a href="#library-versions">kept</a>.</li>
+  <li>For a whole project, <b>Save</b> does the same. The button is there for a copy in a bigger scene: saving a room does not change the chair in it for your other projects.</li>
   <li>Older projects and copies are known by their name. If you gave one another name, save it once with <b>Save model to library</b>.</li>
 </ul>
 
@@ -721,7 +742,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </figure>
 <ul>
   <li><b>Add</b> puts a copy in the scene, on the spot you last clicked. With nothing selected it stands beside what is already there. Changing the copy does not change the asset until you <a href="#library-update">update it</a>.</li>
-  <li><b>Open</b> starts a new project with just that asset, to work on it alone. Your current project is saved first. You find it on the <a href="#projects">Projects screen</a>, not in the library.</li>
+  <li><b>Open</b> starts a new project with just that asset, to work on it alone. Your current project is saved first. You find it on the <a href="#projects">Projects screen</a>, and saving it updates the asset.</li>
   <li><b>The Library tab</b> has the same collections and folders in less room. Click one to fold it. <b>+</b> or a double-click adds an asset.</li>
   <li><b>The search field</b> looks at names, descriptions and tags. Agents can write descriptions and tags when they save an asset. If you can't find something, choose <b>All assets</b> first.</li>
 </ul>
@@ -795,8 +816,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <thead><tr><th>When you</th><th>The assets</th></tr></thead>
 <tbody>
 <tr><td>Delete a folder</td><td>Move up one level, with everything from the folders in it</td></tr>
-<tr><td>Delete a collection</td><td>Stay in the library and in their other collections. The ones that were only in this collection are under <b>Not in a collection</b></td></tr>
-<tr><td>Switch a collection off on the stack, or drag a card to <b>Not in a collection</b></td><td>Leaves that one collection</td></tr>
+<tr><td>Delete a collection</td><td>Stay in the library and in their other collections. The ones that were only in this collection are under <b>No collection</b></td></tr>
+<tr><td>Switch a collection off on the stack, or drag a card to <b>No collection</b></td><td>Leaves that one collection</td></tr>
 <tr><td>Click the bin on a card twice</td><td>Is gone from every collection. Its files go to a <code>.trash</code> folder inside the library, so you can still get it back by hand</td></tr>
 </tbody></table></div>
 <p><kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes changes to the scene, not to the library.</p>
@@ -872,23 +893,23 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 
 <section id="projects">
 <h2>Projects and saving</h2>
-<p>This is about the scene you work on. For groups of saved models, see <a href="#library-collections">collections in the library</a>.</p>
+<p>This is about the scene you work on. Every project you save is <a href="#library-projects">in the library</a> as well.</p>
 <p>A project holds the model, your comments, saved views and the revision history. <kbd>Ctrl</kbd>+<kbd>O</kbd> shows them all with a picture. <kbd>Ctrl</kbd>+<kbd>N</kbd> starts a new one and saves the one you are leaving.</p>
 <figure><img src="guide/media/projects.webp" width="1420" height="860" loading="lazy" alt="The Projects view with three saved projects and a field for a new one"></figure>
 <ul>
-  <li><b>Make one:</b> type a name at the top and click <b>Create</b>. It starts empty and is saved by itself.</li>
+  <li><b>Make one:</b> type a name at the top and click <b>Create</b>. It starts empty and is saved by itself. Below the name you can choose its <a href="#library-projects">collection and folder in the library</a>.</li>
   <li><b>Switch:</b> click a picture. The project you are leaving is saved first.</li>
   <li><b>Open a file from elsewhere:</b> type its path at the bottom. It ends in <code>.spatial.json</code>, and then stays in the list.</li>
-  <li><b>Delete:</b> the bin needs a second click and moves the project to a <code>.trash</code> folder. A file from elsewhere is only taken off the list. You can't delete the project that is open.</li>
+  <li><b>Delete:</b> the bin needs a second click and moves the project to a <code>.trash</code> folder. A file from elsewhere is only taken off the list. You can't delete the project that is open. Its asset in the library stays.</li>
 </ul>
 
 <h3 id="saving">Save and go back</h3>
 <ul>
   <li><b>You don't lose unsaved work.</b> The app stores the scene as you go and opens with it again, also when it never got a name.</li>
-  <li><b><kbd>Ctrl</kbd>+<kbd>S</kbd></b> writes the project file and keeps the previous version beside it as <code>.bak</code>. The first time, it asks where, and suggests your projects folder.</li>
+  <li><b><kbd>Ctrl</kbd>+<kbd>S</kbd></b> writes the project file and keeps the previous version beside it as <code>.bak</code>. The first time, it asks where, and suggests your projects folder. It also <a href="#library-projects">updates the project in your library</a>.</li>
   <li><b>Autosave on</b> in the top bar means that the project has a file. After every change the app also writes a copy beside it, which ends in <code>.autosave</code>.</li>
   <li><b>Recover autosave</b> in the project menu loads that copy. Use it when a project file is damaged or gone. To go back to the version before your last save instead, rename the <code>.bak</code> file so that it ends in <code>.spatial.json</code>, and open it.</li>
-  <li><b>Save project as</b> writes a second file and goes on working in that one.</li>
+  <li><b>Save project as</b> writes a second file and goes on working in that one. The library gets a second asset for it.</li>
 </ul>
 
 <h3>Title and units</h3>
@@ -1011,6 +1032,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <tr><td><code>projects/</code></td><td>Your projects, one <code>.spatial.json</code> file each. <code>.bak</code> is the version before the last save, <code>.autosave</code> the latest automatic copy</td></tr>
 <tr><td><code>projects/Name.attachments/</code></td><td>Snapshots from your comments. Before a project has a file, they go to <code>attachments/</code></td></tr>
 <tr><td><code>library/</code></td><td>The asset library, with a folder for each section. Beside every asset, a <code>.meta.json</code> file names its collections and folders. <code>projects.json</code> lists the collections and folders themselves, so that empty ones are kept. <code>comments.json</code> has <a href="#library-feedback">your comments on the library</a>. The first two call a collection a project, its older name</td></tr>
+<tr><td><code>library/.versions/</code></td><td>What your assets were <a href="#library-versions">before they were replaced</a></td></tr>
 <tr><td><code>.trash/</code> in both</td><td>What you deleted. Nothing empties it, so clear it yourself when you like</td></tr>
 </tbody></table></div>
 <h3>Settings before you start</h3>
@@ -1052,7 +1074,9 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <details><summary>I deleted a comment or a part by mistake</summary>
 <p>Click <b>Undo</b> in the message that appears. For a part, <kbd>Ctrl</kbd>+<kbd>Z</kbd> also works later. A comment is gone once the message has closed.</p></details>
 <details><summary>I can't find an asset in my library</summary>
-<p>Choose <b>All assets</b> on the left and empty the search field. An asset that is in no collection is at the end, under <b>Not in a collection</b>.</p></details>
+<p>Choose <b>All assets</b> on the left and empty the search field. An asset that is in no collection is at the end, under <b>No collection</b>.</p></details>
+<details><summary>I saved over an asset by mistake</summary>
+<p>Point at its card in the library, click the clock on the picture and choose <a href="#library-versions">the version you want back</a>.</p></details>
 <details><summary>I hid something and can't find it</summary>
 <p>Click the eye above the parts list to show every part. If the model looks cut off, turn off the section plane with the knife button.</p></details>
 <details><summary>I don't know where my export went</summary>

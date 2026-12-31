@@ -151,14 +151,20 @@ Asset library
 │       ├── Barrel
 │       └── Lighting         a folder in a folder
 │           └── Torch
-└── Not in a collection      assets you have not sorted yet
+└── No collection            what you have not sorted yet
 ```
+
+### Saved projects are there by themselves
+
+Every project you save is in the library too, and each save updates it. Choose a collection and folder when you make the project, or find it under **No collection** and click **Move to…** on its card. When the library already has an asset with that name, the app asks once which one it is.
+
+The library keeps up to 10 earlier versions of an asset. The clock on its card brings one back.
 
 ### Save a model and use it again
 
 Select some parts, open the **Library** tab and click **Save model to library**. Give the asset a name, a collection and, if you like, a folder. **Library** in the top bar, or `Ctrl+L`, shows everything you have, and **Add** puts a copy where you last clicked.
 
-When you change a copy, **Update in library** beside **Save** in the top bar saves it over its asset in one click. The version before is kept as a `.bak` file.
+When you change a copy, **Update in library** beside **Save** in the top bar saves it over its asset in one click.
 
 ![Saving a lamp to the folder Lighting of the collection Living room, then adding an armchair from the library to the scene](docs/images/guide/library.gif)
 
@@ -184,7 +190,7 @@ The stack on a card lists your collections and their folders. The asset is share
 
 Choose a collection or folder, then use the pencil or the bin beside its name. Assets are never deleted with it: from a folder they move up one level, and from a collection they stay in the library.
 
-![Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the collection Living room and finding its assets under Not in a collection](docs/images/guide/library-tidy.gif)
+![Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the collection Living room and finding its assets under No collection](docs/images/guide/library-tidy.gif)
 
 ### Tell your agent what to change
 

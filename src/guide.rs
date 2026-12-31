@@ -178,6 +178,8 @@ fn meaning(tool: &str, argument: &str) -> &'static str {
         ("open_project", "path") => "The project file.",
         ("open_project", "recover") => "Load the automatic copy beside that file.",
         ("save_project", "path") => "The file to write. If left out, the one it already has, or a new one in the projects folder.",
+        ("save_project", "collection") => "For a project the library does not have yet: the collection or folder it goes to.",
+        ("save_project", "library_asset") => "Which asset it is: one to replace, <code>new</code>, or <code>none</code> to leave the library alone.",
         ("batch", "commands") => "The calls, each with a <code>tool</code> and its <code>args</code>. At most 200.",
         ("batch", "stop_on_error") => "Take everything back when one fails. On by default.",
         (tool, "name") if tool.starts_with("add_") => "A name for the new part.",

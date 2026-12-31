@@ -665,6 +665,7 @@ fn new_project_keeps_saved_file_and_undo_reopens_it() {
     let dir = std::env::temp_dir().join(format!("spatial-new-project-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("kept.spatial.json");
+    project::set_test_folder("RUST_MODELER_LIBRARY", &dir.join("library"));
     let mut e = Editor::new();
     assert!(e.call("save_project", json!({"path":path})).ok);
     let saved = std::fs::read(&path).unwrap();

@@ -406,13 +406,20 @@ fn ui_preview_library_update() {
     s.settle();
     s.click("Save to library");
     s.agent("delete_object", json!({"name": "Lamp"}));
+    let saved = || crate::library::find_asset(&root, "Reading corner with a bookcase and two blue tables").unwrap();
+    // A table in it is still a copy of the table, so with one selected the button is about that.
+    s.scene.selected_object = s.scene.objects.iter().position(|o| o.name == "Oak table/Top");
+    s.settle();
+    s.click("Update in library");
+    assert_eq!(saved().parts, s.scene.objects.len() + 1);
+    s.scene.clear_all_selections();
+    s.scene.selected_object = None;
     s.settle();
     s.save(&dir.join("update-5-whole-model.png"));
     s.click("Update in library");
     s.save(&dir.join("update-6-saved.png"));
     assert_eq!(s.state.last_error, None);
-    let saved = crate::library::find_asset(&root, "Reading corner with a bookcase and two blue tables").unwrap();
-    assert_eq!(saved.parts, s.scene.objects.len());
+    assert_eq!((saved().parts, stored().len()), (s.scene.objects.len(), 5));
 
     // Only the icon fits in the smallest window.
     let mut small = Studio::new(s.scene.clone(), 1100.0, 700.0, 1.0);
@@ -458,6 +465,120 @@ fn ui_preview_library_update() {
     old.click("Reading nook");
     assert_eq!(old.state.last_error, None);
     assert_ne!(old.scene.library_asset, tied);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A project from its start in a collection to its earlier versions in the library.
+#[test]
+#[ignore = "writes pictures of saving projects to the library to UI_PREVIEW"]
+fn ui_preview_saved_project() {
+    let dir = std::path::PathBuf::from(std::env::var("UI_PREVIEW").expect("set UI_PREVIEW to a folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("rust_modeler_project_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root.join("library"));
+    crate::project::set_test_folder("RUST_MODELER_PROJECTS", &root.join("projects"));
+    let library = root.join("library");
+    let save = icon_text(icon::FLOPPY_DISK, "Save");
+    let find = |name: &str| crate::library::find_asset(&library, name).unwrap();
+    // The title of the dialog says the same as its button.
+    let press_save = |s: &mut Studio| {
+        let pos = s.texts().into_iter().filter(|(t, _)| t == "Save project").map(|t| t.1).max_by(|a, b| a.y.total_cmp(&b.y));
+        s.click_at(pos.unwrap());
+    };
+    crate::library::create_collection(&library, "Living room/Furniture").unwrap();
+    crate::library::create_collection(&library, "Garden").unwrap();
+
+    // Saved without a collection, with the question for a file that the first save asks.
+    let mut s = Studio::new(reading_corner(), 1440.0, 900.0, 1.0);
+    s.scene.project_name = "Reading corner".into();
+    s.settle();
+    frame_all(&s.scene, &mut s.camera);
+    s.click_first(&save);
+    s.save(&dir.join("project-1-first-save.png"));
+    press_save(&mut s);
+    s.save(&dir.join("project-2-saved.png"));
+    assert_eq!(s.state.last_error, None);
+    assert!(find("Reading corner").collections.is_empty());
+
+    // Changed and saved: the library follows, and keeps what it was.
+    for color in [[0.25, 0.45, 0.55], [0.7, 0.3, 0.2]] {
+        s.agent("set_material", json!({"group": "Table", "color": color}));
+        s.click_first(&save);
+        assert_eq!(s.state.last_error, None);
+        assert!(s.state.status_message.contains("updated in the library"), "{}", s.state.status_message);
+    }
+    s.save(&dir.join("project-3-saved-again.png"));
+    assert_eq!(find("Reading corner").versions, 2);
+
+    // In the library it waits under No collection, and goes to a folder with one click.
+    s.state.library.open = true;
+    s.state.library.collection = None;
+    s.settle();
+    let over_card = |s: &mut Studio| {
+        let card = s.point_at("Reading corner") - egui::vec2(0.0, 80.0);
+        s.frame(vec![Event::PointerMoved(card)]);
+        s.frame(Vec::new());
+    };
+    over_card(&mut s);
+    s.save(&dir.join("project-4-no-collection.png"));
+    s.click("Move to…");
+    s.save(&dir.join("project-5-move-to.png"));
+    s.click("Furniture");
+    assert_eq!(find("Reading corner").collections, ["Living room/Furniture"]);
+    s.key(Key::Escape, Modifiers::NONE);
+    over_card(&mut s);
+    s.save(&dir.join("project-6-moved.png"));
+
+    // The version before, brought back.
+    s.click(icon::CLOCK_COUNTER_CLOCKWISE);
+    s.save(&dir.join("project-7-versions.png"));
+    let table = || {
+        let asset = crate::library::load_asset(&find("Reading corner")).unwrap();
+        asset.objects.iter().find(|o| o.name == "Table/Top").unwrap().color
+    };
+    assert_eq!(table(), [0.7, 0.3, 0.2]);
+    s.click_first("Saved ");
+    assert_eq!((s.state.last_error.take(), table()), (None, [0.25, 0.45, 0.55]));
+    s.save(&dir.join("project-8-brought-back.png"));
+    assert_eq!(find("Reading corner").versions, 3);
+
+    // A new project that belongs to a folder from the start.
+    s.state.library.collection = Some("Living room/Furniture".into());
+    s.settle();
+    s.click("New project");
+    s.type_text("Oak stool");
+    s.save(&dir.join("project-9-new.png"));
+    s.click("Create");
+    assert_eq!((s.state.last_error.take(), s.scene.library_place.as_deref()), (None, Some("Living room/Furniture")));
+    s.agent("add_primitive", json!({"shape": "cylinder", "name": "Seat", "scale": [0.4, 0.1, 0.4]}));
+    s.click_first(&save);
+    assert_eq!(find("Oak stool").collections, ["Living room/Furniture"]);
+    s.settle();
+    s.save(&dir.join("project-10-in-its-folder.png"));
+
+    // One with the name of an asset that it may not be.
+    s.agent("new_project", json!({"name": "Oak stool"}));
+    s.agent("add_primitive", json!({"shape": "cube", "name": "Seat", "scale": [0.4, 0.1, 0.4]}));
+    s.agent("add_primitive", json!({"shape": "cube", "name": "Leg", "scale": [0.05, 0.4, 0.05], "position": [0, -0.2, 0]}));
+    frame_all(&s.scene, &mut s.camera);
+    s.click_first(&save);
+    press_save(&mut s);
+    s.save(&dir.join("project-11-which.png"));
+    assert_eq!(find("Oak stool").parts, 1);
+    s.click("Add as a new asset");
+    assert_eq!((s.state.last_error.take(), find("Oak stool").parts, find("Oak stool 2").parts), (None, 1, 2));
+    s.click_first(&save);
+    s.save(&dir.join("project-12-answered.png"));
+    assert!(!s.state.library.asking && s.scene.library_asset == Some(find("Oak stool 2").id));
+    let file = crate::project::load(std::path::Path::new(s.scene.project_path.as_deref().unwrap())).unwrap();
+    assert_eq!(file.scene.library_asset, s.scene.library_asset, "the file knows the answer");
+
+    let mut small = Studio::new(s.scene.clone(), 1100.0, 700.0, 1.0);
+    small.state.library.open = true;
+    small.state.library.collection = Some("Living room/Furniture".into());
+    small.settle();
+    small.save(&dir.join("project-13-small-window.png"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

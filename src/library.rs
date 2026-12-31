@@ -24,8 +24,11 @@ pub const DEFAULT_SUBSECTION: &str = "General";
 const ASSET_EXT: &str = ".asset.json";
 const META_EXT: &str = ".meta.json";
 const THUMB_EXT: &str = ".png";
-/// The version an asset had before it was last replaced (`project::backup_path`).
+/// The one version before, as it was kept beside the asset before there was `VERSIONS_DIR`.
 const BACKUP_EXT: &str = ".asset.json.bak";
+/// Earlier versions, `<id>/<milliseconds>.asset.json` with a picture, so they stay with an asset that
+/// is renamed or moved.
+const VERSIONS_DIR: &str = ".versions";
 const TRASH_DIR: &str = ".trash";
 const COLLECTIONS_FILE: &str = "projects.json";
 
@@ -115,6 +118,9 @@ pub struct AssetInfo {
     pub thumbnail: Option<String>,
     /// Seconds since the Unix epoch; changes when the asset is saved again.
     pub modified: u64,
+    /// How many earlier versions there are.
+    #[serde(skip)]
+    pub versions: usize,
 }
 
 impl AssetInfo {
@@ -237,6 +243,10 @@ fn asset_info(dir: &Path, section: &str, subsection: &str, name: &str) -> AssetI
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
+    let kept = dir.ancestors().nth(2).filter(|_| !meta.id.is_empty()).map(|root| root.join(VERSIONS_DIR).join(&meta.id));
+    let kept = kept.and_then(|kept| fs::read_dir(kept).ok()).into_iter().flatten().flatten();
+    let versions = kept.filter(|e| e.file_name().to_string_lossy().ends_with(ASSET_EXT)).count()
+        + usize::from(dir.join(format!("{name}{BACKUP_EXT}")).exists());
     AssetInfo {
         id: meta.id,
         name: name.to_string(),
@@ -253,6 +263,7 @@ fn asset_info(dir: &Path, section: &str, subsection: &str, name: &str) -> AssetI
             .exists()
             .then(|| thumbnail.to_string_lossy().into_owned()),
         modified,
+        versions,
     }
 }
 
@@ -689,14 +700,11 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
     write_asset(root, indices.iter().filter_map(|&i| scene.objects.get(i)).cloned().collect(), options)
 }
 
-fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions) -> Result<AssetInfo, String> {
-    let section = clean_name(options.section, "section")?;
-    let subsection = clean_name(options.subsection, "subsection")?;
-    let name = clean_name(options.name, "asset")?;
+/// Makes these parts what an asset has: standing in the middle of the floor, with nothing of the scene
+/// they are from. Returns their size, or `None` when there is no geometry.
+fn stand_alone(objects: &mut Vec<SceneObject>) -> Option<Vec3> {
     objects.retain(|o| !o.mesh.faces.is_empty());
-    let Some((min, max)) = bounds_of(&objects) else {
-        return Err("Choose at least one part with geometry to save".into());
-    };
+    let (min, max) = bounds_of(objects)?;
     let base = Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5);
     for (i, object) in objects.iter_mut().enumerate() {
         object.id = i as u64 + 1;
@@ -706,6 +714,14 @@ fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions)
         object.mesh.clear_selection();
         object.transform.translation -= base;
     }
+    Some(max - min)
+}
+
+fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions) -> Result<AssetInfo, String> {
+    let section = clean_name(options.section, "section")?;
+    let subsection = clean_name(options.subsection, "subsection")?;
+    let name = clean_name(options.name, "asset")?;
+    let size = stand_alone(&mut objects).ok_or("Choose at least one part with geometry to save")?;
     let dir = create_section(root, &section, Some(&subsection))?;
     let (section, subsection) = folder_names(&dir, section, subsection);
     let folded_name = name.to_lowercase();
@@ -724,19 +740,16 @@ fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions)
     };
     let path = dir.join(format!("{name}{ASSET_EXT}"));
     // A replaced asset stays the same one, in the same collections.
-    let (id, collections) = if matching.is_empty() {
-        Default::default()
-    } else {
-        let replaced = asset_info(&dir, &section, &subsection, &name);
-        (replaced.id, replaced.collections)
-    };
+    let replaced = (!matching.is_empty()).then(|| asset_info(&dir, &section, &subsection, &name));
+    let (id, collections) = replaced.as_ref().map(|r| (r.id.clone(), r.collections.clone())).unwrap_or_default();
+    let known = !id.is_empty();
     let meta = AssetMeta {
-        id: if id.is_empty() { new_id() } else { id },
+        id: if known { id } else { new_id() },
         description: options.description.trim().to_string(),
         tags: options.tags,
         parts: objects.len(),
         faces: objects.iter().map(|o| o.mesh.faces.len()).sum(),
-        size: (max - min).to_array(),
+        size: size.to_array(),
         collections,
     };
     let asset = Asset {
@@ -747,15 +760,134 @@ fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions)
         objects,
         id: meta.id.clone(),
     };
-    let write = |path: &Path, bytes: Result<Vec<u8>, serde_json::Error>, backup: bool| {
-        crate::project::atomic_write(path, &bytes.map_err(|e| e.to_string())?, backup)
-    };
-    // Every project shares the asset, so the version it replaces is kept.
-    write(&path, serde_json::to_vec(&asset), true)?;
-    write(&dir.join(format!("{name}{META_EXT}")), serde_json::to_vec(&meta), false)?;
+    let bytes = serde_json::to_vec(&asset).map_err(|e| e.to_string())?;
+    if let Some(replaced) = replaced {
+        // Saving the same model again is no new version.
+        if known && fs::read(&path).is_ok_and(|now| now == bytes) {
+            return Ok(replaced);
+        }
+        keep_version(root, &replaced, &meta.id)?;
+    }
+    crate::project::atomic_write(&path, &bytes, false)?;
+    let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+    crate::project::atomic_write(&dir.join(format!("{name}{META_EXT}")), &bytes, false)?;
     // A thumbnail from an earlier version would show the wrong model.
     let _ = fs::remove_file(dir.join(format!("{name}{THUMB_EXT}")));
     Ok(asset_info(&dir, &section, &subsection, &name))
+}
+
+/// An asset as it was before it was replaced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    /// When it was saved, in milliseconds since the Unix epoch.
+    pub saved: u64,
+    pub path: PathBuf,
+    pub thumbnail: PathBuf,
+}
+
+const MAX_VERSIONS: usize = 10;
+/// The newest ones are all kept. Of the ones before, only the last of each day is, so that saving
+/// often for an hour does not push out what the asset was last week.
+const RECENT_VERSIONS: usize = 5;
+/// The versions of one asset together, so a very large one has fewer. The newest is always kept.
+const MAX_VERSION_BYTES: u64 = 500_000_000;
+
+/// The earlier versions of an asset, the newest first.
+pub fn versions(root: &Path, info: &AssetInfo) -> Vec<Version> {
+    if info.id.is_empty() {
+        return Vec::new();
+    }
+    let dir = root.join(VERSIONS_DIR).join(&info.id);
+    let _ = take_in_backup(&dir, info);
+    versions_in(&dir)
+}
+
+fn versions_in(dir: &Path) -> Vec<Version> {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found: Vec<Version> = files
+        .filter_map(|file| {
+            let saved: u64 = file.file_name().to_str()?.strip_suffix(ASSET_EXT)?.parse().ok()?;
+            Some(Version { saved, path: file.path(), thumbnail: dir.join(format!("{saved}{THUMB_EXT}")) })
+        })
+        .collect();
+    found.sort_by_key(|v| std::cmp::Reverse(v.saved));
+    found
+}
+
+fn saved_at(path: &Path) -> u64 {
+    let time = fs::metadata(path).and_then(|m| m.modified()).ok();
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Makes the backup that used to be beside an asset one of its versions.
+fn take_in_backup(dir: &Path, info: &AssetInfo) -> std::io::Result<()> {
+    let backup = Path::new(&info.path).with_file_name(format!("{}{BACKUP_EXT}", info.name));
+    if !backup.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    fs::rename(&backup, dir.join(format!("{}{ASSET_EXT}", saved_at(&backup))))
+}
+
+/// Keeps the asset as it is now, which is about to be replaced, as a version of the asset `id`.
+fn keep_version(root: &Path, info: &AssetInfo, id: &str) -> Result<(), String> {
+    let dir = root.join(VERSIONS_DIR).join(id);
+    let keep = || -> std::io::Result<()> {
+        fs::create_dir_all(&dir)?;
+        take_in_backup(&dir, info)?;
+        let now = Path::new(&info.path);
+        // Two of the same moment are two versions.
+        let newest = versions_in(&dir).first().map_or(0, |v| v.saved);
+        let saved = saved_at(now).max(newest + 1);
+        // A second name for the same file, which takes no time or space: `atomic_write` puts a new file in
+        // the asset's place and leaves this one alone. Not every disk can do that.
+        let kept = dir.join(format!("{saved}{ASSET_EXT}"));
+        if fs::hard_link(now, &kept).is_err() {
+            let temp = dir.join(format!(".{saved}.tmp"));
+            fs::copy(now, &temp)?;
+            fs::rename(&temp, kept)?;
+        }
+        if let Some(picture) = &info.thumbnail {
+            let _ = fs::copy(picture, dir.join(format!("{saved}{THUMB_EXT}")));
+        }
+        Ok(())
+    };
+    keep().map_err(|e| format!("Could not keep the version before in {}: {e}", dir.display()))?;
+    let (mut kept, mut bytes) = (0, 0);
+    let mut day_after = u64::MAX;
+    for version in versions_in(&dir) {
+        let day = version.saved / (24 * 60 * 60 * 1000);
+        let size = fs::metadata(&version.path).map_or(0, |m| m.len());
+        let fits = kept == 0 || (kept < MAX_VERSIONS && bytes + size <= MAX_VERSION_BYTES);
+        if fits && (kept < RECENT_VERSIONS || day != day_after) {
+            kept += 1;
+            bytes += size;
+        } else {
+            let _ = fs::remove_file(&version.path);
+            let _ = fs::remove_file(&version.thumbnail);
+        }
+        day_after = day;
+    }
+    Ok(())
+}
+
+/// Makes an earlier version the asset again. What it is now becomes a version too, so this can be
+/// turned back the same way.
+pub fn restore_version(root: &Path, info: &AssetInfo, version: &Version) -> Result<AssetInfo, String> {
+    let earlier = AssetInfo { path: version.path.to_string_lossy().into_owned(), ..info.clone() };
+    let objects = load_asset(&earlier)?.objects;
+    write_asset(
+        root,
+        objects,
+        SaveOptions {
+            section: &info.section,
+            subsection: &info.subsection,
+            name: &info.name,
+            description: &info.description,
+            tags: info.tags.clone(),
+            overwrite: true,
+        },
+    )
 }
 
 pub fn load_asset(info: &AssetInfo) -> Result<Asset, String> {
@@ -785,9 +917,18 @@ pub fn load_asset(info: &AssetInfo) -> Result<Asset, String> {
 /// Renders the asset's thumbnail next to it. Needs a GPU adapter, so callers treat failure as
 /// "no thumbnail".
 pub fn render_thumbnail(info: &AssetInfo) -> Result<String, String> {
-    let asset = load_asset(info)?;
+    render_picture(info, load_asset(info)?.objects)
+}
+
+/// The picture of an asset that the scene is, which a large one does not have to be read again for.
+pub fn render_project_thumbnail(info: &AssetInfo, scene: &Scene) -> Result<String, String> {
+    render_picture(info, Update::Model(&info.id).parts(scene, &[]).into_iter().map(|i| scene.objects[i].clone()).collect())
+}
+
+fn render_picture(info: &AssetInfo, mut objects: Vec<SceneObject>) -> Result<String, String> {
+    stand_alone(&mut objects);
     let mut scene = Scene::empty();
-    scene.objects = asset.objects;
+    scene.objects = objects;
     let bounds = bounds_of(&scene.objects).ok_or("Asset has no geometry")?;
     let (width, height) = (480, 360);
     let mut camera = OrbitCamera {
@@ -820,7 +961,13 @@ pub fn delete_asset(root: &Path, info: &AssetInfo) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let prefix = format!("{stamp} {} - {} - ", info.section, info.subsection);
-    move_files(info, &trash, &prefix, &info.name)
+    move_files(info, &trash, &prefix, &info.name)?;
+    let versions = root.join(VERSIONS_DIR).join(&info.id);
+    if !info.id.is_empty() && versions.exists() {
+        // The asset itself is safe in the trash, so this may fail.
+        let _ = fs::rename(&versions, trash.join(format!("{prefix}{}.versions", info.name)));
+    }
+    Ok(())
 }
 
 fn move_files(info: &AssetInfo, to_dir: &Path, prefix: &str, new_name: &str) -> Result<(), String> {
@@ -1221,8 +1368,8 @@ pub fn asset_name_set(sections: &[Section]) -> HashSet<String> {
 /// The name of the asset that something in a scene is called after: `Oak chair 2` is an `Oak chair`,
 /// unless there is an asset of that very name.
 fn named_after(name: &str, assets: &HashSet<String>) -> Option<String> {
-    let name = name.trim();
-    [name, split_number(name).0].into_iter().map(str::to_lowercase).find(|name| assets.contains(name))
+    let name = file_name_for(name);
+    [&name, split_number(&name).0].into_iter().map(str::to_lowercase).find(|name| assets.contains(name))
 }
 
 /// The assets a `NamedModel` or `NamedGroup` can be. Those with about as many parts come first, and of
@@ -1233,7 +1380,7 @@ pub fn candidates(sections: &[Section], scene: &Scene, update: Update, missing: 
     let parts = update.parts(scene, missing).len();
     let assets = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
     let mut found: Vec<AssetInfo> = assets.filter(|a| a.name.to_lowercase() == name).cloned().collect();
-    found.sort_by_key(|a| (a.parts.abs_diff(parts), std::cmp::Reverse(a.modified)));
+    likeliest_first(&mut found, parts);
     found
 }
 
@@ -1307,11 +1454,11 @@ pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], whole_model: bool,
     if info.id.is_empty() {
         return Err(format!("Could not write to the library at {}", root.display()));
     }
-    link_parts(scene, &info.id, parts);
     if whole_model {
-        scene.library_asset = Some(info.id);
+        tie_project(scene, &info.id);
         return Ok(());
     }
+    link_parts(scene, &info.id, parts);
     // Parts still called as in the asset tell how the copy was turned since.
     let own_name = |name: &str| name.rsplit('/').next().unwrap_or(name).to_lowercase();
     for &i in parts {
@@ -1325,6 +1472,147 @@ pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], whole_model: bool,
         }
     }
     Ok(())
+}
+
+/// Makes the project the asset `id`. Copies of other assets in it stay copies of those, so a chair in a
+/// room can still be updated on its own.
+pub fn tie_project(scene: &mut Scene, id: &str) {
+    let before = scene.library_asset.replace(id.to_string());
+    scene.library_place = None;
+    let own = |part: &SceneObject| match &part.library {
+        Some(link) => Some(&link.asset) == before.as_ref() || link.asset == id,
+        None => part.visible,
+    };
+    let parts: Vec<usize> = (0..scene.objects.len()).filter(|&i| own(&scene.objects[i])).collect();
+    if parts.iter().any(|&i| scene.objects[i].library.as_ref().is_none_or(|l| l.asset != id)) {
+        link_parts(scene, id, &parts);
+    }
+}
+
+/// Moves an asset that a project was added as to the trash, when the batch that did it is undone.
+pub fn take_back_asset(reference: &str) {
+    let root = root();
+    if let Ok(info) = find_asset(&root, reference) {
+        let _ = delete_asset(&root, &info);
+    }
+}
+
+/// What saving a project did in the library.
+#[derive(Clone, Debug)]
+pub enum Kept {
+    /// There is nothing visible in it, or the library was to be left alone.
+    Nothing,
+    Added(AssetInfo),
+    Updated(AssetInfo),
+    /// The library has it already, just as it is.
+    Same(AssetInfo),
+    /// There are assets of that name, and nothing says whether the project is one of them.
+    Which(Vec<AssetInfo>),
+}
+
+impl Kept {
+    /// The asset that has no picture yet, or one of how it was before.
+    pub fn without_picture(&self) -> Option<&AssetInfo> {
+        match self {
+            Kept::Added(info) | Kept::Updated(info) | Kept::Same(info) => Some(info).filter(|i| i.thumbnail.is_none()),
+            Kept::Nothing | Kept::Which(_) => None,
+        }
+    }
+}
+
+/// What to do in the library with a project that is being saved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep<'a> {
+    /// Replace the asset it is, or add it.
+    Save,
+    /// Add it when it is not there; replace nothing. For a project that is saved by leaving it.
+    Leave,
+    /// Add it as one more asset.
+    New,
+    /// It is the asset with this reference.
+    As(&'a str),
+}
+
+/// Puts a project in the library: all saved projects are there. A new one goes to the place chosen for it
+/// (`Scene::library_place`), otherwise it is in no collection.
+pub fn keep_project(root: &Path, scene: &mut Scene, keep: Keep) -> Result<Kept, String> {
+    if visible_parts(scene).is_empty() {
+        return Ok(Kept::Nothing);
+    }
+    let sections = list(root);
+    let assets = || sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let tied = scene.library_asset.as_deref().and_then(|id| find_by_id(&sections, id)).cloned();
+    let replace = |scene: &mut Scene, was: &AssetInfo| {
+        tie_project(scene, &was.id);
+        let before = saved_at(Path::new(&was.path));
+        let info = update_asset(root, scene, Update::Model(&was.id))?;
+        Ok(if saved_at(Path::new(&info.path)) == before { Kept::Same(info) } else { Kept::Updated(info) })
+    };
+    match (keep, tied) {
+        (Keep::As(reference), _) => {
+            let (info, _) = open_asset(root, reference)?;
+            if info.id.is_empty() {
+                return Err(format!("Could not write to the library at {}", root.display()));
+            }
+            return replace(scene, &info);
+        }
+        (Keep::Save, Some(info)) => return replace(scene, &info),
+        (Keep::Leave, Some(info)) => return Ok(Kept::Same(info)),
+        // Nobody has given it a name, so nobody will look for it.
+        (Keep::Leave, None) if is_untitled(&scene.project_name) => return Ok(Kept::Nothing),
+        (Keep::New, _) | (_, None) => {}
+    }
+
+    let title = file_name_for(&scene.project_name);
+    let taken = |name: &str| assets().any(|a| same_name(&a.name, name));
+    if keep != Keep::New && taken(&title) {
+        let mut same: Vec<AssetInfo> = assets().filter(|a| same_name(&a.name, &title)).cloned().collect();
+        likeliest_first(&mut same, visible_parts(scene).len());
+        return Ok(Kept::Which(same));
+    }
+    let name = (1..).map(|n| if n == 1 { title.clone() } else { format!("{title} {n}") }).find(|n| !taken(n)).unwrap();
+    // The place comes first, so a name it cannot have saves nothing.
+    let place = match &scene.library_place {
+        Some(place) => Some(create_collection(root, place)?),
+        None => None,
+    };
+    let (section, subsection, _) = place_for(&sections, &name, place.as_deref().unwrap_or_default());
+    let options =
+        SaveOptions { section: &section, subsection: &subsection, name: &name, description: "", tags: Vec::new(), overwrite: false };
+    let mut info = save_asset(root, scene, &visible_parts(scene), options)?;
+    if let Some(place) = place {
+        set_in_collection(&info, &place, true)?;
+        info.collections = vec![place];
+    }
+    tie_project(scene, &info.id);
+    Ok(Kept::Added(info))
+}
+
+pub fn is_untitled(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.is_empty() || title == "untitled project"
+}
+
+/// Makes the scene a project of its own, which is not the asset that it was.
+pub fn untie_project(scene: &mut Scene) {
+    let Some(asset) = scene.library_asset.take() else { return };
+    for part in &mut scene.objects {
+        part.library.take_if(|link| link.asset == asset);
+    }
+}
+
+/// The title of a project as the name of an asset, which cannot have every sign.
+fn file_name_for(title: &str) -> String {
+    let signs = |c: char| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c };
+    // Room for a number within the 80 characters a name can have.
+    let name: String = title.trim().chars().take(70).map(signs).collect();
+    let name = name.trim_matches(['.', ' ']);
+    if name.is_empty() { "Untitled project".into() } else { name.to_string() }
+}
+
+/// Those with about as many parts come first, and of these the one saved last.
+fn likeliest_first(assets: &mut [AssetInfo], parts: usize) {
+    assets.sort_by_key(|a| (a.parts.abs_diff(parts), std::cmp::Reverse(a.modified)));
 }
 
 /// How far a copy was turned around the vertical axis since it left the library, when more than half
@@ -1888,7 +2176,7 @@ mod tests {
         assert_eq!((&updated.id, updated.reference()), (&before.id, before.reference()));
         assert_eq!((updated.description, updated.tags), (before.description, before.tags));
         assert_eq!(updated.collections, ["Castle game/Props"]);
-        let kept: Asset = serde_json::from_slice(&fs::read(crate::project::backup_path(Path::new(&updated.path))).unwrap()).unwrap();
+        let kept: Asset = serde_json::from_slice(&fs::read(&versions(&root, &find_asset(&root, "Oak chair").unwrap())[0].path).unwrap()).unwrap();
         assert_eq!(kept.objects.len(), 2, "the version before is kept");
         assert_eq!(list(&root)[0].subsections[0].assets.len(), 1, "and is no asset itself");
 
@@ -2136,6 +2424,239 @@ mod tests {
 
     fn options<'a>(section: &'a str, subsection: &'a str, name: &'a str) -> SaveOptions<'a> {
         SaveOptions { section, subsection, name, description: "", tags: vec![], overwrite: false }
+    }
+
+    /// The chair again, with its first part in another colour.
+    fn repaint(root: &Path, shade: f32) -> AssetInfo {
+        let info = find_asset(root, "Oak chair").unwrap();
+        let mut chair = chair_scene();
+        chair.objects[0].color = [shade; 3];
+        save_asset(root, &chair, &[0, 1], SaveOptions { overwrite: true, ..options(&info.section, &info.subsection, &info.name) }).unwrap()
+    }
+
+    fn shade(root: &Path) -> f32 {
+        stored(root).objects[0].color[0]
+    }
+
+    #[test]
+    fn earlier_versions_stay_with_an_asset_and_can_be_brought_back() {
+        let (root, _) = with_chair("versions");
+        let first = find_asset(&root, "Oak chair").unwrap();
+        assert_eq!((first.versions, versions(&root, &first)), (0, vec![]));
+        let second = repaint(&root, 0.2);
+        fs::write(second.path.replace(ASSET_EXT, THUMB_EXT), b"picture").unwrap();
+        repaint(&root, 0.3);
+        repaint(&root, 0.3);
+        let info = find_asset(&root, "Oak chair").unwrap();
+        let kept = versions(&root, &info);
+        assert_eq!((info.versions, kept.len()), (2, 2), "the same model again is no new version");
+        assert!(kept[0].saved > kept[1].saved && kept[0].thumbnail.exists() && !kept[1].thumbnail.exists());
+        assert!(kept[0].saved.abs_diff(info.modified * 1000) < 60_000, "{kept:?}");
+
+        // Renamed and moved it still has them.
+        let info = move_asset(&root, &info, "Seats", "Wood", "Throne").unwrap();
+        assert_eq!((info.versions, versions(&root, &info).len()), (2, 2));
+        let back = restore_version(&root, &info, &versions(&root, &info)[1]).unwrap();
+        let color = |info: &AssetInfo| load_asset(info).unwrap().objects[0].color[0];
+        assert_eq!((back.reference(), &back.id, color(&back)), (info.reference(), &info.id, 0.6));
+        assert_eq!((back.collections.clone(), back.versions), (info.collections, 3));
+        // What it was until now is a version too.
+        let back = find_asset(&root, "Throne").unwrap();
+        let restored = restore_version(&root, &back, &versions(&root, &back)[0]).unwrap();
+        assert_eq!((color(&restored), versions(&root, &back).len()), (0.3, 4));
+
+        // Deleted they go to the trash with it.
+        delete_asset(&root, &back).unwrap();
+        assert!(!root.join(VERSIONS_DIR).join(&back.id).exists());
+        let trashed = fs::read_dir(root.join(TRASH_DIR)).unwrap().flatten().find(|e| e.path().is_dir()).unwrap();
+        assert!(trashed.file_name().to_string_lossy().ends_with("Seats - Wood - Throne.versions"));
+        assert_eq!(versions_in(&trashed.path()).len(), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_often_does_not_push_out_the_version_of_last_week() {
+        let (root, _) = with_chair("versions_thinned");
+        let info = find_asset(&root, "Oak chair").unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let today = saved_at(Path::new(&info.path)) / day;
+        let dir = root.join(VERSIONS_DIR).join(&info.id);
+        fs::create_dir_all(&dir).unwrap();
+        // Three versions on each of nine days, and the one that used to be beside the asset.
+        for (days_ago, hour) in (1..=9).flat_map(|d| [6, 12, 18].map(|h| (d, h))) {
+            let saved = (today - days_ago) * day + hour * 60 * 60 * 1000;
+            fs::copy(&info.path, dir.join(format!("{saved}{ASSET_EXT}"))).unwrap();
+        }
+        let backup = info.path.replace(ASSET_EXT, BACKUP_EXT);
+        fs::copy(&info.path, &backup).unwrap();
+        assert_eq!(find_asset(&root, "Oak chair").unwrap().versions, 28);
+        repaint(&root, 0.2);
+        assert!(!Path::new(&backup).exists());
+        // Yesterday's three are among the newest five.
+        let kept: Vec<(u64, u64)> =
+            versions(&root, &info).iter().map(|v| (today - (v.saved / day).min(today), v.saved % day / 3_600_000)).collect();
+        assert_eq!(kept.len(), MAX_VERSIONS, "{kept:?}");
+        assert_eq!(kept[2..], [(1, 18), (1, 12), (1, 6), (2, 18), (3, 18), (4, 18), (5, 18), (6, 18)]);
+        for n in 0..12 {
+            repaint(&root, 0.3 + n as f32 * 0.01);
+        }
+        let kept = versions(&root, &info);
+        assert_eq!(kept.len(), MAX_VERSIONS);
+        assert!(kept.iter().filter(|v| v.saved / day < today).count() >= 4, "{kept:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_saved_project_is_in_the_library() {
+        let root = temp_root("saved_project");
+        let projects = temp_root("saved_project_files");
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &projects);
+        let mut e = crate::comment_loop_tests::Editor::new();
+        let library = |r: &crate::ipc::IpcResponse| {
+            assert!(r.ok, "{}", r.message);
+            (r.data["library"]["status"].as_str().unwrap().to_string(), r.data["library"]["asset"].as_str().unwrap_or("").to_string())
+        };
+        let color = |name: &str| load_asset(&find_asset(&root, name).unwrap()).unwrap().objects[0].color[0];
+
+        // Nothing to see, nothing to keep.
+        e.scene = Scene::empty();
+        e.scene.project_name = "Castle".into();
+        assert_eq!(library(&e.call("save_project", json!({}))).0, "nothing to add");
+        assert!(list(&root).is_empty());
+
+        // The first time it is added, in no collection, and from then on it is that asset.
+        e.scene.add_mesh_object("Gate", Mesh::cube(1.0), [0.1; 3]);
+        let saved = e.call("save_project", json!({}));
+        assert_eq!(library(&saved), ("added".into(), "General/General/Castle".into()));
+        assert!(saved.message.contains("not in a collection"), "{}", saved.message);
+        let castle = find_asset(&root, "Castle").unwrap();
+        assert!(castle.collections.is_empty());
+        assert_eq!(library(&e.call("save_project", json!({}))).0, "unchanged");
+        assert_eq!(find_asset(&root, "Castle").unwrap().versions, 0);
+        e.scene.objects[0].color = [0.2; 3];
+        assert_eq!(library(&e.call("save_project", json!({}))).0, "updated");
+        assert_eq!((color("Castle"), find_asset(&root, "Castle").unwrap().versions), (0.2, 1));
+        // Also after it was moved to a collection and renamed, and when the project is opened again.
+        let castle = move_asset(&root, &castle, "Buildings", "General", "Fort").unwrap();
+        let place = create_collection(&root, "Castle game/Buildings").unwrap();
+        set_in_collection(&castle, &place, true).unwrap();
+        let path = e.scene.project_path.clone().unwrap();
+        assert!(e.call("new_project", json!({ "name": "Other" })).ok);
+        assert!(e.call("open_project", json!({ "path": path })).ok);
+        e.scene.objects[0].color = [0.3; 3];
+        assert_eq!(library(&e.call("save_project", json!({}))), ("updated".into(), "Buildings/General/Fort".into()));
+        assert_eq!(find_asset(&root, "Fort").unwrap().collections, [place]);
+
+        // Saved as another file it is another project, and the first one stays as it is.
+        e.scene.objects[0].color = [0.4; 3];
+        e.scene.project_name = "Ruin".into();
+        let ruin = projects.join("Ruin.spatial.json");
+        assert_eq!(library(&e.call("save_project", json!({ "path": ruin, "collection": "Castle game/Old" }))).0, "added");
+        assert_eq!((color("Fort"), color("Ruin")), (0.3, 0.4));
+        assert_eq!(find_asset(&root, "Ruin").unwrap().collections, ["Castle game/Old"]);
+
+        // A file that cannot be written leaves the library and the project as they were.
+        let (tied, assets) = (e.scene.library_asset.clone(), list(&root)[0].subsections[0].assets.len());
+        assert!(!e.call("save_project", json!({ "path": projects.join("missing/Ruin 2.spatial.json") })).ok);
+        assert_eq!((e.scene.library_asset.clone(), list(&root)[0].subsections[0].assets.len()), (tied, assets));
+        assert_eq!(e.scene.project_path.as_deref(), ruin.to_str());
+        assert!(!e.call("save_project", json!({ "collection": "a//b" })).ok);
+
+        // A new project goes to the place that was chosen for it, once there is something in it.
+        assert!(!e.call("new_project", json!({ "name": "Well", "collection": "a//b" })).ok);
+        assert!(e.call("new_project", json!({ "name": "Well: 1/2", "collection": "castle game/Props" })).ok);
+        e.scene.add_mesh_object("Stones", Mesh::cube(1.0), [0.5; 3]);
+        assert_eq!(library(&e.call("save_project", json!({ "path": projects.join("Well.spatial.json") }))).0, "added");
+        assert_eq!(find_asset(&root, "Well- 1-2").unwrap().collections, ["Castle game/Props"]);
+        assert!(e.scene.library_place.is_none());
+
+        // Left without saving it is added, but it replaces nothing.
+        assert!(e.call("new_project", json!({ "name": "Tower" })).ok);
+        e.scene.add_mesh_object("Stones", Mesh::cube(1.0), [0.6; 3]);
+        assert!(e.call("new_project", json!({ "name": "Next", "save_current": true })).ok);
+        assert_eq!(color("Tower"), 0.6);
+        assert!(e.call("open_project", json!({ "path": projects.join("Tower.spatial.json") })).ok);
+        assert_eq!(e.scene.library_asset, Some(find_asset(&root, "Tower").unwrap().id), "the file says so too");
+        e.scene.objects[0].color = [0.7; 3];
+        assert!(e.call("new_project", json!({ "save_current": true })).ok);
+        assert_eq!(color("Tower"), 0.6);
+        // One without a name is not.
+        e.scene.add_mesh_object("Test", Mesh::cube(1.0), [0.6; 3]);
+        assert!(e.call("new_project", json!({ "name": "Next", "save_current": true })).ok);
+        assert!(find_asset(&root, "Untitled project").is_err());
+        for dir in [root, projects] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_project_with_the_name_of_an_asset_asks_which_it_is() {
+        let (root, mut e) = with_chair("same_name_project");
+        let projects = temp_root("same_name_project_files");
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &projects);
+        let before = find_asset(&root, "Oak chair").unwrap();
+        let start = |e: &mut crate::comment_loop_tests::Editor, shade: f32| {
+            assert!(e.call("new_project", json!({ "name": "oak chair" })).ok);
+            e.scene.add_mesh_object("Seat", Mesh::cube(1.0), [shade; 3]);
+        };
+        start(&mut e, 0.1);
+        let asked = e.call("save_project", json!({}));
+        assert!(asked.ok && Path::new(asked.data["path"].as_str().unwrap()).exists());
+        assert_eq!(asked.data["library"]["status"], "which asset");
+        assert_eq!(asked.data["library"]["candidates"], json!([before.reference()]));
+        assert_eq!((shade(&root), e.scene.library_asset.clone()), (0.6, None), "nothing is replaced without an answer");
+
+        // Left alone, one more, or the one it is.
+        assert_eq!(e.call("save_project", json!({ "library_asset": "none" })).data["library"]["status"], "left alone");
+        let added = e.call("save_project", json!({ "library_asset": "new" }));
+        assert_eq!((added.data["library"]["status"].as_str(), shade(&root)), (Some("added"), 0.6));
+        assert_eq!(find_asset(&root, "oak chair 2").unwrap().parts, 1);
+        assert_eq!(e.call("save_project", json!({})).data["library"]["status"], "unchanged", "it does not ask again");
+        start(&mut e, 0.3);
+        assert!(!e.call("save_project", json!({ "library_asset": "Missing one" })).data["library"]["error"].is_null());
+        assert!(e.call("save_project", json!({ "library_asset": before.reference() })).ok);
+        assert_eq!((shade(&root), find_asset(&root, &before.reference()).unwrap().id), (0.3, before.id));
+
+        // A batch that is undone takes the asset back with the file.
+        assert!(e.call("new_project", json!({ "name": "Stool" })).ok);
+        let failed = e.call("batch", json!({ "commands": [
+            { "tool": "add_primitive", "args": { "type": "cube", "name": "Seat" } },
+            { "tool": "save_project", "args": {} },
+            { "tool": "delete_object", "args": { "name": "Nothing" } },
+        ] }));
+        assert!(!failed.ok && find_asset(&root, "Stool").is_err() && e.scene.library_asset.is_none());
+        for dir in [root, projects] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_chair_in_a_saved_room_is_still_a_copy_of_the_chair() {
+        let (root, mut e) = with_chair("room_project");
+        let projects = temp_root("room_project_files");
+        crate::project::set_test_folder("RUST_MODELER_PROJECTS", &projects);
+        let chair = find_asset(&root, "Oak chair").unwrap();
+        e.scene.project_name = "Room".into();
+        e.scene.add_mesh_object("Floor", Mesh::cube(4.0), [0.2; 3]);
+        assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair" })).ok);
+        assert_eq!(e.call("save_project", json!({})).data["library"]["status"], "added");
+        let room = find_asset(&root, "Room").unwrap();
+        assert_eq!((room.parts, e.scene.library_asset.as_ref()), (3, Some(&room.id)));
+        let seat = part(&e.scene, "Oak chair/Seat");
+        e.scene.objects[seat].color = [0.9; 3];
+        // Saving the room says nothing about the chair everywhere else; the button does.
+        assert_eq!(e.call("save_project", json!({})).data["library"]["status"], "updated");
+        assert_eq!(shade(&root), 0.6);
+        e.scene.clear_all_selections();
+        e.scene.selected_object = Some(seat);
+        let update = updates(&e.scene, &HashSet::new(), &[])[0];
+        assert_eq!(update.asset(), Some(chair.id.as_str()));
+        update_asset(&root, &e.scene, update).unwrap();
+        assert_eq!((shade(&root), stored(&root).objects.len()), (0.9, 2));
+        for dir in [root, projects] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

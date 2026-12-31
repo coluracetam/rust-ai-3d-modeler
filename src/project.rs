@@ -345,13 +345,17 @@ pub struct ProjectInfo {
     pub managed: bool,
 }
 
+/// The name of a project file without its ending.
+pub fn project_name(path: &Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    file.strip_suffix(PROJECT_EXT).or(file.strip_suffix(".json")).unwrap_or(&file).to_string()
+}
+
 fn project_info(dir: &Path, path: &Path, managed: bool) -> Option<ProjectInfo> {
     let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
-    let file = path.file_name()?.to_string_lossy();
-    let name = file.strip_suffix(PROJECT_EXT).or(file.strip_suffix(".json")).unwrap_or(&file);
     let thumbnail = thumbnail_paths_in(dir, path).into_iter().find(|p| p.exists());
     Some(ProjectInfo {
-        name: name.to_string(),
+        name: project_name(path),
         path: path.to_string_lossy().into_owned(),
         modified: meta
             .modified()
@@ -599,7 +603,13 @@ pub fn take_back_file(path: &str) {
 
 /// Saves the project being left so switching never loses work: to its own file, or, when it
 /// has content but was never saved, to a new file in the projects folder. Returns that file.
+/// One that is not in the library yet is added there; only Save replaces what is there.
 pub fn save_before_switching(scene: &mut Scene, camera: &OrbitCamera, thumbnail: bool) -> Result<Option<String>, String> {
+    if let Ok(kept) = crate::library::keep_project(&crate::library::root(), scene, crate::library::Keep::Leave)
+        && let Some(info) = kept.without_picture()
+    {
+        let _ = crate::library::render_project_thumbnail(info, scene);
+    }
     let text = match &scene.project_path {
         Some(path) => {
             save(Path::new(path), scene, camera)?;
@@ -632,6 +642,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rust_modeler_first_save_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         set_test_folder("RUST_MODELER_PROJECTS", &dir);
+        set_test_folder("RUST_MODELER_LIBRARY", &dir.join("library"));
         let save = |scene: &mut Scene, args: serde_json::Value| {
             let request = IpcRequest { tool: "save_project".into(), args };
             let (mut camera, mut history) = (OrbitCamera::default(), crate::history::UndoHistory::default());
