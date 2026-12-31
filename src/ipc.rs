@@ -505,6 +505,10 @@ pub(crate) fn reset_project_ui(ui_state: &mut UiState) {
     ui_state.focus_comment = None;
     ui_state.feedback = Default::default();
     ui_state.review_tab = 0;
+    if ui_state.library.on_launch {
+        ui_state.library.open = false;
+        ui_state.library.on_launch = false;
+    }
     ui_state.focus_composer = false;
     ui_state.comment_draft.clear();
     ui_state.constraint_draft.clear();
@@ -740,8 +744,8 @@ fn keep_in_library(scene: &mut Scene, asset: Option<&str>, ui_state: &mut UiStat
     };
     match &kept {
         Kept::Nothing => ("Project saved".into(), json!({ "status": "nothing to add" })),
-        Kept::Same(info) => ("Project saved. The library has it already".into(), about("unchanged", info)),
-        Kept::Updated(info) => ("Project saved, and updated in the library".into(), about("updated", info)),
+        Kept::Same(info) => (format!("Project saved. Already current in the library · {}", info.destination()), about("unchanged", info)),
+        Kept::Updated(info) => (format!("Project saved and updated in the library · {}", info.destination()), about("updated", info)),
         Kept::Added(info) => {
             let place = match info.collections.first() {
                 Some(place) => format!("Project saved, and added to {} in the library", place.replace('/', " › ")),

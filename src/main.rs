@@ -246,8 +246,11 @@ const FOLLOW_UP_FRAMES: u8 = 2;
 
 impl Default for ModelerApp {
     fn default() -> Self {
+        library::seed_examples(&library::root());
         let (scene, notice) = mcp::load_fallback_scene();
         let mut app = Self::with_scene(scene.unwrap_or_default());
+        app.ui_state.library.open = true;
+        app.ui_state.library.on_launch = true;
         if let Some(notice) = notice {
             app.ui_state.toast = Some(ui::Toast {
                 text: "Your last scene could not be read and was set aside. The status bar names its file.".into(),

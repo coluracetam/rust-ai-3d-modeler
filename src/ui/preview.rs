@@ -585,6 +585,20 @@ fn ui_preview_saved_project() {
     small.state.library.collection = Some("Living room/Furniture".into());
     small.settle();
     small.save(&dir.join("project-13-small-window.png"));
+
+    // Two library locations for the same name. Switch the saved project to the garden copy.
+    let garden = crate::library::save_asset(&library, &s.scene, &[0], crate::library::SaveOptions {
+        section: "Garden", subsection: "General", name: "Oak stool 2", description: "", tags: Vec::new(), overwrite: false,
+    }).unwrap();
+    crate::library::set_in_collection(&garden, "Garden", true).unwrap();
+    s.state.library.scanned = None;
+    s.settle();
+    s.click("Save to…");
+    s.save(&dir.join("project-14-destination.png"));
+    s.click("Garden");
+    assert_eq!(s.scene.library_asset.as_ref(), Some(&garden.id));
+    assert_eq!(find("Garden/General/Oak stool 2").parts, 2);
+    s.save(&dir.join("project-15-switched.png"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

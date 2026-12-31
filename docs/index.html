@@ -101,8 +101,7 @@
 <pre><code>git clone https://github.com/coluracetam/rust-ai-3d-modeler
 cd rust-ai-3d-modeler
 cargo run</code></pre>
-<p>The first build takes a while. After that the window opens within seconds. The first time, you see a sample scene, a cathedral on floating islands. Later it opens with whatever you had last.</p>
-<p>To start empty, press <kbd>Ctrl</kbd>+<kbd>N</kbd>, type a name and click <b>Create</b>.</p>
+<p>The first build takes a while. After that the window opens straight into the <a href="#library"><b>Asset library</b></a>. On your first launch it comes stocked with an <b>Examples</b> collection — the Clockwork Astral Cathedral, a brass desk lamp, an oak barrel and a velvet reading chair. Click any asset to open it, or click <b>New empty project</b> to start from a blank scene.</p>
 <p class="note"><b>On a Mac,</b> use <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd> for saving, undo, projects, the command list and sending. The app shows the right keys in its menus.</p>
 </section>
 
@@ -646,7 +645,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 </figure>
 
 <h3>The library window</h3>
-<p><b>Library</b> in the top bar opens it, and so does <kbd>Ctrl</kbd>+<kbd>L</kbd>. The same keys or <kbd>Esc</kbd> close it.</p>
+<p>Anima Engine opens straight into the library when you launch it, filling the window so you can click an asset to open it or click <b>New empty project</b> to start blank. Once you are working on a model, <b>Library</b> in the top bar or <kbd>Ctrl</kbd>+<kbd>L</kbd> opens it again, and the same keys or <kbd>Esc</kbd> close it.</p>
 <figure class="tour">
   <div>
     <img src="guide/media/library-tour.webp" width="1420" height="860" loading="lazy" alt="The asset library with three collections and their folders on the left, and the assets of the collection Castle game on the right, one group for each folder">
@@ -698,6 +697,8 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <ul>
   <li><b>The first time</b> you save a project, it is added. If you chose a collection or folder for it, it goes there. If not, it is under <b>No collection</b>.</li>
   <li><b>Every save after that</b> updates the asset, also when you renamed it or moved it.</li>
+  <li><b>To check where Save writes,</b> point at <b>Save</b>. The tooltip and the save confirmation show the linked asset and its location.</li>
+  <li><b>If several assets share that name,</b> click <b>Save to…</b> beside <b>Save</b> to see the current destination and the other choices. Click the asset you want to replace. This saves the project immediately and remembers the choice for future saves. Click outside the list to cancel.</li>
   <li><b>To choose the place first,</b> fill in the collection and folder when you make the project or save it for the first time. Or click <b>New project</b> beside a collection or folder in the library.</li>
   <li><b>To move it later,</b> click <b>Move to…</b> on its card and choose a collection or folder. You can also type a new one, such as <code>Castle game/Props</code>, or drag the card.</li>
   <li><b>When the library already has an asset with that name,</b> the app asks under <b>Save</b> which one your project is. Click it to replace it, or click <b>Add as a new asset</b>. Until you answer, the library stays as it is. It asks only once.</li>
