@@ -700,7 +700,7 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
   <li><b>Every save after that</b> updates the asset, also when you renamed it or moved it.</li>
   <li><b>To choose the place first,</b> fill in the collection and folder when you make the project or save it for the first time. Or click <b>New project</b> beside a collection or folder in the library.</li>
   <li><b>To move it later,</b> click <b>Move to…</b> on its card and choose a collection or folder. You can also type a new one, such as <code>Castle game/Props</code>, or drag the card.</li>
-  <li><b>When the library already has an asset with that name,</b> the app asks which one your project is. Click it to replace it, or click <b>Add as a new asset</b>. Until you answer, the library stays as it is. It asks only once.</li>
+  <li><b>When the library already has an asset with that name,</b> the app asks under <b>Save</b> which one your project is. Click it to replace it, or click <b>Add as a new asset</b>. Until you answer, the library stays as it is. It asks only once.</li>
 </ul>
 <p>Autosave does not change the library, and an empty project is not added. Switching to another project adds the one you leave when it is not in the library yet, but does not update it. Projects from before this are added the next time you save them.</p>
 
@@ -713,20 +713,18 @@ env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
 <p>The version you had until then is kept too, so you can go back again. This changes the asset, not the project you have open: if that is the same model, your next save puts it in the library again.</p>
 <p>The library keeps up to 10 versions of an asset: the last 5, and before those the last one of each day. A very large asset has fewer.</p>
 
-<h3 id="library-update">Update an asset</h3>
-<p>When a model is in the library already, <b>Update in library</b> appears in the top bar, beside <b>Save</b>. After you or your agent changed the model:</p>
+<h3 id="library-update">Update an asset from a copy</h3>
+<p>Your project itself is updated by <b>Save</b>. A copy of another asset in it is not: when you change a chair in a room, saving the room does not change the chair for your other projects. If you do want that:</p>
 <ol>
-  <li>If the scene has several copies, select a part of the one you changed.</li>
-  <li>Click <b>Update in library</b>. Point at it first to see which asset it replaces, and with how many parts.</li>
-  <li>For an older project or copy it can ask which asset this is. Click the right one. It asks only once, or again when you deleted that asset and another one has the same name.</li>
+  <li>Select a part of the copy you changed. <b>Update “Oak chair” in library</b> appears in the top bar, beside <b>Save</b>, with the name of the asset. In a narrow window it is shorter.</li>
+  <li>Point at it to see how many parts it saves, and click it.</li>
 </ol>
 <ul>
   <li>The asset keeps its name, collections, description and tags. Copies you added before stay as they are.</li>
-  <li>Parts you add to the copy's group are saved with it. In a project you started with <b>Open</b>, or saved as a <b>Whole model</b>, everything visible is.</li>
+  <li>Parts you add to the copy's group are saved with it.</li>
   <li>Where a copy stands and which way it faces are left out. A new size is saved.</li>
   <li>The version before is <a href="#library-versions">kept</a>.</li>
-  <li>For a whole project, <b>Save</b> does the same. The button is there for a copy in a bigger scene: saving a room does not change the chair in it for your other projects.</li>
-  <li>Older projects and copies are known by their name. If you gave one another name, save it once with <b>Save model to library</b>.</li>
+  <li>If the button does not appear for an older copy, select all of it and save it once with <b>Save model to library</b>, under the asset's name and in its place. From then on it does.</li>
 </ul>
 
 <h3>Find it and use it again</h3>

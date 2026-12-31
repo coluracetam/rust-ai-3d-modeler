@@ -1306,11 +1306,9 @@ pub enum Update<'a> {
     Model(&'a str),
     /// One copy of an asset, among other parts.
     Copy(&'a AssetLink),
-    /// The project has the name of an asset, but nothing ties the two: it was made before there were
-    /// ties, or without the window, or the asset it was tied to was deleted. The user has to say that
-    /// it is that asset (`adopt`).
-    NamedModel(&'a str),
-    /// The same for a group, or a part of its own.
+    /// A group, or a part of its own, that has the name of an asset, but nothing ties the two: it was
+    /// made before there were ties, or the asset it was tied to was deleted. The user has to say that it
+    /// is that asset (`adopt`).
     NamedGroup(&'a str),
 }
 
@@ -1320,7 +1318,7 @@ impl Update<'_> {
         match self {
             Update::Model(asset) => Some(asset),
             Update::Copy(link) => Some(&link.asset),
-            Update::NamedModel(_) | Update::NamedGroup(_) => None,
+            Update::NamedGroup(_) => None,
         }
     }
 
@@ -1336,7 +1334,6 @@ impl Update<'_> {
                 })
                 .collect(),
             Update::Copy(link) => copy_parts(scene, link),
-            Update::NamedModel(_) => visible_parts(scene),
             Update::NamedGroup(group) => visible_parts(scene)
                 .into_iter()
                 .filter(|&i| tie(&scene.objects[i], missing).is_none() && top_group(&scene.objects[i].name) == *group)
@@ -1372,10 +1369,10 @@ fn named_after(name: &str, assets: &HashSet<String>) -> Option<String> {
     [&name, split_number(&name).0].into_iter().map(str::to_lowercase).find(|name| assets.contains(name))
 }
 
-/// The assets a `NamedModel` or `NamedGroup` can be. Those with about as many parts come first, and of
+/// The assets a `NamedGroup` can be. Those with about as many parts come first, and of
 /// these the one saved last.
 pub fn candidates(sections: &[Section], scene: &Scene, update: Update, missing: &[String]) -> Vec<AssetInfo> {
-    let (Update::NamedModel(name) | Update::NamedGroup(name)) = update else { return Vec::new() };
+    let Update::NamedGroup(name) = update else { return Vec::new() };
     let Some(name) = named_after(name, &asset_name_set(sections)) else { return Vec::new() };
     let parts = update.parts(scene, missing).len();
     let assets = sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
@@ -1384,18 +1381,17 @@ pub fn candidates(sections: &[Section], scene: &Scene, update: Update, missing: 
     found
 }
 
-/// The models from the library that the user may mean: those with something selected, or all of them.
-/// In a project that is an asset itself that is the whole model, unless another asset is selected.
-/// `assets` are the names in the library, to know models that nothing ties to it. `missing` are the ids
+/// The copies of library assets that have something selected. What belongs to the asset that the project
+/// itself is counts as none, because saving the project updates that.
+/// `assets` are the names in the library, to know copies that nothing ties to it. `missing` are the ids
 /// that it does not have: what is tied to a deleted asset counts as not tied. The ties stay in the
 /// scene, because the library can be on a disk that is only away for now.
 pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String]) -> Vec<Update<'a>> {
-    let title = || {
-        let any = scene.objects.iter().any(|o| o.visible && !o.mesh.faces.is_empty());
-        any.then(|| named_after(&scene.project_name, assets)).flatten().map(|_| Update::NamedModel(&scene.project_name))
-    };
+    let selected = selected_parts(scene);
+    if selected.is_empty() {
+        return Vec::new();
+    }
     let model = scene.library_asset.as_deref().filter(|id| !missing.iter().any(|m| m == id));
-    let model_update = model.map(Update::Model).or_else(title);
     let known = |l: &AssetLink| Some(l.asset.as_str()) != model && !missing.contains(&l.asset);
     let copies: Vec<_> = copies(scene).into_iter().filter(|(l, _)| known(l)).collect();
     // The top bar asks every frame, so large selections must not search every copy for every part.
@@ -1405,7 +1401,7 @@ pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String
         copies.iter().enumerate().filter_map(|(n, (_, group))| Some((group.as_deref()?, n))).collect();
     // The groups of a model are its parts, whatever they are called: a cat's head and a "Head".
     let mut named: Vec<&str> = Vec::new();
-    if model_update.is_none() {
+    if model.is_none() && named_after(&scene.project_name, assets).is_none() {
         let mut seen = HashSet::new();
         for part in scene.objects.iter().filter(|o| tie(o, missing).is_none() && o.visible && !o.mesh.faces.is_empty()) {
             let group = top_group(&part.name);
@@ -1417,8 +1413,8 @@ pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String
     let by_name: std::collections::HashMap<&str, usize> =
         named.iter().enumerate().map(|(n, group)| (*group, copies.len() + n)).collect();
     let mut chosen = std::collections::BTreeSet::new();
-    for i in selected_parts(scene) {
-        let Some(part) = scene.objects.get(i) else { continue };
+    for i in selected {
+        let part = &scene.objects[i];
         let copy = match tie(part, missing) {
             Some(link) => by_link.get(&(link.asset.as_str(), link.copy)),
             None => {
@@ -1428,17 +1424,7 @@ pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String
                 group.or_else(|| by_name.get(top_group(&part.name)))
             }
         };
-        match (copy, model_update) {
-            (Some(&n), _) => _ = chosen.insert(n),
-            (None, Some(model)) => return vec![model],
-            (None, None) => {}
-        }
-    }
-    if chosen.is_empty() {
-        if let Some(model) = model_update {
-            return vec![model];
-        }
-        chosen.extend(0..copies.len() + named.len());
+        chosen.extend(copy);
     }
     let update = |n: usize| match copies.get(n) {
         Some((link, _)) => Update::Copy(link),
@@ -1447,16 +1433,11 @@ pub fn updates<'a>(scene: &'a Scene, assets: &HashSet<String>, missing: &[String
     chosen.into_iter().map(update).collect()
 }
 
-/// Ties what only has an asset's name to that asset, after the user said that it is the one.
-/// `whole_model` makes the project the asset, otherwise the parts are a copy of it.
-pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], whole_model: bool, info: &AssetInfo) -> Result<(), String> {
+/// Ties parts that only have an asset's name to that asset, after the user said that it is the one.
+pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], info: &AssetInfo) -> Result<(), String> {
     let (info, asset) = open_asset(root, &info.reference())?;
     if info.id.is_empty() {
         return Err(format!("Could not write to the library at {}", root.display()));
-    }
-    if whole_model {
-        tie_project(scene, &info.id);
-        return Ok(());
     }
     link_parts(scene, &info.id, parts);
     // Parts still called as in the asset tell how the copy was turned since.
@@ -2149,10 +2130,18 @@ mod tests {
             assert!(e.call("library_insert_asset", json!({ "asset": "Oak chair", "position": [x, 0, 1], "rotation_y_deg": turn })).ok);
         }
 
-        // With two copies the selection says which one; the floor says nothing.
+        // The selection says which copy it is; the floor is from no asset.
         e.scene.clear_all_selections();
-        e.scene.selected_object = Some(part(&e.scene, "Floor"));
-        assert_eq!(updates(&e.scene, &HashSet::new(), &[]).len(), 2);
+        for selected in [None, Some(part(&e.scene, "Floor"))] {
+            e.scene.selected_object = selected;
+            assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty());
+        }
+        for name in ["Oak chair/Seat", "Oak chair 2/Seat"] {
+            let seat = part(&e.scene, name);
+            e.scene.objects[seat].mesh.selected_faces.insert(0);
+        }
+        assert_eq!(updates(&e.scene, &HashSet::new(), &[]).len(), 2, "both are selected");
+        e.scene.clear_all_selections();
         e.scene.selected_object = Some(part(&e.scene, "Oak chair/Leg"));
         assert_eq!(names(&e.scene, update(&e.scene)), ["Oak chair/Seat", "Oak chair/Leg"]);
 
@@ -2242,22 +2231,24 @@ mod tests {
         // A new part counts without being in the group, and so does a hidden one of the asset.
         e.scene.add_mesh_object("Cushion", Mesh::cube(0.3), [0.9, 0.1, 0.1]);
         e.scene.objects[1].visible = false;
-        assert!(matches!(update(&e.scene), Update::Model(_)));
-        assert_eq!(update(&e.scene).parts(&e.scene, &[]), [0, 1, 2]);
+        e.scene.selected_object = Some(0);
+        assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty(), "saving the project updates it");
+        let chair = e.scene.library_asset.clone().unwrap();
+        assert_eq!(Update::Model(&chair).parts(&e.scene, &[]), [0, 1, 2]);
         // Turning the model here is a change to it.
         e.scene.objects[0].transform.rotation_deg.y = 90.0;
         let bytes = serde_json::to_vec(&e.scene).unwrap();
         let reopened: Scene = serde_json::from_slice(&bytes).unwrap();
-        update_asset(&root, &reopened, update(&reopened)).unwrap();
+        update_asset(&root, &reopened, Update::Model(&chair)).unwrap();
         let new = stored(&root);
         assert_eq!((new.objects.len(), new.objects[0].transform.rotation_deg.y), (3, 90.0));
 
         // An empty scene is a new model; undo brings the chair back with its asset.
         assert!(e.call("clear_scene", json!({})).ok);
         e.scene.add_mesh_object("Table", Mesh::cube(1.0), [0.5; 3]);
-        assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty());
+        assert_eq!(e.scene.library_asset, None);
         assert!(e.call("undo", json!({})).ok);
-        assert!(matches!(update(&e.scene), Update::Model(_)));
+        assert_eq!(e.scene.library_asset, Some(chair));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2298,8 +2289,8 @@ mod tests {
         e.scene.objects.iter_mut().for_each(|o| o.library = None);
         e.scene.add_mesh_object("Table/Top", Mesh::cube(1.0), [0.5; 3]);
         e.scene.clear_all_selections();
-        e.scene.selected_object = None;
-        assert_eq!(updates(&e.scene, &assets, &[]), [Update::NamedGroup("Oak chair"), Update::NamedGroup("Oak chair 2")]);
+        e.scene.selected_object = Some(part(&e.scene, "Table/Top"));
+        assert!(updates(&e.scene, &assets, &[]).is_empty());
         let seat = part(&e.scene, "Oak chair 2/Seat");
         e.scene.selected_object = Some(seat);
         e.scene.objects[seat].color = [0.1, 0.2, 0.3];
@@ -2311,7 +2302,7 @@ mod tests {
         let found = candidates(&list(&root), &e.scene, named, &[]);
         assert_eq!(found.iter().map(|a| a.parts).collect::<Vec<_>>(), [2, 3]);
         let parts = named.parts(&e.scene, &[]);
-        adopt(&root, &mut e.scene, &parts, false, &found[0]).unwrap();
+        adopt(&root, &mut e.scene, &parts, &found[0]).unwrap();
         let [tied] = updates(&e.scene, &assets, &[])[..] else { panic!() };
         update_asset(&root, &e.scene, tied).unwrap();
         let new = load_asset(&found[0]).unwrap();
@@ -2328,9 +2319,11 @@ mod tests {
             cat.add_mesh_object(name, Mesh::cube(1.0), [0.5; 3]);
         }
         let assets: HashSet<String> = ["oak chair", "lamp"].map(String::from).into();
-        assert_eq!(updates(&cat, &assets, &[]), [Update::NamedModel("oak chair")]);
-        adopt(&root, &mut cat, &[0, 1], true, &second).unwrap();
-        assert!(matches!(updates(&cat, &assets, &[])[..], [Update::Model(_)]));
+        cat.selected_object = Some(1);
+        assert!(updates(&cat, &assets, &[]).is_empty());
+        cat.project_name = "Cat".into();
+        tie_project(&mut cat, &second.id);
+        assert!(updates(&cat, &assets, &[]).is_empty());
         cat.library_asset = None;
         cat.project_name = "Untitled project".into();
         cat.objects.iter_mut().for_each(|o| o.library = None);
@@ -2384,19 +2377,12 @@ mod tests {
         let parts = named.parts(&e.scene, &gone);
         assert_eq!(parts.len(), 2);
         assert_eq!(candidates(&list(&root), &e.scene, named, &gone).len(), 2);
-        adopt(&root, &mut e.scene, &parts, false, &second).unwrap();
+        adopt(&root, &mut e.scene, &parts, &second).unwrap();
         let [Update::Copy(link)] = updates(&e.scene, &assets, &gone)[..] else { panic!() };
         assert!(!gone.contains(&link.asset));
         assert_eq!(tied_assets(&e.scene).len(), 2, "the other copy keeps its tie");
         assert_eq!(first.objects.len(), 2);
 
-        // The same for a whole model, and nothing is left when the name is gone as well.
-        let mut model = chair_scene();
-        model.project_name = "Oak chair".into();
-        model.library_asset = Some(gone[0].clone());
-        assert!(matches!(updates(&model, &assets, &[])[..], [Update::Model(_)]));
-        assert_eq!(updates(&model, &assets, &gone), [Update::NamedModel("Oak chair")]);
-        assert!(updates(&model, &HashSet::new(), &gone).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2650,10 +2636,16 @@ mod tests {
         assert_eq!(shade(&root), 0.6);
         e.scene.clear_all_selections();
         e.scene.selected_object = Some(seat);
-        let update = updates(&e.scene, &HashSet::new(), &[])[0];
-        assert_eq!(update.asset(), Some(chair.id.as_str()));
-        update_asset(&root, &e.scene, update).unwrap();
+        assert_eq!(update(&e.scene).asset(), Some(chair.id.as_str()));
+        update_asset(&root, &e.scene, update(&e.scene)).unwrap();
         assert_eq!((shade(&root), stored(&root).objects.len()), (0.9, 2));
+
+        // A copy from before there were ties is part of the room, until it is saved as the chair.
+        let leg = part(&e.scene, "Oak chair/Leg");
+        link_parts(&mut e.scene, &room.id, &[seat, leg]);
+        assert!(updates(&e.scene, &HashSet::new(), &[]).is_empty());
+        link_parts(&mut e.scene, &chair.id, &[seat, leg]);
+        assert_eq!(update(&e.scene).asset(), Some(chair.id.as_str()));
         for dir in [root, projects] {
             let _ = fs::remove_dir_all(dir);
         }

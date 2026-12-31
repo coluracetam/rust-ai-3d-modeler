@@ -247,7 +247,10 @@ pub fn after_action(
         }
         "undo" => state.toast = None,
         "save_project" => match response.data["library"]["status"].as_str() {
-            Some("which asset") => state.library.ask = true,
+            Some("which asset") => {
+                let candidates = response.data["library"]["candidates"].as_array().into_iter().flatten();
+                state.library.ask = Some(candidates.filter_map(|c| c.as_str().map(String::from)).collect());
+            }
             // Once, so that it is known where the project went.
             Some("added") => state.toast = toast(&response.message),
             _ => {}
@@ -345,10 +348,10 @@ pub struct LibraryUi {
     pub missing: Vec<String>,
     /// The names of all assets, in lower case.
     pub names: std::sync::Arc<HashSet<String>>,
-    /// The project was saved and has the name of an asset: ask which one it is.
-    pub ask: bool,
-    /// The list under the top bar's button is that question.
-    pub asking: bool,
+    /// The project was saved and has the name of these assets: ask under Save which one it is.
+    pub ask: Option<Vec<String>>,
+    /// The assets in that open question, and the project it is about (`Scene::project_generation`).
+    pub asking: Option<(u64, Vec<String>)>,
     /// Asset whose delete button was pressed once; a second press within a few seconds deletes.
     pub confirm_delete: Option<(String, std::time::Instant)>,
     /// The export form: `Some(Some(reference))` exports one asset, `Some(None)` every asset
@@ -1917,7 +1920,7 @@ fn draw_header(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
+                    let save = ui
                         .add_enabled(
                             !comparing,
                             egui::Button::new(
@@ -1929,9 +1932,8 @@ fn draw_header(
                             .stroke(egui::Stroke::NONE)
                             .fill(ACCENT),
                         )
-                        .on_hover_text(format!("Save project  ·  {}", command_key("S")))
-                        .clicked()
-                    {
+                        .on_hover_text(format!("Save project  ·  {}", command_key("S")));
+                    if save.clicked() {
                         if scene.project_path.is_some() {
                             action(state, "save_project", json!({}));
                         } else {
@@ -1939,6 +1941,7 @@ fn draw_header(
                         }
                     }
                     library_update_button(ui, scene, state, comparing);
+                    library_which_project(ui, scene, state, &save);
                     ui.add_space(4.0);
                     let blocked = !comparing && !in_progress;
                     if icon_button(
@@ -3748,8 +3751,9 @@ fn library_picker(ctx: &egui::Context, state: &mut UiState, root: &std::path::Pa
     library_switch(state, asset, &collection, member)
 }
 
-/// Saves a changed model over its asset in the library. It stands beside Save while the scene has a
-/// model from there. One that only has the name of an asset asks which it is, once.
+/// Saves the selected copy of a library asset over that asset. It stands beside Save, which updates the
+/// project itself, and is only there for what Save leaves alone. A copy that only has the name of an
+/// asset asks which it is, once.
 fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiState, comparing: bool) {
     use crate::library::{self, Update};
     let root = library::root();
@@ -3767,27 +3771,21 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
     }
     let sections = state.library.sections.clone();
     let missing = state.library.missing.clone();
-    let popup = egui::Id::new("library_update_choice");
-    if std::mem::take(&mut state.library.ask) {
-        state.library.asking = true;
-        ui.memory_mut(|m| m.open_popup(popup));
-    }
-    state.library.asking &= ui.memory(|m| m.is_popup_open(popup));
-    let asking = state.library.asking;
-    // Saving asks about the project, whatever is selected.
-    let updates = match asking {
-        true => vec![Update::NamedModel(&scene.project_name)],
-        false => library::updates(scene, &state.library.names, &missing),
-    };
+    let updates = library::updates(scene, &state.library.names, &missing);
     let Some(&update) = updates.first() else { return };
     let several = updates.len() > 1;
     let info = update.asset().and_then(|id| library::find_by_id(&sections, id));
 
     let enabled = !several && !comparing;
     // The search field beside it gives way, so only a crowded bar leaves out the words.
-    let text = match ui.available_width() < 440.0 {
-        true => icon::ARROWS_CLOCKWISE.to_string(),
-        false => icon_text(icon::ARROWS_CLOCKWISE, "Update in library"),
+    let text = match (ui.available_width(), info) {
+        (..440.0, _) => icon::ARROWS_CLOCKWISE.to_string(),
+        (600.0.., Some(info)) if !several => {
+            let short: String = info.name.chars().take(24).collect();
+            let more = if short.len() < info.name.len() { "…" } else { "" };
+            icon_text(icon::ARROWS_CLOCKWISE, &format!("Update “{}{more}” in library", short.trim_end()))
+        }
+        _ => icon_text(icon::ARROWS_CLOCKWISE, "Update in library"),
     };
     let color = if enabled { ACCENT } else { SUBTLE };
     let button = egui::Button::new(RichText::new(text).font(medium_font(14.0)).color(color))
@@ -3797,18 +3795,17 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
     let response = ui.add_enabled(enabled, button).on_disabled_hover_text(if comparing {
         "Return to the live scene first"
     } else {
-        "Several models from the library are here. Select the one you changed."
+        "Several models from the library are selected. Select only the one you changed."
     });
     let clicked = response.clicked();
+    let popup = egui::Id::new("library_update_choice");
     let open = ui.memory(|m| m.is_popup_open(popup));
-    let whole_model = matches!(update, Update::Model(_) | Update::NamedModel(_));
     if !open {
         response.clone().on_hover_ui(|ui| {
-            let what = if whole_model { "this whole model" } else { "this copy of it" };
             let parts = plural(update.parts(scene, &missing).len(), "part", "parts");
             ui.label(match (info, update) {
-                (Some(info), _) => format!("Replace “{}” in the library with {what} · {parts}", info.name),
-                (None, Update::NamedModel(name) | Update::NamedGroup(name)) => format!("Replace an asset in the library with “{name}” · {parts}"),
+                (Some(info), _) => format!("Replace “{}” in the library with this copy of it · {parts}", info.name),
+                (None, Update::NamedGroup(name)) => format!("Replace an asset in the library with “{name}” · {parts}"),
                 _ => String::new(),
             });
             ui.label(small_muted("Copies already in your projects stay as they are."));
@@ -3828,33 +3825,16 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
         }
         let candidates = library::candidates(&sections, scene, update, &missing);
         let parts = update.parts(scene, &missing);
-        let deleted = match whole_model {
-            true => scene.library_asset.is_some(),
-            false => parts.iter().any(|&i| scene.objects[i].library.is_some()),
-        };
-        let Some(chosen) =
-            library_update_choice(ui, state, popup, &response, &candidates, parts.len(), whole_model, deleted)
-        else {
+        let deleted = parts.iter().any(|&i| scene.objects[i].library.is_some());
+        let about = if deleted { "The asset it belonged to is no longer in the library. " } else { "" };
+        let Some(Some(chosen)) = library_choice(ui, state, popup, &response, about, &candidates, parts.len(), false) else {
             return;
         };
-        if asking {
-            // The project file has to say which asset it is, so this saves that once more.
-            let asset = chosen.map_or("new".into(), |asset| asset.reference());
-            action(state, "save_project", serde_json::json!({ "library_asset": asset }));
-            return;
-        }
-        let adopted = match &chosen {
-            Some(asset) => library::adopt(&root, scene, &parts, whole_model, asset),
-            None => library::keep_project(&root, scene, library::Keep::New).map(|_| ()),
-        };
-        adopted.and_then(|()| {
+        library::adopt(&root, scene, &parts, &chosen).and_then(|()| {
             state.scene_dirty_for_disk = true;
             let tied = parts.first().and_then(|&i| scene.objects[i].library.clone());
-            match (whole_model, &scene.library_asset, &tied) {
-                (true, Some(asset), _) => library::update_asset(&root, scene, Update::Model(asset)),
-                (false, _, Some(link)) => library::update_asset(&root, scene, Update::Copy(link)),
-                _ => Err("There is nothing visible to save".into()),
-            }
+            let link = tied.as_ref().ok_or("There is nothing visible to save")?;
+            library::update_asset(&root, scene, Update::Copy(link))
         })
     };
     match result {
@@ -3878,19 +3858,47 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
     state.library.scanned = None;
 }
 
-/// The list under the button of the assets that have the model's name. Returns the one to replace, or
-/// `Some(None)` to add the whole model as a new one.
-/// `deleted`: the model was tied to an asset that the library does not have any more.
+/// Asks under Save which asset a project is that was just saved and has the name of one. The answer saves
+/// it once more, because the project file has to say so.
+fn library_which_project(ui: &egui::Ui, scene: &Scene, state: &mut UiState, save: &egui::Response) {
+    let popup = egui::Id::new("library_which_project");
+    if let Some(candidates) = state.library.ask.take() {
+        state.library.asking = Some((scene.project_generation, candidates));
+        ui.memory_mut(|m| m.open_popup(popup));
+    }
+    let Some((project, names)) = &state.library.asking else { return };
+    if *project != scene.project_generation || !ui.memory(|m| m.is_popup_open(popup)) {
+        state.library.asking = None;
+        return;
+    }
+    let assets = state.library.sections.iter().flat_map(|s| &s.subsections).flat_map(|s| &s.assets);
+    let assets: Vec<_> = assets.map(|a| (a.reference(), a)).collect();
+    let candidates: Vec<crate::library::AssetInfo> =
+        names.iter().filter_map(|name| Some(assets.iter().find(|(reference, _)| reference == name)?.1.clone())).collect();
+    let about = match scene.library_asset {
+        Some(_) => "The project is saved. The asset it belonged to is no longer in the library. ",
+        None => "The project is saved. The library already has this name. ",
+    };
+    let parts = crate::library::visible_parts(scene).len();
+    if let Some(chosen) = library_choice(ui, state, popup, save, about, &candidates, parts, true) {
+        state.library.asking = None;
+        let asset = chosen.map_or("new".into(), |asset| asset.reference());
+        action(state, "save_project", serde_json::json!({ "library_asset": asset }));
+    }
+}
+
+/// The list under a button of the assets that a model can be. Returns the one to replace, or `Some(None)`
+/// to add it as a new one, which is only offered when it `can_be_new`. `about` says why it is asked.
 #[allow(clippy::too_many_arguments)]
-fn library_update_choice(
+fn library_choice(
     ui: &egui::Ui,
     state: &mut UiState,
     popup: egui::Id,
     button: &egui::Response,
+    about: &str,
     candidates: &[crate::library::AssetInfo],
     parts: usize,
-    whole_model: bool,
-    deleted: bool,
+    can_be_new: bool,
 ) -> Option<Option<crate::library::AssetInfo>> {
     const WIDTH: f32 = 340.0;
     let mut chosen = None;
@@ -3899,12 +3907,7 @@ fn library_update_choice(
         ui.set_width(WIDTH);
         ui.label(semibold(if candidates.len() > 1 { "Which asset is this?" } else { "Replace this asset?" }, 14.0));
         ui.add(egui::Label::new(small_muted(format!(
-            "{}Your model has {}. The app remembers your answer and does not ask again.",
-            match (deleted, state.library.asking) {
-                (true, _) => "The asset it belonged to is no longer in the library. ",
-                (false, true) => "The project is saved. The library already has this name. ",
-                (false, false) => "",
-            },
+            "{about}Your model has {}. The app remembers your answer and does not ask again.",
             plural(parts, "part", "parts")
         ))).wrap());
         ui.add_space(4.0);
@@ -3933,7 +3936,7 @@ fn library_update_choice(
                 chosen = Some(Some(asset.clone()));
             }
         }
-        if whole_model {
+        if can_be_new {
             ui.add_space(4.0);
             let tip = "Leave these as they are and add your model beside them";
             if ui.button(icon_text(icon::PLUS, "Add as a new asset")).on_hover_text(tip).clicked() {
@@ -7590,14 +7593,12 @@ mod library_view_tests {
         assert_eq!((state.last_error.take(), colors()), (None, vec![[0.6, 0.4, 0.2]]));
         assert!(state.scene_dirty_for_disk);
 
-        scene.objects[0].color = [0.1, 0.2, 0.3];
-        press(&mut scene, &mut state, true, "Update in library").unwrap();
-        assert_eq!(colors(), [[0.6, 0.4, 0.2]], "not while an older version is shown");
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
-        assert_eq!((state.last_error.take(), colors()), (None, vec![[0.1, 0.2, 0.3]]));
-        assert_eq!(state.toast.as_ref().unwrap().text, "Updated “Lamp” in the library");
+        // The model is the asset now, and saving the project updates that.
+        scene.selected_object = Some(0);
+        assert!(scene.library_asset.is_some());
+        assert!(press(&mut scene, &mut state, false, "Update").is_none());
 
-        // Two copies and nothing that says which: the button waits.
+        // Two copies: the button is about the selected one, and waits when both are.
         // The asset is from before there were ids and gets one now, which the last look at the library
         // does not know.
         scene.library_asset = None;
@@ -7614,12 +7615,17 @@ mod library_view_tests {
         }
         scene.objects.remove(0);
         scene.selected_object = None;
+        assert!(press(&mut scene, &mut state, false, "Update").is_none());
         scene.objects[1].color = [0.9; 3];
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
-        assert_eq!(colors(), [[0.1, 0.2, 0.3]]);
         scene.selected_object = Some(1);
+        scene.objects[0].mesh.selected_faces.insert(0);
         press(&mut scene, &mut state, false, "Update in library").unwrap();
-        assert_eq!(colors(), [[0.9; 3]]);
+        scene.objects[0].mesh.clear_selection();
+        press(&mut scene, &mut state, true, "Update “Lamp” in library").unwrap();
+        assert_eq!(colors(), [[0.6, 0.4, 0.2]], "not for both, and not while an older version is shown");
+        press(&mut scene, &mut state, false, "Update “Lamp” in library").unwrap();
+        assert_eq!((state.last_error.take(), colors()), (None, vec![[0.9; 3]]));
+        assert_eq!(state.toast.as_ref().unwrap().text, "Updated “Lamp” in the library");
 
         // A model an agent saved is tied to its asset by the window.
         scene = Scene::empty();
@@ -7633,11 +7639,8 @@ mod library_view_tests {
         assert!(scene.library_asset.is_none());
         press(&mut scene, &mut state, false, "Open library").unwrap();
         state.library.open = false;
-        assert!(scene.library_asset.is_some());
+        assert_eq!(scene.library_asset, Some(crate::library::find_asset(&root, "Bar stool").unwrap().id));
         scene.objects[0].color = [0.7; 3];
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
-        let info = crate::library::find_asset(&root, "Bar stool").unwrap();
-        assert_eq!(crate::library::load_asset(&info).unwrap().objects[0].color, [0.7; 3]);
 
         // Saved for a project that is no longer open: parts with the same ids are not that model.
         let mut other = scene.new_project("Other");
@@ -7653,7 +7656,7 @@ mod library_view_tests {
         link_saved_parts(&mut other, &mut state);
         assert!(other.library_asset.is_none() && other.objects[0].library.is_none());
 
-        // A project from before there were ties, with the name of two assets: it asks once.
+        // A copy from before there were ties, with the name of two assets: it asks once.
         for (place, section) in [("Game/Props", "One"), ("Game", "Two")] {
             let options = crate::library::SaveOptions {
                 section,
@@ -7671,58 +7674,62 @@ mod library_view_tests {
             crate::library::load_asset(&info).unwrap().objects[0].color
         };
         scene = Scene::empty();
-        assert!(press(&mut scene, &mut state, false, "Update").is_none());
-        scene.project_name = "Ember".into();
+        scene.add_mesh_object("Floor", Mesh::cube(1.0), [0.5; 3]);
         state.library.scanned = None;
-        assert!(press(&mut scene, &mut state, false, "Update").is_none(), "an empty project is not the asset");
-        scene.add_mesh_object("Fur", Mesh::cube(1.0), [0.9, 0.5, 0.1]);
+        assert!(press(&mut scene, &mut state, false, "Update").is_none(), "the floor is no asset");
+        scene.selected_object = Some(scene.add_mesh_object("Ember/Fur", Mesh::cube(1.0), [0.9, 0.5, 0.1]));
         assert!(press(&mut scene, &mut state, false, "Game › Props").is_none());
         press(&mut scene, &mut state, false, "Update in library").unwrap();
         assert_eq!((ember("One"), ember("Two")), ([0.7; 3], [0.7; 3]), "not before the answer");
+        assert!(press(&mut scene, &mut state, false, "Add as a new asset").is_none(), "that is for projects");
         press(&mut scene, &mut state, false, "Game › Props").unwrap();
         assert_eq!((state.last_error.take(), ember("One"), ember("Two")), (None, [0.9, 0.5, 0.1], [0.7; 3]));
-        scene.objects[0].color = [0.1; 3];
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
+        scene.objects[1].color = [0.1; 3];
+        press(&mut scene, &mut state, false, "Update “Ember” in library").unwrap();
         assert_eq!((ember("One"), ember("Two")), ([0.1; 3], [0.7; 3]), "one click from then on");
 
         // Deleted by an agent a moment ago: a click says so, and then the other one of that name is left.
         let info = crate::library::find_asset(&root, "One/General/Ember").unwrap();
         crate::library::delete_asset(&root, &info).unwrap();
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
+        press(&mut scene, &mut state, false, "Update “Ember” in library").unwrap();
         assert_eq!(state.last_error.take().as_deref(), Some("This asset is no longer in the library"));
-        let tied = scene.library_asset.clone();
         press(&mut scene, &mut state, false, "Update in library").unwrap();
         assert!(press(&mut scene, &mut state, false, "Game › Props").is_none(), "the deleted one is not offered");
-        assert_eq!((scene.library_asset.clone(), ember("Two")), (tied.clone(), [0.7; 3]), "not before the answer");
+        assert_eq!(ember("Two"), [0.7; 3], "not before the answer");
         // By its details, because the Library tab shows "Game" too.
         press(&mut scene, &mut state, false, "1 part · saved").unwrap();
         assert_eq!((state.last_error.take(), ember("Two")), (None, [0.1; 3]));
-        assert_ne!(scene.library_asset, tied);
-        scene.objects[0].color = [0.2; 3];
-        press(&mut scene, &mut state, false, "Update in library").unwrap();
-        assert_eq!(ember("Two"), [0.2; 3], "one click from then on");
         let info = crate::library::find_asset(&root, "Two/General/Ember").unwrap();
         crate::library::delete_asset(&root, &info).unwrap();
         state.library.scanned = None;
         assert!(press(&mut scene, &mut state, false, "Update").is_none(), "no asset of that name is left");
 
-        // A saved project has the name of an asset. The list asks about the project, also with a copy of
-        // something else selected, and saves it once more with the answer.
+        // A saved project has the name of an asset. The list under Save asks about the project, also with a
+        // copy of something else selected, and saves it once more with the answer.
         let (_, lamp) = crate::library::open_asset(&root, "Lamp").unwrap();
-        scene.library_asset = None;
-        scene.project_name = "Bar stool".into();
         scene.selected_object = crate::library::insert_asset(&mut scene, &lamp, Vec3::X, 0.0, 1.0).first().copied();
-        for (answer, asset) in [("Add as a new asset", "new"), ("1 part · saved", "General/General/Bar stool")] {
+        let ask = |state: &mut UiState| {
             let request = crate::ipc::IpcRequest { tool: "save_project".into(), args: serde_json::json!({}) };
-            let response = crate::ipc::IpcResponse::success("Saved", serde_json::json!({ "library": { "status": "which asset" } }));
-            after_action(&mut state, &request, &response, &mut OrbitCamera::default(), None);
+            let library = serde_json::json!({ "status": "which asset", "candidates": ["General/General/Bar stool"] });
+            let response = crate::ipc::IpcResponse::success("Saved", serde_json::json!({ "library": library }));
+            after_action(state, &request, &response, &mut OrbitCamera::default(), None);
+        };
+        for (answer, asset) in [("Add as a new asset", "new"), ("1 part · saved", "General/General/Bar stool")] {
+            ask(&mut state);
+            // The first frame of a list only measures it.
+            press(&mut scene, &mut state, false, "Nothing");
             press(&mut scene, &mut state, false, "The project is saved").unwrap();
-            assert!(state.actions.is_empty() && state.library.asking);
+            assert!(state.actions.is_empty() && state.library.asking.is_some());
             press(&mut scene, &mut state, false, answer).unwrap();
             let request = state.actions.pop().unwrap();
             assert_eq!((request.tool.as_str(), &request.args["library_asset"]), ("save_project", &asset.into()));
-            assert!(press(&mut scene, &mut state, false, answer).is_none() && !state.library.asking, "it is answered");
+            assert!(press(&mut scene, &mut state, false, answer).is_none() && state.library.asking.is_none(), "it is answered");
         }
+        // An agent opens another project before the answer, which would be about that one.
+        ask(&mut state);
+        press(&mut scene, &mut state, false, "The project is saved").unwrap();
+        scene.project_generation += 1;
+        assert!(press(&mut scene, &mut state, false, "Add as a new asset").is_none() && state.actions.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

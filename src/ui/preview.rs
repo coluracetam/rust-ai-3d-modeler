@@ -384,12 +384,12 @@ fn ui_preview_library_update() {
     s.agent("library_insert_asset", json!({"asset": "Oak table", "position": [0.6, 0, 0.3], "rotation_y_deg": 30}));
     s.agent("set_material", json!({"group": "Oak table", "color": [0.25, 0.45, 0.55]}));
     s.settle();
-    s.point_at("Update in library");
+    s.point_at("Update “Oak table” in library");
     for _ in 0..4 {
         s.frame(Vec::new());
     }
     s.save(&dir.join("update-2-button.png"));
-    s.click("Update in library");
+    s.click("Update “Oak table” in library");
     s.save(&dir.join("update-3-updated.png"));
     assert_eq!(s.state.last_error, None);
     assert!(stored().iter().all(|o| o.color == [0.25, 0.45, 0.55] && o.transform.rotation_deg.y.abs() < 0.01));
@@ -398,28 +398,30 @@ fn ui_preview_library_update() {
     s.scene.clear_all_selections();
     s.scene.selected_object = None;
     s.settle();
-    s.save(&dir.join("update-4-two-copies.png"));
+    assert!(!s.texts().iter().any(|(t, _)| t.contains("Update “") || t.contains("Update in library")), "nothing is selected");
+    s.save(&dir.join("update-4-nothing-selected.png"));
 
-    // The whole model, under a long name, saved with the form and changed after that.
+    // Saved as a whole, the tables in it are still copies of the table.
     s.click("Save model to library");
     s.state.library.asset_name = "Reading corner with a bookcase and two blue tables".into();
     s.settle();
     s.click("Save to library");
-    s.agent("delete_object", json!({"name": "Lamp"}));
-    let saved = || crate::library::find_asset(&root, "Reading corner with a bookcase and two blue tables").unwrap();
-    // A table in it is still a copy of the table, so with one selected the button is about that.
-    s.scene.selected_object = s.scene.objects.iter().position(|o| o.name == "Oak table/Top");
+    let top = |s: &Studio| s.scene.objects.iter().position(|o| o.name == "Oak table/Top");
+    s.scene.selected_object = top(&s);
+    s.agent("set_material", json!({"group": "Oak table", "color": [0.5, 0.3, 0.2]}));
     s.settle();
-    s.click("Update in library");
-    assert_eq!(saved().parts, s.scene.objects.len() + 1);
-    s.scene.clear_all_selections();
-    s.scene.selected_object = None;
-    s.settle();
-    s.save(&dir.join("update-5-whole-model.png"));
-    s.click("Update in library");
-    s.save(&dir.join("update-6-saved.png"));
+    s.click("Update “Oak table” in library");
+    s.save(&dir.join("update-5-in-a-saved-room.png"));
     assert_eq!(s.state.last_error, None);
-    assert_eq!((saved().parts, stored().len()), (s.scene.objects.len(), 5));
+    assert!(stored().len() == 5 && stored().iter().all(|o| o.color == [0.5, 0.3, 0.2]));
+
+    // A long name is cut.
+    let room = crate::library::find_asset(&root, "Reading corner with a bookcase and two blue tables").unwrap();
+    let mut long = Studio::new(crate::scene::Scene::empty(), 1440.0, 900.0, 1.0);
+    long.agent("library_insert_asset", json!({"asset": room.reference()}));
+    long.settle();
+    long.point_at("Update “Reading corner with a bo…” in library");
+    long.save(&dir.join("update-6-long-name.png"));
 
     // Only the icon fits in the smallest window.
     let mut small = Studio::new(s.scene.clone(), 1100.0, 700.0, 1.0);
@@ -431,7 +433,7 @@ fn ui_preview_library_update() {
     }
     small.save(&dir.join("update-7-small-window.png"));
 
-    // A project from before there were ties, with the name of two assets in different folders.
+    // A copy from before there were ties, with the name of two assets in different folders.
     let mut old = Studio::new(reading_corner(), 1440.0, 900.0, 1.0);
     for collection in ["Ember Rails/Train/On board", "Ember Rails"] {
         old.agent("library_save_asset", json!({"name": "Reading nook", "all": true, "collection": collection}));
@@ -440,7 +442,11 @@ fn ui_preview_library_update() {
         old.agent("add_primitive", json!({"shape": "cylinder", "name": "Vase", "scale": [0.1, 0.2, 0.1], "position": [0.6, 0.95, 0.1]}));
     }
     old.state.library.saved.clear();
-    old.scene.project_name = "Reading nook".into();
+    for object in &mut old.scene.objects {
+        object.name = format!("Reading nook/{}", object.name);
+        object.library = None;
+    }
+    old.scene.library_asset = None;
     old.settle();
     frame_all(&old.scene, &mut old.camera);
     old.click("Update in library");
@@ -448,7 +454,7 @@ fn ui_preview_library_update() {
     old.click("Ember Rails › Train › On board");
     old.save(&dir.join("update-9-answered.png"));
     assert_eq!(old.state.last_error, None);
-    let tied = old.scene.library_asset.clone();
+    let tied = old.scene.objects[0].library.clone();
     assert!(tied.is_some());
 
     // The chosen one is deleted: the button stays and offers the other one.
@@ -462,9 +468,9 @@ fn ui_preview_library_update() {
     old.settle();
     old.click("Update in library");
     old.save(&dir.join("update-10-asset-deleted.png"));
-    old.click("Reading nook");
+    old.click("Ember Rails");
     assert_eq!(old.state.last_error, None);
-    assert_ne!(old.scene.library_asset, tied);
+    assert_ne!(old.scene.objects[0].library, tied);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -570,7 +576,7 @@ fn ui_preview_saved_project() {
     assert_eq!((s.state.last_error.take(), find("Oak stool").parts, find("Oak stool 2").parts), (None, 1, 2));
     s.click_first(&save);
     s.save(&dir.join("project-12-answered.png"));
-    assert!(!s.state.library.asking && s.scene.library_asset == Some(find("Oak stool 2").id));
+    assert!(s.state.library.asking.is_none() && s.scene.library_asset == Some(find("Oak stool 2").id));
     let file = crate::project::load(std::path::Path::new(s.scene.project_path.as_deref().unwrap())).unwrap();
     assert_eq!(file.scene.library_asset, s.scene.library_asset, "the file knows the answer");
 
