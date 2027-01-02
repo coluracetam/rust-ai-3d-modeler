@@ -173,6 +173,9 @@ pub struct AssetLink {
     /// The part's rotation in the asset, which tells how far the copy has been turned since.
     #[serde(default)]
     pub rotation_deg: Vec3,
+    /// The part's scale in the asset, which tells how far the copy has been scaled since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scale: Option<Vec3>,
 }
 
 impl AssetLink {

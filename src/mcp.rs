@@ -803,6 +803,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "library_sync_copies",
+            "description": "Reload linked copies of library assets in the scene from the latest version in the library, keeping each copy's position, rotation, scale, group name and matching part IDs. Without 'asset' or 'all', reloads the selected copy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "asset": { "type": "string", "description": "Reload only copies of this asset: 'Section/Subsection/Name', unique name, or asset id." },
+                    "all": { "type": "boolean", "description": "Reload every linked copy of every library asset in the scene." }
+                }
+            }
+        },
+        {
             "name": "library_export",
             "description": "Export library assets as .glb files for Godot or Blender into 'directory', one file per asset. A collection is written with its own folders, anything else under section/subsection folders. For Godot, point it inside the project (e.g. <project>/assets/library): files use snake_case names, parts are merged by material, and the response lists each res:// path; Godot re-imports a file when it is exported again. Without 'asset', every asset (or the given collection / section / subsection) is exported.",
             "inputSchema": {
