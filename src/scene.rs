@@ -156,6 +156,44 @@ fn default_sharp_angle() -> f32 {
     crate::mesh::DEFAULT_SHARP_ANGLE
 }
 
+/// How a material handles transparency in the viewport and in `.glb` exports.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
+impl AlphaMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "opaque" => Ok(AlphaMode::Opaque),
+            "mask" | "cutout" => Ok(AlphaMode::Mask),
+            "blend" | "transparent" => Ok(AlphaMode::Blend),
+            other => Err(format!(
+                "Unknown alpha_mode '{other}'. Use opaque, mask or blend."
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlphaMode::Opaque => "opaque",
+            AlphaMode::Mask => "mask",
+            AlphaMode::Blend => "blend",
+        }
+    }
+}
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
 fn default_texture_scale() -> f32 {
     2.5
 }
@@ -208,6 +246,14 @@ pub struct SceneObject {
     pub emission_color: [f32; 3],
     #[serde(default)]
     pub emission_strength: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub double_sided: bool,
     /// Images projected onto the part (titles, labels, signs), lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<crate::texture::TextureLayer>,
@@ -301,6 +347,10 @@ impl SceneObject {
             texture_scale: 2.5,
             emission_color: color,
             emission_strength: 0.0,
+            opacity: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
             textures: Vec::new(),
             library: None,
             recipe: None,
@@ -333,6 +383,10 @@ impl SceneObject {
             texture_scale: 2.5,
             emission_color: color,
             emission_strength: 0.0,
+            opacity: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
             textures: Vec::new(),
             library: None,
             recipe: None,
@@ -343,6 +397,10 @@ impl SceneObject {
             instance_of: None,
             seen: Default::default(),
         }
+    }
+
+    pub fn is_transparent(&self) -> bool {
+        self.alpha_mode == AlphaMode::Blend || (self.alpha_mode != AlphaMode::Mask && self.opacity < 0.999)
     }
 
     /// How to shade the part: the angle beyond which its edges are sharp, or None for flat faces.
@@ -908,6 +966,9 @@ impl Scene {
                 }
                 for layer in &o.textures {
                     layer.validate()?;
+                }
+                if !o.opacity.is_finite() || !o.alpha_cutoff.is_finite() {
+                    return Err(format!("Invalid transparency value on '{}'", o.name));
                 }
                 if !o.transform.rotation_deg.is_finite()
                     || !o.transform.translation.is_finite()

@@ -329,6 +329,10 @@ struct MaterialKey {
     roughness: i32,
     metallic: i32,
     emission: [i32; 3],
+    opacity: i32,
+    alpha_mode: crate::scene::AlphaMode,
+    alpha_cutoff: i32,
+    double_sided: bool,
     /// `None` = the colour comes from the vertices or the baked texture.
     color: Option<[i32; 3]>,
     /// The base colour is the baked atlas.
@@ -345,10 +349,24 @@ impl MaterialKey {
     fn of(obj: &SceneObject, color: Option<[f32; 3]>, step: f32) -> Self {
         let strength = obj.emission_strength.max(0.0);
         let rounded = |v: f32| quantize((v.clamp(0.0, 1.0) / step).round() * step);
+        let alpha_mode = if obj.is_transparent() && obj.alpha_mode == crate::scene::AlphaMode::Opaque {
+            crate::scene::AlphaMode::Blend
+        } else {
+            obj.alpha_mode
+        };
+        let opacity = if alpha_mode == crate::scene::AlphaMode::Opaque {
+            1000
+        } else {
+            quantize(obj.opacity.clamp(0.0, 1.0))
+        };
         Self {
             roughness: rounded(obj.roughness),
             metallic: rounded(obj.metallic),
             emission: obj.emission_color.map(|c| quantize(c.max(0.0) * strength)),
+            opacity,
+            alpha_mode,
+            alpha_cutoff: quantize(obj.alpha_cutoff.clamp(0.0, 1.0)),
+            double_sided: obj.double_sided,
             color: color.map(|c| c.map(quantize)),
             textured: false,
         }
@@ -431,11 +449,24 @@ impl Writer {
         let mut material = json!({
             "name": format!("Material {}", self.materials.len() + 1),
             "pbrMetallicRoughness": {
-                "baseColorFactor": [color[0], color[1], color[2], 1.0],
+                "baseColorFactor": [color[0], color[1], color[2], unq(key.opacity)],
                 "metallicFactor": unq(key.metallic),
                 "roughnessFactor": unq(key.roughness),
             },
         });
+        match key.alpha_mode {
+            crate::scene::AlphaMode::Opaque => {}
+            crate::scene::AlphaMode::Mask => {
+                material["alphaMode"] = json!("MASK");
+                material["alphaCutoff"] = json!(unq(key.alpha_cutoff));
+            }
+            crate::scene::AlphaMode::Blend => {
+                material["alphaMode"] = json!("BLEND");
+            }
+        }
+        if key.double_sided {
+            material["doubleSided"] = json!(true);
+        }
         if key.textured {
             material["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
         }
@@ -1405,5 +1436,57 @@ mod tests {
             .find(|n| n["name"].as_str() == Some("Wing-convcolonly"))
             .expect("Wing-convcolonly node");
         assert!(col_node.get("scale").is_none(), "mirrored collision box should be baked without negative scale: {col_node}");
+    }
+
+    #[test]
+    fn glb_round_trips_transparency_alpha_modes_and_double_sided() {
+        let mut glass = SceneObject::new_mesh(1, "Glass", Mesh::cube(1.0), [0.4, 0.7, 0.9]);
+        glass.opacity = 0.35;
+        glass.alpha_mode = crate::scene::AlphaMode::Blend;
+        glass.double_sided = true;
+
+        let mut leaf = SceneObject::new_mesh(2, "Leaf", Mesh::cube(1.0), [0.2, 0.8, 0.2]);
+        leaf.opacity = 0.8;
+        leaf.alpha_mode = crate::scene::AlphaMode::Mask;
+        leaf.alpha_cutoff = 0.4;
+        leaf.double_sided = true;
+
+        let solid = SceneObject::new_mesh(3, "Stone", Mesh::cube(1.0), [0.5, 0.5, 0.5]);
+
+        let (glb, _) = build_glb(&[&glass, &leaf, &solid], &GltfOptions::default()).unwrap();
+        let doc = document(&glb);
+        let mats = doc["materials"].as_array().unwrap();
+        assert_eq!(mats.len(), 3);
+
+        assert_eq!(mats[0]["alphaMode"], "BLEND");
+        assert!((mats[0]["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64().unwrap() - 0.35).abs() < 0.01);
+        assert_eq!(mats[0]["doubleSided"], true);
+
+        assert_eq!(mats[1]["alphaMode"], "MASK");
+        assert!((mats[1]["alphaCutoff"].as_f64().unwrap() - 0.4).abs() < 0.01);
+        assert_eq!(mats[1]["doubleSided"], true);
+
+        assert!(mats[2].get("alphaMode").is_none());
+        assert!(mats[2].get("doubleSided").is_none());
+
+        let path = std::env::temp_dir().join(format!("rust_modeler_alpha_rt_{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let imported = crate::io::import_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let by_name = |name: &str| imported.parts.iter().find(|p| p.name == name).unwrap();
+        let ig = by_name("Glass");
+        assert_eq!(ig.alpha_mode, crate::scene::AlphaMode::Blend);
+        assert!((ig.opacity - 0.35).abs() < 0.01);
+        assert!(ig.double_sided);
+
+        let il = by_name("Leaf");
+        assert_eq!(il.alpha_mode, crate::scene::AlphaMode::Mask);
+        assert!((il.alpha_cutoff - 0.4).abs() < 0.01);
+        assert!(il.double_sided);
+
+        let is = by_name("Stone");
+        assert_eq!(is.alpha_mode, crate::scene::AlphaMode::Opaque);
+        assert!((is.opacity - 1.0).abs() < 0.01);
+        assert!(!is.double_sided);
     }
 }

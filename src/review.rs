@@ -93,6 +93,11 @@ pub fn object_hash(object: &SceneObject) -> u64 {
         &mut h,
         [object.roughness, object.metallic, object.texture_scale, object.emission_strength],
     );
+    if object.opacity < 0.999 || object.alpha_mode != crate::scene::AlphaMode::Opaque || object.double_sided {
+        hash_floats(&mut h, [object.opacity, object.alpha_cutoff]);
+        object.alpha_mode.hash(&mut h);
+        object.double_sided.hash(&mut h);
+    }
     object.flat_shading.hash(&mut h);
     hash_floats(&mut h, [object.sharp_angle]);
     for layer in &object.textures {

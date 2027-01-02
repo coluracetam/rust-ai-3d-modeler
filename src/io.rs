@@ -226,6 +226,10 @@ struct Finish {
     metallic: Option<f32>,
     /// Emission colour (up to 1) and strength.
     glow: Option<([f32; 3], f32)>,
+    opacity: Option<f32>,
+    alpha_mode: crate::scene::AlphaMode,
+    alpha_cutoff: Option<f32>,
+    double_sided: bool,
 }
 
 #[derive(Clone, Default)]
@@ -375,6 +379,10 @@ impl Draft {
             if let Some((color, strength)) = finish.glow {
                 (part.emission_color, part.emission_strength) = (color, strength);
             }
+            part.opacity = finish.opacity.unwrap_or(part.opacity);
+            part.alpha_mode = finish.alpha_mode;
+            part.alpha_cutoff = finish.alpha_cutoff.unwrap_or(part.alpha_cutoff);
+            part.double_sided = finish.double_sided;
             part.flat_shading = flat && {
                 // Only when it shows: a box looks the same either way.
                 let faces = part.mesh.faces.iter().enumerate();
@@ -820,6 +828,14 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 wrap_t: sampler.and_then(|s| s["wrapT"].as_u64()).unwrap_or(10497),
             })
         }).flatten();
+        let alpha = number(&pbr["baseColorFactor"][3], 1.0);
+        let alpha_mode = match m["alphaMode"].as_str() {
+            Some("MASK") => crate::scene::AlphaMode::Mask,
+            Some("BLEND") => crate::scene::AlphaMode::Blend,
+            _ => crate::scene::AlphaMode::Opaque,
+        };
+        let alpha_cutoff = m["alphaCutoff"].as_f64().map(|v| (v as f32).clamp(0.0, 1.0));
+        let double_sided = m["doubleSided"].as_bool().unwrap_or(false);
         Material {
             name: m["name"].as_str().unwrap_or("").into(),
             color: Some([0, 1, 2].map(|i| number(&pbr["baseColorFactor"][i], 1.0))),
@@ -827,6 +843,10 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 roughness: read.then(|| number(&pbr["roughnessFactor"], 1.0)),
                 metallic: read.then(|| number(&pbr["metallicFactor"], 1.0)),
                 glow: glow(light.map(|c| c * strength as f32)).filter(|(_, s)| s.is_finite()),
+                opacity: (alpha < 0.999 || alpha_mode != crate::scene::AlphaMode::Opaque).then_some(alpha),
+                alpha_mode,
+                alpha_cutoff,
+                double_sided,
             },
             image: has_base_tex && base_texture.is_none(),
             base_texture,

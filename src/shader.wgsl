@@ -13,6 +13,7 @@ struct ObjectUniforms {
     tex_params: vec4<f32>,
     // xyz = emission_color, w = emission_strength
     emission: vec4<f32>,
+    // x = opacity, y = glow, z = alpha_cutoff (>0 enables mask discard), w = double_sided (>0.5 flips backface normal)
     inspection: vec4<f32>,
     // x = number of image layers
     layer_info: vec4<f32>,
@@ -233,7 +234,7 @@ fn evaluate_procedural_pattern(
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     if (dot(global.clip_plane.xyz, in.world_pos) + global.clip_plane.w < 0.0) { discard; }
     let mode = i32(round(object.params.z));
     if (mode == 3) {
@@ -245,7 +246,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color, 1.0);
     }
 
-    let N = normalize(in.world_normal);
+    let raw_n = normalize(in.world_normal);
+    let N = select(raw_n, -raw_n, !front_facing && object.inspection.w > 0.5);
     let local_n = normalize(in.local_normal);
     let V = normalize(global.camera_pos.xyz - in.world_pos);
     let pattern_id = i32(round(object.params.w));
@@ -260,6 +262,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Image layers, lowest first. Must match TextureLayer::sample in texture.rs.
     let layer_count = i32(object.layer_info.x);
     let texel_size = vec2<f32>(1.0) / vec2<f32>(textureDimensions(layer_atlas));
+    var max_layer_alpha = 0.0;
     for (var i = 0; i < layer_count; i = i + 1) {
         let layer = object.layers[i];
         let offset = in.local_pos - layer.origin.xyz;
@@ -272,8 +275,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let sample_offset = uv * (layer.rect.zw + texel_size) - 0.5 * texel_size;
             let sample_uv = layer.rect.xy + clamp(sample_offset, vec2<f32>(0.0), layer.rect.zw);
             let texel = textureSampleLevel(layer_atlas, layer_sampler, sample_uv, 0.0);
-            surface_color = mix(surface_color, texel.rgb, texel.a * layer.origin.w);
+            let la = texel.a * layer.origin.w;
+            max_layer_alpha = max(max_layer_alpha, la);
+            surface_color = mix(surface_color, texel.rgb, la);
         }
+    }
+    if (object.inspection.z > 0.0) {
+        let mask_alpha = select(object.inspection.x, object.inspection.x * max_layer_alpha, layer_count > 0);
+        if (mask_alpha < object.inspection.z) { discard; }
     }
     let emissive = object.emission.xyz * object.emission.w;
 

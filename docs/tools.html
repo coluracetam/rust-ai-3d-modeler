@@ -924,11 +924,14 @@
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
+<tr><td><code>alpha_cutoff</code></td><td>number</td><td>Cutout threshold in 0.0..1.0 when alpha_mode is 'mask' (default 0.5).</td></tr>
+<tr><td><code>alpha_mode</code></td><td><code>opaque</code>, <code>mask</code>, <code>blend</code></td><td>How transparency is handled: opaque (solid), mask (cutout at alpha_cutoff), or blend (semi-transparent glass/water).</td></tr>
 <tr><td><code>ao_strength</code></td><td>number</td><td>Ambient occlusion darkening strength in 0.0..1.0 (default 0.55).</td></tr>
 <tr><td><code>bake_ao</code></td><td>true or false</td><td>Bake 3D mesh concavity Ambient Occlusion and convex ridge edge wear into vertex colors. Edge wear needs points inside the faces: subdivide a plain box first.</td></tr>
 <tr><td><code>bottom_color</code></td><td>3 numbers</td><td>Final RGB color at the bottom of a vertical gradient. Leave it out to keep the part's own color there.</td></tr>
 <tr><td><code>color</code></td><td>3 numbers</td><td>Primary RGB color [r, g, b] in 0.0..1.0.</td></tr>
 <tr><td><code>crevice_color</code></td><td>3 numbers</td><td>RGB tint in deep crevices/concavities, multiplied by the part's color (default [0.16, 0.16, 0.20]).</td></tr>
+<tr><td><code>double_sided</code></td><td>true or false</td><td>Shade and export both sides of thin surfaces such as glass panes, cloth or foliage (default false).</td></tr>
 <tr><td><code>emission_color</code></td><td>3 numbers</td><td>Emissive glow RGB color [r, g, b] in 0.0..1.0.</td></tr>
 <tr><td><code>emission_strength</code></td><td>number</td><td>Emissive glow intensity in 0.0..5.0 (0 = no glow).</td></tr>
 <tr><td><code>flat_shading</code></td><td>true or false</td><td>True for faceted low-poly shading, false for smooth normals with sharp edges (see sharp_angle_deg).</td></tr>
@@ -938,6 +941,7 @@
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 <tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>Change these parts, by id.</td></tr>
+<tr><td><code>opacity</code></td><td>number</td><td>Material opacity in 0.0..1.0 (default 1.0). Values below 1 automatically switch opaque parts to blend mode unless alpha_mode is set.</td></tr>
 <tr><td><code>pattern</code></td><td><code>none</code>, <code>checker</code>, <code>bricks</code>, <code>stone_blocks</code>, <code>wood_grain</code>, <code>marble</code>, <code>hex_grid</code>, <code>rune_circuit</code></td><td>Tri-planar 3D procedural texture shader pattern.</td></tr>
 <tr><td><code>reset_vertex_colors</code></td><td>true or false</td><td>Reset per-vertex colors to pure white before baking/painting.</td></tr>
 <tr><td><code>roughness</code></td><td>number</td><td>Surface roughness in 0.05..1.0.</td></tr>
