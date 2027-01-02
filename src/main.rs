@@ -1,45 +1,72 @@
 #![recursion_limit = "512"]
 
+mod agent_activity;
 mod agent_tools;
 mod autosave;
 mod bake;
 mod box_select;
+mod bvh;
 pub mod codec;
+#[cfg(test)]
+mod copy_tests;
 pub mod camera;
+pub mod curves;
+mod floating;
+mod generators;
 pub mod gizmo;
+mod groups;
 pub mod gltf;
+#[cfg(test)]
+mod guide;
 pub mod history;
 pub mod io;
 pub mod ipc;
+mod ipc_transport;
 pub mod library;
+pub mod library_feedback;
+mod listen;
+mod live_merge;
+mod logo;
 pub mod mcp;
+mod mcp_content;
 pub mod mesh;
 pub mod modeling;
 mod modeling_ops;
 mod navigation;
+mod parametric;
+mod pieces;
 pub mod project;
 pub mod renderer;
 pub mod review;
 #[cfg(test)]
 mod review_tests;
+#[cfg(test)]
+mod comment_loop_tests;
+#[cfg(test)]
+mod stretched_tests;
 pub mod scene;
+mod script;
 pub mod sdf;
+mod solids;
 pub mod texture;
+mod tool_check;
+#[cfg(test)]
+mod coat_tests;
 pub mod ui;
+mod tool_effect;
 mod viewport_input;
 pub mod voxel;
 
 use crate::camera::OrbitCamera;
 use crate::gizmo::GizmoState;
 use crate::history::UndoHistory;
-use crate::ipc::{IPC_SOCKET_PATH, IpcRequest, IpcResponse, execute_ipc_command};
+use crate::ipc::{IpcRequest, IpcResponse, execute_ipc_command};
 use crate::mesh::EditElementMode;
 use crate::renderer::{Renderer3D, ViewportShading};
 use crate::scene::Scene;
 use crate::ui::{SmartSelectMode, UiState, draw_ui, update_pending_anchor_from_selection};
 use glam::{Vec2, Vec3};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::io::IsTerminal;
 use std::sync::{Arc, mpsc};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -67,17 +94,36 @@ struct GpuContext {
     renderer_3d: Renderer3D,
 }
 
+/// Everything a command can change: copied for the worker, and kept to see what it changed.
+#[derive(Clone)]
+struct Workspace {
+    scene: Scene,
+    camera: OrbitCamera,
+    shading: ViewportShading,
+    wireframe: bool,
+    grid: bool,
+}
+
 struct BackgroundResult {
     response: IpcResponse,
-    scene: Scene,
+    after: Workspace,
     history: UndoHistory,
+    library_opened: bool,
+    /// What the command saved to the library.
+    library_saved: Vec<ui::SavedAsset>,
+    /// Knows which comments the command gave to the agent.
+    agent: agent_activity::AgentActivity,
+    cleared_request_changes: bool,
+    speaks: bool,
+    works_on_scene: bool,
 }
 struct BackgroundOperation {
     receiver: mpsc::Receiver<BackgroundResult>,
     reply: mpsc::Sender<IpcResponse>,
     tool: String,
-    started: std::time::Instant,
-    selected_id: Option<u64>,
+    before: Workspace,
+    /// Set when an agent asked for this, not the user.
+    call: Option<agent_activity::Call>,
 }
 
 impl BackgroundOperation {
@@ -90,48 +136,78 @@ impl BackgroundOperation {
         gpu: Option<&GpuContext>,
     ) -> Self {
         let IpcEvent { request, reply_tx } = event;
-        let selected_id = scene.active_object().map(|o| o.id);
-        let (mut scene, mut camera, mut history) = (scene.clone(), camera.clone(), history.clone());
+        let before = Workspace {
+            scene: scene.clone(),
+            camera: camera.clone(),
+            shading: gpu.map_or(ViewportShading::StudioLit, |g| g.renderer_3d.shading),
+            wireframe: gpu.is_some_and(|g| g.renderer_3d.show_wireframe_overlay),
+            grid: gpu.is_none_or(|g| g.renderer_3d.show_grid),
+        };
+        let mut after = before.clone();
+        let mut history = history.clone();
         let mut state = ui_state.clone();
-        let mut shading = gpu.map_or(ViewportShading::StudioLit, |g| g.renderer_3d.shading);
-        let mut wire = gpu.is_some_and(|g| g.renderer_3d.show_wireframe_overlay);
-        let mut grid = gpu.is_none_or(|g| g.renderer_3d.show_grid);
+        state.library.saved.clear();
         let (tx, receiver) = mpsc::channel();
         let started = std::time::Instant::now();
         let tool = request.tool.clone();
         ui_state.busy_operation = Some(ui::BusyOperation {
             name: tool.replace('_', " "),
             started,
-            can_cancel: !ipc::is_export(&tool),
+            can_cancel: !ipc::writes_external_files(&tool),
         });
+        let before_library_open = state.library.open;
+        let before_request_changes = state.request_changes_for;
+        let subcommands: Vec<(String, serde_json::Value)> = if request.tool == "batch" {
+            request.args["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["tool"].as_str().unwrap_or("").to_string(), c["args"].clone()))
+                .collect()
+        } else {
+            vec![(request.tool.clone(), request.args.clone())]
+        };
+        let speaks = subcommands.iter().any(|(t, a)| {
+            t == "finish_revision" || (t == "update_comment" && a["reply"].is_string())
+        });
+        let works_on_scene = ipc::works_on_scene(&request);
         std::thread::spawn(move || {
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute_ipc_command(
                     &request,
-                    &mut scene,
-                    &mut camera,
+                    &mut after.scene,
+                    &mut after.camera,
                     &mut history,
                     &mut state,
-                    &mut shading,
-                    &mut wire,
-                    &mut grid,
+                    &mut after.shading,
+                    &mut after.wireframe,
+                    &mut after.grid,
                 )
             }))
             .unwrap_or_else(|_| {
                 IpcResponse::error("Background operation failed; live geometry preserved")
             });
+            let library_opened = !before_library_open && state.library.open;
+            let cleared_request_changes =
+                before_request_changes.is_some() && state.request_changes_for.is_none();
             let _ = tx.send(BackgroundResult {
                 response,
-                scene,
+                after,
                 history,
+                library_opened,
+                library_saved: state.library.saved,
+                agent: state.agent,
+                cleared_request_changes,
+                speaks,
+                works_on_scene,
             });
         });
         Self {
             receiver,
             reply: reply_tx,
             tool,
-            started,
-            selected_id,
+            before,
+            call: None,
         }
     }
 }
@@ -164,15 +240,47 @@ pub struct ModelerApp {
     /// Raw mouse-look motion gathered since the last frame while flying.
     fly_look_delta: Vec2,
     saver: autosave::SceneSaver,
+    /// When egui asked for its next frame (animations, spinners, messages that time out).
+    repaint_at: Option<std::time::Instant>,
+    /// Frames still to draw after input or a command, see `FOLLOW_UP_FRAMES`.
+    follow_ups: u8,
+    /// What the title bar shows now.
+    title: String,
+    /// Removes the live IPC endpoint when this editor closes.
+    ipc_cleanup: Option<ipc_transport::Cleanup>,
 }
+
+/// Frames drawn after the one that handles an input or a command. The interface is laid out from
+/// the state it finds, so what a frame changes late (an action, a new label) shows in the next.
+const FOLLOW_UP_FRAMES: u8 = 2;
 
 impl Default for ModelerApp {
     fn default() -> Self {
-        Self::with_scene(mcp::load_fallback_scene().unwrap_or_default())
+        library::seed_examples(&library::root());
+        let (scene, notice) = mcp::load_last_scene();
+        Self::launched_with(scene.unwrap_or_else(Scene::empty), notice)
     }
 }
 
 impl ModelerApp {
+    /// The app as it opens: in the asset library, or on the scene when there is something to say about it,
+    /// because the library covers the toast and the status bar.
+    fn launched_with(scene: Scene, notice: Option<String>) -> Self {
+        let mut app = Self::with_scene(scene);
+        app.ui_state.library.open = notice.is_none();
+        app.ui_state.library.on_launch = notice.is_none();
+        if let Some(notice) = notice {
+            app.ui_state.toast = Some(ui::Toast {
+                text: "Your last scene could not be read and was set aside. The status bar names its file.".into(),
+                shown: std::time::Instant::now(),
+                undo_id: None,
+                deleted: None,
+            });
+            app.ui_state.status_message = notice;
+        }
+        app
+    }
+
     fn with_scene(initial_scene: Scene) -> Self {
         let mut initial_camera = initial_scene.last_camera.clone().unwrap_or_default();
         if initial_scene.last_camera.is_none() {
@@ -199,18 +307,29 @@ impl ModelerApp {
             fly_speed_set: false,
             pointer_dirty: false,
             fly_look_delta: Vec2::ZERO,
-            saver: autosave::SceneSaver::default(),
+            saver: autosave::SceneSaver::new(mcp::persist_scene_locked),
+            repaint_at: None,
+            follow_ups: 0,
+            title: String::new(),
+            ipc_cleanup: None,
         }
     }
 }
 
 impl ModelerApp {
     fn cancel_operation(&mut self) -> IpcResponse {
-        // An export writes files from the worker. Dropping its reply cannot undo those writes.
-        if self.background.as_ref().is_some_and(|op| ipc::is_export(&op.tool)) {
-            return IpcResponse::error("Wait for the export to finish");
+        // Operations that write external files on disk cannot be undone by dropping their reply.
+        if self
+            .background
+            .as_ref()
+            .is_some_and(|op| ipc::writes_external_files(&op.tool))
+        {
+            return IpcResponse::error("Wait for the file operation to finish");
         }
         if let Some(operation) = self.background.take() {
+            if let Some(call) = operation.call {
+                self.ui_state.agent.end(call, false, "Cancelled");
+            }
             let _ = operation
                 .reply
                 .send(IpcResponse::error("Operation cancelled; result discarded"));
@@ -222,51 +341,72 @@ impl ModelerApp {
         }
     }
 
-    fn poll_operation(&mut self) {
-        let result = self
-            .background
-            .as_ref()
-            .and_then(|op| op.receiver.try_recv().ok());
-        let Some(mut result) = result else {
-            return;
-        };
-        let operation = self.background.take().unwrap();
+    fn agent_answered(&mut self, call: Option<agent_activity::Call>, response: &IpcResponse) {
+        if let Some(call) = call {
+            self.ui_state.agent.end(call, response.ok, &response.message);
+        }
+    }
+
+    fn finish_background_result(&mut self, operation: BackgroundOperation, result: BackgroundResult) {
         self.ui_state.busy_operation = None;
         let scene_changed = result.response.ok && !ipc::is_read_only(&operation.tool);
+        // Comments the user wrote while the command ran. The agent has not seen them, and one it
+        // added itself may have got the same number.
+        let known = &operation.before.scene;
+        let mut written: Vec<u64> =
+            self.scene.every_comment().map(|c| c.id).filter(|&id| known.comment(id).is_none()).collect();
         if scene_changed {
-            // Keep feedback and inspection changes made while geometry was computed.
-            let current_id = self.scene.active_object().map(|o| o.id);
-            let selected_id = if current_id == operation.selected_id {
-                result.scene.active_object().map(|o| o.id)
-            } else {
-                current_id
-            };
-            for object in &mut result.scene.objects {
-                if let Some(current) = self.scene.objects.iter().find(|o| o.id == object.id) {
-                    object.visible = current.visible;
-                    object.locked = current.locked;
+            let (before, after) = (&operation.before, result.after);
+            let switched = live_merge::merge(&mut self.scene, &before.scene, after.scene);
+            if switched {
+                written.clear();
+                ipc::reset_project_ui(&mut self.ui_state);
+            }
+            if switched || after.camera != before.camera {
+                // The window keeps its own proportions.
+                self.camera = OrbitCamera { aspect: self.camera.aspect, ..after.camera };
+            }
+            if let Some(gpu) = &mut self.gpu {
+                let view = &mut gpu.renderer_3d;
+                if after.shading != before.shading {
+                    view.shading = after.shading;
+                }
+                if after.wireframe != before.wireframe {
+                    view.show_wireframe_overlay = after.wireframe;
+                }
+                if after.grid != before.grid {
+                    view.show_grid = after.grid;
                 }
             }
-            self.scene.objects = result.scene.objects;
-            self.scene.next_id = self.scene.next_id.max(result.scene.next_id);
-            self.scene.selected_object =
-                selected_id.and_then(|id| self.scene.objects.iter().position(|o| o.id == id));
             self.history = result.history;
             self.ui_state.hover_preview_faces.clear();
             self.ui_state.hover_preview_obj_id = None;
             self.ui_state.hover_preview_seed_face = None;
             self.ui_state.target_sections = None;
-            ui::update_pending_anchor_from_selection(&mut self.scene);
+            // The middle of the selected faces; without any, the place the user clicked stays.
+            if self.scene.active_object().is_some_and(|o| !o.mesh.selected_faces.is_empty()) {
+                ui::update_pending_anchor_from_selection(&mut self.scene);
+            }
             self.saver.request();
         }
-        self.ui_state.activity.push(format!(
-            "{} · {} · {:.2}s",
-            operation.tool,
-            if result.response.ok { "Done" } else { "Failed" },
-            operation.started.elapsed().as_secs_f32()
-        ));
-        if self.ui_state.activity.len() > 24 {
-            self.ui_state.activity.remove(0);
+        if result.response.ok {
+            self.ui_state.last_error = None;
+            self.ui_state.library.saved.extend(result.library_saved);
+            if result.works_on_scene && operation.call.is_some() {
+                self.ui_state.library.leave_launch();
+            }
+            if result.library_opened {
+                self.ui_state.library.open = true;
+                self.ui_state.library.scanned = None;
+            }
+            self.ui_state.agent.read_in_background(&result.agent, |id| !written.contains(&id));
+            if result.cleared_request_changes {
+                self.ui_state.request_changes_for = None;
+                self.ui_state.request_notes.clear();
+            }
+        }
+        if let Some(call) = operation.call {
+            self.ui_state.agent.end(call, result.response.ok, &result.response.message);
         }
         self.ui_state.status_message = result.response.message.clone();
         if !result.response.ok {
@@ -279,9 +419,42 @@ impl ModelerApp {
             if scene_changed {
                 gpu.renderer_3d.invalidate_cache();
             }
+            if result.response.ok && result.speaks && !gpu.window.has_focus() {
+                gpu.window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
             gpu.window.request_redraw();
         }
         let _ = operation.reply.send(result.response);
+    }
+
+    fn poll_operation(&mut self) {
+        let result = self
+            .background
+            .as_ref()
+            .and_then(|op| op.receiver.try_recv().ok());
+        let Some(result) = result else {
+            return;
+        };
+        let operation = self.background.take().unwrap();
+        self.finish_background_result(operation, result);
+    }
+
+    /// Wait for any in-flight non-cancellable file operation and flush autosaves *before*
+    /// releasing the IPC socket, so headless MCP fallbacks never read stale or half-written state.
+    fn prepare_shutdown(&mut self) {
+        let wait_bg = self
+            .ui_state
+            .busy_operation
+            .as_ref()
+            .is_some_and(|b| !b.can_cancel);
+        if wait_bg && let Some(operation) = self.background.take() {
+            if let Ok(result) = operation.receiver.recv() {
+                self.finish_background_result(operation, result);
+            }
+        }
+        self.flush_saves();
+        self.ipc_cleanup = None;
     }
 
     fn viewport_size(&self) -> Vec2 {
@@ -308,6 +481,26 @@ impl ModelerApp {
             self.cursor_pos - Vec2::new(rect.left() * scale, rect.top() * scale)
         } else {
             self.cursor_pos
+        }
+    }
+
+    /// Brings parts with a recipe up to date after an edit in the window, once the mouse is let go.
+    fn refresh_parts(&mut self) {
+        let pressed = self.gpu.as_ref().is_some_and(|gpu| gpu.egui_ctx.input(|i| i.pointer.any_down()));
+        if pressed || self.gizmo.dragging || self.background.is_some() {
+            return;
+        }
+        let shapes = |scene: &Scene| scene.objects.iter().map(|o| o.mesh.geometry_stamp()).collect::<Vec<_>>();
+        let before = shapes(&self.scene);
+        let notes = parametric::refresh(&mut self.scene);
+        if let Some(note) = notes.last() {
+            self.ui_state.status_message = note.clone();
+        }
+        if !notes.is_empty() || shapes(&self.scene) != before {
+            self.ui_state.scene_dirty_for_disk = true;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
         }
     }
 
@@ -361,8 +554,6 @@ impl ModelerApp {
                 self.scene.selection_volume = None;
             }
 
-            self.scene.selected_object = Some(hit.object_idx);
-
             let already_selected = self.scene.objects.get(hit.object_idx).map_or(false, |o| {
                 o.mesh.selected_faces.contains(&hit.local_hit.face_idx)
             });
@@ -378,6 +569,10 @@ impl ModelerApp {
             } else {
                 false
             };
+
+            if !subtract {
+                self.scene.selected_object = Some(hit.object_idx);
+            }
 
             let additive = multi_active && !subtract;
 
@@ -500,6 +695,17 @@ impl ModelerApp {
                     .transform_vector3(ln)
                     .normalize_or_zero();
                 self.scene.pending_anchor = Some((obj_id, wc, lc, wn));
+            } else if subtract {
+                // Deselecting the last face on this part must not leave `selected_object` or
+                // `pending_anchor` pinned to the deselected face.
+                if self.scene.selected_object == Some(hit.object_idx) {
+                    self.scene.selected_object = self
+                        .scene
+                        .objects
+                        .iter()
+                        .position(|o| !o.mesh.selected_faces.is_empty());
+                }
+                update_pending_anchor_from_selection(&mut self.scene);
             } else {
                 self.scene.pending_anchor = Some((
                     obj_id,
@@ -635,16 +841,29 @@ impl ModelerApp {
         }
     }
 
+    fn clear_transient_input(&mut self) {
+        self.modifiers = ModifiersState::empty();
+        self.left_mouse_down = false;
+        self.middle_mouse_down = false;
+        self.right_mouse_down = false;
+        self.box_drag_start = None;
+        self.ui_state.box_rect = None;
+        self.last_sculpt_local_hit = None;
+        self.hover_brush_world = None;
+        self.gizmo.end_drag();
+        self.update_hover_preview(None);
+    }
+
     fn handle_key_press(&mut self, code: KeyCode) {
         if code == KeyCode::F1 || (code == KeyCode::Slash && self.modifiers.shift_key()) {
             self.ui_state.show_shortcuts = !self.ui_state.show_shortcuts;
             return;
         }
-        // Escape closes the open dialog/overlay (handled by the UI) instead of clearing the selection.
-        if code == KeyCode::Escape && (self.ui_state.modal_open() || self.ui_state.show_shortcuts) {
+        // Modals and overlays keep keyboard input so viewport shortcuts never fire behind them.
+        if self.ui_state.modal_open() || self.ui_state.show_shortcuts {
             return;
         }
-        if code == KeyCode::Backquote && !self.modifiers.control_key() {
+        if code == KeyCode::Backquote && !self.modifiers.control_key() && !self.modifiers.alt_key() {
             self.set_fly(true);
             return;
         }
@@ -653,14 +872,19 @@ impl ModelerApp {
             self.ui_state.status_message = "Selection drag cancelled".into();
             return;
         }
-        if self.scene.preview_revision.is_some() && code != KeyCode::KeyF {
+        // The comparison has keys of its own (`ui::comparison_keys`).
+        if self.scene.preview_revision.is_some() {
             return;
         }
-        if code == KeyCode::KeyC && self.modifiers.control_key() && !self.modifiers.shift_key() {
+        if code == KeyCode::KeyC
+            && self.modifiers.control_key()
+            && !self.modifiers.shift_key()
+            && !self.modifiers.alt_key()
+        {
             self.toggle_box_select();
             return;
         }
-        if self.modifiers.control_key() || self.modifiers.super_key() {
+        if self.modifiers.control_key() || self.modifiers.super_key() || self.modifiers.alt_key() {
             return;
         }
         match code {
@@ -725,9 +949,10 @@ impl ModelerApp {
             KeyCode::KeyA => {
                 if let Some(obj) = self.scene.active_object_mut() {
                     obj.mesh.select_all(EditElementMode::Face);
+                    self.scene.selection_volume = None;
+                    update_pending_anchor_from_selection(&mut self.scene);
+                    self.persist();
                 }
-                update_pending_anchor_from_selection(&mut self.scene);
-                self.persist();
             }
             KeyCode::KeyC | KeyCode::Escape => {
                 self.scene.clear_all_selections();
@@ -745,6 +970,7 @@ impl ModelerApp {
                     }
                 }
                 if shrunk {
+                    self.scene.selection_volume = None;
                     update_pending_anchor_from_selection(&mut self.scene);
                     self.persist();
                 }
@@ -757,6 +983,7 @@ impl ModelerApp {
                     }
                 }
                 if grown {
+                    self.scene.selection_volume = None;
                     update_pending_anchor_from_selection(&mut self.scene);
                     self.persist();
                 }
@@ -1033,9 +1260,9 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: IpcEvent) {
+        self.follow_ups = FOLLOW_UP_FRAMES;
         if event.request.tool == "quit_gui" {
-            let _ = std::fs::remove_file(IPC_SOCKET_PATH);
-            self.flush_saves();
+            self.prepare_shutdown();
             let _ = event.reply_tx.send(IpcResponse::success(
                 "Closed GUI window",
                 serde_json::json!({}),
@@ -1043,21 +1270,17 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             event_loop.exit();
             return;
         }
-        if event.request.tool == "get_feedback_state" {
-            // An agent is listening for feedback; not an edit worth logging.
-            self.ui_state.agent_listening = Some(std::time::Instant::now());
-        } else {
-            self.ui_state.last_agent_activity = Some(std::time::Instant::now());
-        }
+        let call = self.ui_state.agent.begin(&event.request.tool, &event.request.args, &self.scene);
         if event.request.tool == "cancel_operation" {
             let response = self.cancel_operation();
+            self.agent_answered(call, &response);
             let _ = event.reply_tx.send(response);
             return;
         }
         if self.background.is_some() && !ipc::allowed_during_operation(&event.request.tool) {
-            let _ = event.reply_tx.send(IpcResponse::error(
-                "Wait for the current operation to finish",
-            ));
+            let response = IpcResponse::error("Wait for the current operation to finish");
+            self.agent_answered(call, &response);
+            let _ = event.reply_tx.send(response);
             return;
         }
         if (matches!(
@@ -1081,14 +1304,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             || library::HEAVY.contains(&event.request.tool.as_str()))
             && self.background.is_none()
         {
-            self.background = Some(BackgroundOperation::start(
+            let mut operation = BackgroundOperation::start(
                 event,
                 &self.scene,
                 &self.camera,
                 &self.history,
                 &mut self.ui_state,
                 self.gpu.as_ref(),
-            ));
+            );
+            operation.call = call;
+            self.background = Some(operation);
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
             }
@@ -1120,9 +1345,13 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             &mut show_wire,
             &mut show_grid,
         );
+        self.agent_answered(call, &resp);
 
         if resp.ok && !ipc::is_read_only(&event.request.tool) {
             self.persist();
+        }
+        if resp.ok && ipc::works_on_scene(&event.request) {
+            self.ui_state.library.leave_launch();
         }
 
         if let Some(gpu) = &mut self.gpu {
@@ -1136,6 +1365,16 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             gpu.window.request_redraw();
         }
 
+        // Work is ready or the agent asks something while the user is in another program.
+        let speaks = match event.request.tool.as_str() {
+            "finish_revision" => true,
+            "update_comment" => event.request.args["reply"].is_string(),
+            _ => false,
+        };
+        if let Some(gpu) = self.gpu.as_ref().filter(|g| resp.ok && speaks && !g.window.has_focus()) {
+            gpu.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+
         let _ = event.reply_tx.send(resp);
     }
 
@@ -1145,7 +1384,10 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         }
 
         let win_attrs = Window::default_attributes()
-            .with_title("Spatial Studio · AI 3D Review")
+            .with_title("Anima Engine · AI 3D Review")
+            .with_window_icon(winit::window::Icon::from_rgba(logo::pixels(64), 64, 64).ok())
+            .with_maximized(true)
+            // The size it takes when the user restores it.
             .with_inner_size(PhysicalSize::new(1440, 960))
             .with_min_inner_size(PhysicalSize::new(1100, 700));
 
@@ -1244,6 +1486,13 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         });
     }
 
+    /// Lets go of the window while the display connection is still open. The clipboard thread uses
+    /// that connection until it is stopped, and on Wayland the app crashed when it was gone first.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.prepare_shutdown();
+        self.gpu = None;
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         self.poll_operation();
@@ -1251,6 +1500,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             self.ui_state.fly_toggle_requested = false;
             self.set_fly(!self.ui_state.fly_active);
         }
+        self.refresh_parts();
         if self.ui_state.scene_dirty_for_disk {
             self.persist();
         }
@@ -1265,9 +1515,26 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                 gpu.window.request_redraw();
             }
         }
-        let save_wake = self.saver.next_wake();
+        if self.repaint_at.is_some_and(|at| at <= std::time::Instant::now()) {
+            self.repaint_at = None;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+        // Not part of drawing: a window that is covered or minimized is not drawn, and that is
+        // when the task bar has to tell how far the agent is.
+        if let Some(gpu) = &self.gpu {
+            let title = ui::window_title(&self.scene, &self.ui_state);
+            if title != self.title {
+                gpu.window.set_title(&title);
+                self.title = title;
+            }
+        }
+        let title_check = ui::agent_changes_in(&self.scene, &self.ui_state).map(|d| std::time::Instant::now() + d);
+        // Whatever is due first wakes the loop: a pending save, egui's next frame or the title.
+        let next_wake = self.saver.next_wake().into_iter().chain(self.repaint_at).chain(title_check).min();
         let wait_until = |event_loop: &ActiveEventLoop, at: std::time::Instant| {
-            let at = save_wake.map_or(at, |s| s.min(at));
+            let at = next_wake.map_or(at, |s| s.min(at));
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         };
         if self.ui_state.fly_active && self.fly.moving() {
@@ -1295,7 +1562,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
             }
-        } else if let Some(at) = save_wake {
+        } else if let Some(at) = next_wake {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1323,8 +1590,13 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
         };
 
         let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-        if egui_resp.repaint {
-            gpu.window.request_redraw();
+        // egui-winit asks for a repaint after every event, a redraw included. Following that one
+        // would draw frame after frame for as long as the window is open.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.follow_ups = FOLLOW_UP_FRAMES;
+            if egui_resp.repaint {
+                gpu.window.request_redraw();
+            }
         }
         let pointer_pos = match &event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -1343,14 +1615,12 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                let _ = std::fs::remove_file(IPC_SOCKET_PATH);
-                self.flush_saves();
+                self.prepare_shutdown();
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
                     gpu.pending_resize = Some(new_size);
-                    self.camera.aspect = (new_size.width as f32) / (new_size.height as f32);
                     gpu.window.request_redraw();
                 }
             }
@@ -1426,11 +1696,29 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     gpu.window.request_redraw();
                 }
             }
+            WindowEvent::Focused(false) => {
+                self.clear_transient_input();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hover_brush_world = None;
+                self.update_hover_preview(None);
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.process_pointer();
                 let Some(gpu) = &mut self.gpu else {
                     return;
                 };
+                // Minimized windows on Windows report 0x0; skip acquiring a swapchain frame.
+                let inner_size = gpu.window.inner_size();
+                if inner_size.width == 0 || inner_size.height == 0 {
+                    return;
+                }
 
                 if let Some(new_size) = gpu.pending_resize.take() {
                     if new_size.width > 0
@@ -1455,10 +1743,14 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                             gpu.surface_config.height = size.height;
                             gpu.surface.configure(&gpu.device, &gpu.surface_config);
                             gpu.renderer_3d.resize(&gpu.device, size.width, size.height);
+                            self.repaint_at = next_repaint(std::time::Duration::ZERO, std::time::Instant::now());
                         }
                         return;
                     }
                     Err(wgpu::SurfaceError::Timeout) => {
+                        // Usually a covered window; it also gets an event when it is uncovered.
+                        self.repaint_at =
+                            next_repaint(std::time::Duration::from_millis(250), std::time::Instant::now());
                         return;
                     }
                     Err(e) => {
@@ -1487,10 +1779,25 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     );
                 });
 
+                self.repaint_at = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .and_then(|v| next_repaint(v.repaint_delay, std::time::Instant::now()));
+
+                if !self.ui_state.actions.is_empty() {
+                    self.follow_ups = FOLLOW_UP_FRAMES;
+                }
                 for request in std::mem::take(&mut self.ui_state.actions) {
                     if request.tool == "cancel_operation" {
-                        if self.background.as_ref().is_some_and(|op| !ipc::is_export(&op.tool)) {
+                        if self
+                            .background
+                            .as_ref()
+                            .is_some_and(|op| !ipc::writes_external_files(&op.tool))
+                        {
                             let operation = self.background.take().unwrap();
+                            if let Some(call) = operation.call {
+                                self.ui_state.agent.end(call, false, "Cancelled by you");
+                            }
                             let _ = operation.reply.send(IpcResponse::error("Operation cancelled; result discarded"));
                             self.ui_state.busy_operation = None;
                             self.ui_state.status_message = "Operation cancelled · live geometry preserved".into();
@@ -1547,6 +1854,8 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                         viewport.width() * scale,
                         viewport.height() * scale,
                     ]);
+                } else {
+                    gpu.renderer_3d.viewport = Some([0.0, 0.0, 0.0, 0.0]);
                 }
 
                 gpu.egui_state
@@ -1572,7 +1881,9 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                             label: Some("Main Frame Encoder"),
                         });
 
-                let brush_cursor = self.hover_brush_world.map(|(p, n)| (p, n, 0.12));
+                // 12 cm in the opening view; closer up it shrinks so it does not swamp small parts.
+                let ring = (self.camera.distance * 0.02).min(0.12);
+                let brush_cursor = self.hover_brush_world.map(|(p, n)| (p, n, ring));
 
                 let hover_preview = self
                     .ui_state
@@ -1591,99 +1902,60 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
                     hover_preview,
                 );
 
-                gpu.egui_renderer.update_buffers(
+                renderer::submit_ui(
+                    &mut gpu.egui_renderer,
                     &gpu.device,
                     &gpu.queue,
-                    &mut encoder,
+                    encoder,
+                    &view,
                     &tris,
                     &screen_descriptor,
+                    &full_output.textures_delta.free,
                 );
-
-                {
-                    let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Egui Render Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    let mut rpass_static = rpass.forget_lifetime();
-                    gpu.egui_renderer
-                        .render(&mut rpass_static, &tris, &screen_descriptor);
-                }
-
-                for id in &full_output.textures_delta.free {
-                    gpu.egui_renderer.free_texture(id);
-                }
-
-                gpu.queue.submit(std::iter::once(encoder.finish()));
                 gpu.window.pre_present_notify();
                 frame.present();
+                if self.follow_ups > 0 {
+                    self.follow_ups -= 1;
+                    gpu.window.request_redraw();
+                }
             }
             _ => {}
         }
     }
 }
 
-fn spawn_ipc_listener_thread(proxy: EventLoopProxy<IpcEvent>) {
-    std::thread::spawn(move || {
-        let _ = std::fs::remove_file(IPC_SOCKET_PATH);
-        let listener = match UnixListener::bind(IPC_SOCKET_PATH) {
-            Ok(l) => l,
-            Err(e) => {
-                log::warn!("Failed to bind IPC socket at {IPC_SOCKET_PATH}: {e}");
-                return;
-            }
-        };
+/// When to draw again after a frame that asked for a repaint in `delay`. The surface may not wait
+/// for the display, so running animations are held to about 60 frames a second.
+fn next_repaint(delay: std::time::Duration, now: std::time::Instant) -> Option<std::time::Instant> {
+    now.checked_add(delay.max(std::time::Duration::from_millis(16)))
+        .filter(|_| delay < std::time::Duration::from_secs(24 * 3600))
+}
 
-        for stream in listener.incoming().flatten() {
-            let proxy = proxy.clone();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => return,
-                });
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                    if let Ok(req) = serde_json::from_str::<IpcRequest>(&line) {
-                        let (tx, rx) = mpsc::channel();
-                        if proxy
-                            .send_event(IpcEvent {
-                                request: req,
-                                reply_tx: tx,
-                            })
-                            .is_ok()
-                        {
-                            if let Ok(resp) = rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                                if let Ok(mut out_bytes) = serde_json::to_vec(&resp) {
-                                    out_bytes.push(b'\n');
-                                    let mut write_stream = stream;
-                                    let _ = write_stream.write_all(&out_bytes);
-                                    let _ = write_stream.flush();
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
+fn spawn_ipc_listener_thread(proxy: EventLoopProxy<IpcEvent>) -> Option<ipc_transport::Cleanup> {
+    ipc_transport::spawn_listener(move |req| {
+        let (tx, rx) = mpsc::channel();
+        proxy
+            .send_event(IpcEvent {
+                request: req,
+                reply_tx: tx,
+            })
+            .ok()?;
+        rx.recv_timeout(std::time::Duration::from_secs(120)).ok()
+    })
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--preview-studio") {
+        let default_path = std::env::temp_dir()
+            .join("anima_engine.png")
+            .to_string_lossy()
+            .into_owned();
         let path = args
             .get(pos + 1)
             .map(String::as_str)
-            .unwrap_or("/tmp/spatial_studio.png");
+            .filter(|a| !a.starts_with("--"))
+            .unwrap_or(&default_path);
         let (scene, camera) = if let Some(source) = args
             .iter()
             .position(|a| a == "--project")
@@ -1697,7 +1969,7 @@ fn main() {
                 }
             }
         } else {
-            let scene = mcp::load_fallback_scene().unwrap_or_default();
+            let scene = mcp::load_fallback_scene().0.unwrap_or_default();
             let mut camera = scene.last_camera.clone().unwrap_or_default();
             if scene.last_camera.is_none() {
                 ui::frame_all(&scene, &mut camera);
@@ -1736,8 +2008,8 @@ fn main() {
                     let mut camera = OrbitCamera::default();
                     let mut history = UndoHistory::default();
                     let mut ui_state = UiState::default();
-                    let mut route = |req: &IpcRequest| {
-                        mcp::send_to_live_gui(req).unwrap_or_else(|| {
+                    let resp = mcp::run_tool(&req, |req| {
+                        mcp::ask_editor(req, |req| {
                             mcp::execute_headless(
                                 req,
                                 &mut scene,
@@ -1749,16 +2021,15 @@ fn main() {
                                 &mut true,
                             )
                         })
-                    };
-                    let resp = if req.tool == "wait_for_feedback" {
-                        mcp::wait_for_feedback(&req.args, &mut route)
+                    });
+                    let mut answer = serde_json::json!(resp);
+                    mcp_content::shorten_numbers(&mut answer);
+                    // Laid out for a person at a terminal, on one line for an agent or a script.
+                    if std::io::stdout().is_terminal() {
+                        println!("{answer:#}");
                     } else {
-                        route(&req)
-                    };
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&resp).unwrap_or_default()
-                    );
+                        println!("{answer}");
+                    }
                 }
                 Err(e) => {
                     eprintln!("Invalid --cmd JSON: {e}");
@@ -1773,11 +2044,10 @@ fn main() {
     let event_loop = EventLoop::<IpcEvent>::with_user_event()
         .build()
         .expect("Failed to create event loop");
-    spawn_ipc_listener_thread(event_loop.create_proxy());
-
     let mut app = ModelerApp::default();
+    app.ipc_cleanup = spawn_ipc_listener_thread(event_loop.create_proxy());
     let res = event_loop.run_app(&mut app);
-    let _ = std::fs::remove_file(IPC_SOCKET_PATH);
+    app.ipc_cleanup = None;
     res.expect("Event loop terminated with error");
 }
 
@@ -1788,6 +2058,56 @@ mod tests {
     use crate::voxel::{
         SculptBrush, SculptSettings, VoxelBrushOp, VoxelGrid, apply_sculpt_stroke, voxel_remesh,
     };
+
+    #[test]
+    fn egui_repaint_requests_wake_the_event_loop() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        // Duration::MAX is egui's "nothing to do".
+        assert_eq!(super::next_repaint(Duration::MAX, now), None);
+        assert_eq!(super::next_repaint(Duration::from_secs(8), now), Some(now + Duration::from_secs(8)));
+        assert_eq!(super::next_repaint(Duration::ZERO, now), Some(now + Duration::from_millis(16)));
+    }
+
+    /// The window moves and sculpts parts without calling a tool.
+    #[test]
+    fn a_live_hole_follows_its_cutter_when_that_is_dragged() {
+        let mut app = ModelerApp::with_scene(Scene::empty());
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+        let commands = serde_json::json!({"commands": [
+            {"tool": "add_primitive", "args": {"shape": "cube", "size": 2}},
+            {"tool": "add_primitive", "args": {"shape": "cube", "size": 1, "scale": [1, 1, 6]}},
+            {"tool": "add_modifier", "args": {"object_id": 1, "modifier": {"type": "boolean", "cutter_object_id": 2}}}
+        ]});
+        let request = crate::ipc::IpcRequest { tool: "batch".into(), args: commands };
+        let (mut shading, mut wire, mut grid) = (ViewportShading::StudioLit, false, true);
+        let answer = crate::ipc::execute_ipc_command(
+            &request, &mut app.scene, &mut app.camera, &mut app.history, &mut app.ui_state, &mut shading, &mut wire, &mut grid,
+        );
+        assert!(answer.ok, "{}", answer.message);
+        let volume = |app: &ModelerApp| (modeling::signed_volume(&app.scene.objects[0].mesh) * 100.0).round();
+        app.ui_state.scene_dirty_for_disk = false;
+        app.refresh_parts();
+        assert!(!app.ui_state.scene_dirty_for_disk && volume(&app) == 600.0);
+
+        app.scene.objects[1].transform.translation.x = 1.0;
+        app.gizmo.dragging = true;
+        app.refresh_parts();
+        assert_eq!(volume(&app), 600.0);
+        app.gizmo.dragging = false;
+        app.refresh_parts();
+        assert!(app.ui_state.scene_dirty_for_disk && volume(&app) == 700.0);
+
+        // A part that was sculpted stays as it was sculpted.
+        app.scene.objects[0].mesh.positions[0].y += 0.25;
+        app.scene.objects[0].mesh.bump_version();
+        let sculpted = app.scene.objects[0].mesh.positions.clone();
+        app.refresh_parts();
+        app.scene.objects[1].transform.translation.x = 0.0;
+        app.refresh_parts();
+        assert_eq!(app.scene.objects[0].mesh.positions, sculpted);
+        assert!(app.ui_state.status_message.contains("its mesh was changed after them"), "{}", app.ui_state.status_message);
+    }
 
     #[test]
     fn closing_during_a_volume_drag_saves_the_latest_box() {
@@ -1805,6 +2125,192 @@ mod tests {
         app.flush_saves();
 
         assert_eq!(app.scene.project_name, "Saved");
+    }
+
+    #[test]
+    fn focus_loss_deselection_and_modal_shortcuts_behave_cleanly() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("A", Mesh::cube(1.0), [0.8; 3]);
+        scene.add_mesh_object("B", Mesh::cube(1.0), [0.5; 3]);
+        scene.objects[1].transform.translation = Vec3::new(3.0, 0.0, 0.0);
+        let mut app = ModelerApp::with_scene(scene);
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+
+        // 1. Window focus loss clears stuck modifiers, mouse buttons, and box drag state.
+        app.modifiers = ModifiersState::ALT | ModifiersState::SHIFT;
+        app.left_mouse_down = true;
+        app.middle_mouse_down = true;
+        app.box_drag_start = Some(Vec2::new(10.0, 10.0));
+        app.ui_state.box_rect = Some(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(20.0, 20.0)));
+        app.clear_transient_input();
+        assert!(app.modifiers.is_empty());
+        assert!(!app.left_mouse_down && !app.middle_mouse_down && !app.right_mouse_down);
+        assert!(app.box_drag_start.is_none() && app.ui_state.box_rect.is_none());
+
+        // 2. Subtracting the last face on A must not leave selected_object/pending_anchor on A.
+        app.scene.objects[0].mesh.selected_faces.insert(0);
+        app.scene.selected_object = Some(0);
+        app.ui_state.select_mode = SmartSelectMode::Face;
+        let hit = crate::scene::WorldRayHit {
+            object_idx: 0,
+            world_distance: 1.0,
+            world_point: Vec3::new(0.0, 0.5, 0.0),
+            world_normal: Vec3::Y,
+            local_hit: crate::mesh::RayHit {
+                distance: 1.0,
+                face_idx: 0,
+                point: Vec3::new(0.0, 0.5, 0.0),
+                normal: Vec3::Y,
+            },
+        };
+        app.apply_section_selection_at_hit(&hit, false, true);
+        assert_eq!(app.scene.selected_object, None);
+        assert!(app.scene.pending_anchor.is_none());
+
+        // 3. Modals and Alt-modified keys must not fire viewport shortcuts like C (clear selection).
+        app.scene.objects[0].mesh.selected_faces.insert(0);
+        app.scene.selected_object = Some(0);
+        app.ui_state.library.open = true;
+        app.handle_key_press(KeyCode::KeyC);
+        assert_eq!(app.scene.selected_object, Some(0));
+        assert!(app.scene.objects[0].mesh.selected_faces.contains(&0));
+        app.ui_state.library.open = false;
+
+        app.modifiers = ModifiersState::ALT;
+        app.handle_key_press(KeyCode::KeyC);
+        assert_eq!(app.scene.selected_object, Some(0));
+        app.modifiers = ModifiersState::empty();
+
+        // 4. KeyA / BracketRight clear dangling selection_volume.
+        app.scene.selection_volume = Some(crate::scene::SelectionVolume::new(Vec3::ZERO, Vec3::ONE));
+        app.handle_key_press(KeyCode::KeyA);
+        assert!(app.scene.selection_volume.is_none());
+    }
+
+    #[test]
+    fn poll_operation_clears_stale_error_and_propagates_batch_ui_state() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube", Mesh::cube(1.0), [0.6; 3]);
+        scene.add_general_comment("Check top");
+        let mut app = ModelerApp::with_scene(scene);
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+        app.ui_state.last_error = Some("Old failure".into());
+        assert!(!app.ui_state.library.open);
+        assert!(!app.ui_state.agent.has_read(&app.scene.comments[0]));
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let request = IpcRequest {
+            tool: "batch".into(),
+            args: serde_json::json!({
+                "commands": [
+                    { "tool": "get_comments", "args": {} },
+                    { "tool": "library_show", "args": {} }
+                ]
+            }),
+        };
+        app.background = Some(BackgroundOperation::start(
+            IpcEvent { request, reply_tx },
+            &app.scene,
+            &app.camera,
+            &app.history,
+            &mut app.ui_state,
+            None,
+        ));
+        while app.background.is_some() {
+            app.poll_operation();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let resp = reply_rx.recv().unwrap();
+        assert!(resp.ok, "{}", resp.message);
+        assert_eq!(app.ui_state.last_error, None);
+        assert!(app.ui_state.library.open);
+        assert!(app.ui_state.agent.has_read(&app.scene.comments[0]));
+    }
+
+    #[test]
+    fn the_launch_library_makes_way_for_agent_work_and_for_a_notice() {
+        let launched = |app: &ModelerApp| (app.ui_state.library.open, app.ui_state.library.on_launch);
+        let request = |tool: &str, args: serde_json::Value| IpcRequest { tool: tool.into(), args };
+        // What an agent runs in the background, as `user_event` starts it.
+        let run = |app: &mut ModelerApp, request: IpcRequest| {
+            let call = app.ui_state.agent.begin(&request.tool, &request.args, &app.scene);
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let event = IpcEvent { request, reply_tx };
+            let mut operation =
+                BackgroundOperation::start(event, &app.scene, &app.camera, &app.history, &mut app.ui_state, None);
+            operation.call = call;
+            app.background = Some(operation);
+            while app.background.is_some() {
+                app.poll_operation();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let response = reply_rx.recv().unwrap();
+            assert!(response.ok, "{}", response.message);
+        };
+        let launch = || {
+            let mut app = ModelerApp::launched_with(Scene::empty(), None);
+            app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+            app
+        };
+        let cube = || serde_json::json!({ "shape": "cube", "name": "Cube" });
+
+        let mut app = launch();
+        assert_eq!(launched(&app), (true, true));
+        run(&mut app, request("get_comments", serde_json::json!({})));
+        assert_eq!(launched(&app), (true, true), "looking at the scene changes nothing");
+        run(&mut app, request("add_primitive", cube()));
+        assert_eq!(launched(&app), (false, false));
+
+        // One the user opened in the middle of the work stays.
+        app.ui_state.library.open = true;
+        run(&mut app, request("add_primitive", cube()));
+        assert_eq!(launched(&app), (true, false));
+
+        let batch = |tool: &str| request("batch", serde_json::json!({ "commands": [{ "tool": tool, "args": {} }] }));
+        assert!(ipc::works_on_scene(&batch("add_primitive")) && !ipc::works_on_scene(&batch("get_comments")));
+        assert!(ipc::works_on_scene(&request("begin_revision", serde_json::json!({}))));
+        assert!(!ipc::works_on_scene(&request("update_comment", serde_json::json!({}))), "the library has comments too");
+
+        // The library covers the toast and the status bar, so a scene that was set aside comes first.
+        let app = ModelerApp::launched_with(Scene::empty(), Some("Kept as scene.unreadable-1.json.".into()));
+        assert_eq!(launched(&app), (false, false));
+        assert!(app.ui_state.toast.is_some() && app.ui_state.status_message.contains("scene.unreadable-1.json"));
+    }
+
+    #[test]
+    fn prepare_shutdown_waits_for_export_and_flushes_saves() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Cube", Mesh::cube(1.0), [0.6; 3]);
+        let mut app = ModelerApp::with_scene(scene);
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saved_flag = std::sync::Arc::clone(&saved);
+        app.saver = autosave::SceneSaver::new(|scene, _| {
+            scene.project_name = "Flushed".into();
+            Ok(())
+        });
+        let out = std::env::temp_dir().join(format!("rust_modeler_shutdown_{}.obj", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let request = IpcRequest {
+            tool: "export_model".into(),
+            args: serde_json::json!({ "path": out.to_string_lossy() }),
+        };
+        app.background = Some(BackgroundOperation::start(
+            IpcEvent { request, reply_tx },
+            &app.scene,
+            &app.camera,
+            &app.history,
+            &mut app.ui_state,
+            None,
+        ));
+        app.saver.request();
+        app.prepare_shutdown();
+        saved_flag.store(out.is_file(), std::sync::atomic::Ordering::SeqCst);
+        let resp = reply_rx.recv().unwrap();
+        assert!(resp.ok, "{}", resp.message);
+        assert!(saved.load(std::sync::atomic::Ordering::SeqCst), "export must finish before shutdown");
+        assert_eq!(app.scene.project_name, "Flushed");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
@@ -1869,7 +2375,7 @@ mod tests {
         assert!(!sculpted_mesh.faces.is_empty());
 
         // Test Voxel Remesher
-        let remeshed = voxel_remesh(&sculpted_mesh, 18);
+        let remeshed = voxel_remesh(&sculpted_mesh, 18).unwrap().mesh;
         assert!(!remeshed.positions.is_empty());
         assert!(!remeshed.faces.is_empty());
     }
@@ -1883,30 +2389,25 @@ mod tests {
         scene.add_mesh_object("Torus", Mesh::torus(1.0, 0.3, 16, 12), [0.8, 0.7, 0.9]);
         assert_eq!(scene.objects.len(), 2);
 
-        let obj_text = io::export_obj_string(&scene);
-        let imported = io::import_obj_str(&obj_text).expect("OBJ import should succeed");
-        assert!(!imported.positions.is_empty());
-        assert!(!imported.faces.is_empty());
-
         history.undo(&mut scene);
         assert_eq!(scene.objects.len(), 1);
         history.redo(&mut scene);
         assert_eq!(scene.objects.len(), 2);
 
-        // Test STL & GLB export/import roundtrips
-        let stl_path = std::env::temp_dir().join("test_modeler_roundtrip.stl");
-        io::export_stl_file(&scene, &stl_path).expect("STL export should succeed");
-        let stl_mesh = io::import_stl_file(&stl_path).expect("STL import should succeed");
-        assert!(!stl_mesh.positions.is_empty());
-        assert!(!stl_mesh.faces.is_empty());
-        let _ = std::fs::remove_file(&stl_path);
-
-        let glb_path = std::env::temp_dir().join("test_modeler_roundtrip.glb");
-        io::export_glb_file(&scene, &glb_path).expect("GLB export should succeed");
-        let glb_mesh = io::import_glb_file(&glb_path).expect("GLB import should succeed");
-        assert!(!glb_mesh.positions.is_empty());
-        assert!(!glb_mesh.faces.is_empty());
-        let _ = std::fs::remove_file(&glb_path);
+        // Test export/import roundtrips
+        let parts: Vec<&crate::scene::SceneObject> = scene.objects.iter().collect();
+        let options = crate::gltf::GltfOptions::default();
+        for ext in ["obj", "stl", "glb"] {
+            let path = std::env::temp_dir().join(format!("test_modeler_roundtrip.{ext}"));
+            if ext == "glb" {
+                crate::gltf::export_glb(&parts, &path, &options).expect("GLB export should succeed");
+            } else {
+                io::export_plain(&parts, &path, &options).expect("export should succeed");
+            }
+            let mesh = io::join(&io::import_file(&path).expect("import should succeed").parts).mesh;
+            assert!(!mesh.positions.is_empty() && !mesh.faces.is_empty(), "{ext}");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

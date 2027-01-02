@@ -1,0 +1,1101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anima Engine manual</title>
+<meta name="description" content="How to use Anima Engine: point at a 3D model, say what should change, and review what your AI agent built.">
+<meta property="og:title" content="Anima Engine manual">
+<meta property="og:description" content="Point at a 3D model, say what should change, and review what your AI agent built.">
+<meta property="og:image" content="https://coluracetam.github.io/rust-ai-3d-modeler/guide/media/tour.webp">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="guide/icon.svg" type="image/svg+xml">
+<link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="guide/site.css">
+<script src="guide/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to the manual</a>
+<header class="top">
+  <a class="brand" href="#content"><img src="guide/icon.svg" alt="" width="30" height="30">Anima Engine</a>
+  <nav aria-label="Pages">
+    <a href="./" aria-current="page">Guide</a>
+    <a href="controls.html">Every control</a>
+    <a href="tools.html">Agent tools</a>
+    <a href="https://github.com/coluracetam/rust-ai-3d-modeler">GitHub</a>
+  </nav>
+</header>
+
+<section class="hero">
+  <div class="hero-text">
+    <h1>Point at it, say what should change, and let your agent build it</h1>
+    <p>Anima Engine is a 3D app for working with an AI agent such as Claude Code or Codex. You mark a place in the model and write a comment. The agent does the modelling. You compare before and after, then accept the result or ask for changes.</p>
+    <p class="go"><a class="button" href="#install">Install it</a> <a href="#window">Learn the window</a> <a href="controls.html">Look up a button</a></p>
+  </div>
+<figure class="clip">
+  <video src="guide/media/comment-workflow.mp4" poster="guide/media/comment-workflow.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="The whole loop: marking a spot on a table with a 3D box, asking for a vase with three tulips, watching the agent build it, comparing before and after, and accepting"></video>
+  <ol>
+    <li data-t="0">Mark the place with a 3D box</li>
+    <li data-t="8.35">Say what you want there</li>
+    <li data-t="12.65">Send it to the agent</li>
+    <li data-t="15">The agent builds it inside your box</li>
+    <li data-t="21.1">Review it: drag the divider between before and after</li>
+    <li data-t="32.15">Accept it, or ask for changes</li>
+  </ol>
+</figure>
+</section>
+
+<div class="page">
+<details class="toc" open>
+  <summary>Contents</summary>
+  <nav aria-label="Contents">
+    <p>Start</p>
+    <ul>
+      <li><a href="#install">Install and start</a></li>
+      <li><a href="#connect">Connect your agent</a></li>
+      <li><a href="#listen">Keep it listening</a></li>
+    </ul>
+    <p>Use it</p>
+    <ul>
+      <li><a href="#window">The window</a></li>
+      <li><a href="#move">Move around</a></li>
+      <li><a href="#select">Select what you mean</a></li>
+      <li><a href="#comment">Write a comment</a></li>
+      <li><a href="#send">Send it and answer</a></li>
+      <li><a href="#watch">Watch the agent work</a></li>
+      <li><a href="#review">Review the result</a></li>
+    </ul>
+    <p>Go further</p>
+    <ul>
+      <li><a href="#parts">Parts and saved views</a></li>
+      <li><a href="#undo">Undo and messages</a></li>
+      <li><a href="#inspect">Look inside and measure</a></li>
+      <li><a href="#library">Asset library</a></li>
+      <li><a href="#library-collections">Collections and folders</a></li>
+      <li><a href="#library-export">Export to your game</a></li>
+      <li><a href="#projects">Projects and saving</a></li>
+      <li><a href="#export">Import and export</a></li>
+      <li><a href="#ask">What you can ask for</a></li>
+    </ul>
+    <p>Look up</p>
+    <ul>
+      <li><a href="#keys">Keys and commands</a></li>
+      <li><a href="#files">Files and options</a></li>
+      <li><a href="#trouble">When something is wrong</a></li>
+      <li><a href="controls.html">Every button and field</a></li>
+      <li><a href="tools.html">Every agent tool</a></li>
+    </ul>
+  </nav>
+</details>
+
+<main id="content">
+
+<section id="install">
+<h2>Install and start</h2>
+<p>You build the app yourself, which takes a few commands. You need:</p>
+<ul>
+  <li><b>Linux, macOS, or Windows.</b></li>
+  <li><b>A current Rust.</b> Get it from <a href="https://rustup.rs">rustup.rs</a>, or run <code>rustup update stable</code> if you have it.</li>
+  <li><b>A graphics driver</b> with Vulkan (Linux), Metal (macOS), or DirectX 12 / Vulkan (Windows).</li>
+</ul>
+<pre><code>git clone https://github.com/coluracetam/rust-ai-3d-modeler
+cd rust-ai-3d-modeler
+cargo run</code></pre>
+<p>The first build takes a while. After that the window opens straight into the <a href="#library"><b>Asset library</b></a>. On your first launch it comes stocked with an <b>Examples</b> collection — the Clockwork Astral Cathedral, a brass desk lamp, an oak barrel and a velvet reading chair. Click any asset to open it, or click <b>New empty project</b> to start from a blank scene. From the second time on, <b>Continue</b> goes back to what you had last.</p>
+<p class="note"><b>On a Mac,</b> use <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd> for saving, undo, projects, the command list and sending. The app shows the right keys in its menus.</p>
+</section>
+
+<section id="connect">
+<h2>Connect your agent</h2>
+<p>The app has no AI of its own. It gives your agent the tools to see and change the scene, through a standard called MCP. Set this up once. In the examples, replace <code>/path/to/rust-ai-3d-modeler</code> with the folder you cloned.</p>
+
+<h3>Claude Code</h3>
+<p>If you start Claude Code inside the project folder, it finds the app by itself and asks whether you want to use it. To have it in every folder, run this once:</p>
+<pre><code>claude mcp add --scope user rust-modeler -- sh "/path/to/rust-ai-3d-modeler/scripts/mcp.sh"</code></pre>
+<p>On Windows (PowerShell or Command Prompt):</p>
+<pre><code>claude mcp add --scope user rust-modeler -- "C:\path\to\rust-ai-3d-modeler\scripts\mcp.cmd"</code></pre>
+<p>Inside the project folder, leave out <code>--scope user</code> there. The project's own setting needs <code>sh</code>, and this one then comes before it.</p>
+<p>Type <code>/mcp</code> in Claude Code to check that <b>rust-modeler</b> is connected.</p>
+
+<h3>Codex</h3>
+<p>Add this to <code>~/.codex/config.toml</code> (on Windows, point <code>command</code> to <code>C:\path\to\rust-ai-3d-modeler\target\debug\rust_modeler.exe</code>). The last two lines let Codex wait up to an hour for your next comment. Without them it has to ask again every minute.</p>
+<pre><code>[mcp_servers.rust-modeler]
+command = "/path/to/rust-ai-3d-modeler/target/debug/rust_modeler"
+args = ["--mcp"]
+tool_timeout_sec = 3600
+env = { RUST_MODELER_WAIT_SECONDS = "3500" }</code></pre>
+
+<h3>Cursor and other programs</h3>
+<p>Most programs read a list of MCP servers from a JSON file. For Cursor that is <code>~/.cursor/mcp.json</code>:</p>
+<pre><code>{
+  "mcpServers": {
+    "rust-modeler": {
+      "command": "sh",
+      "args": ["/path/to/rust-ai-3d-modeler/scripts/mcp.sh"]
+    }
+  }
+}</code></pre>
+<p>On Windows, use <code>"command": "C:\\path\\to\\rust-ai-3d-modeler\\scripts\\mcp.cmd"</code> with <code>"args": []</code> (or point <code>command</code> directly to <code>rust_modeler.exe</code> with <code>"args": ["--mcp"]</code>).</p>
+<p>For Google Antigravity there is a ready plugin in <code>.agents/plugins/rust-modeler-mcp/</code>; open the project folder and Antigravity picks it up by itself. On Windows, first set <code>command</code> in its <code>mcp_config.json</code> to the full path of <code>scripts\mcp.cmd</code>, and <code>args</code> to <code>[]</code>.</p>
+
+<h3>Check that it works</h3>
+<p>Ask your agent:</p>
+<pre><code>Open Anima Engine and tell me what is in the scene.</code></pre>
+<p>It opens the window if it is closed and lists the parts. The top bar shows what the agent is doing meanwhile.</p>
+</section>
+
+<section id="listen">
+<h2>Keep it listening</h2>
+<p>An agent only acts when somebody talks to it. So tell it once that it should wait for you in the app:</p>
+<pre><code>Listen for my comments in Anima Engine and keep listening until I tell you to stop.</code></pre>
+<p>From then on you can stay in the window. Every comment you send wakes the agent, and after each piece of work it goes back to waiting.</p>
+<figure class="clip">
+  <video src="guide/media/listening.mp4" poster="guide/media/listening.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Sending two comments while no agent is there, copying the sentence for the agent, and the agent picking the comments up"></video>
+  <ol>
+    <li data-t="0">Send your comments. If no agent is there, they wait for one</li>
+    <li data-t="3.35">Copy the sentence that makes an agent listen</li>
+    <li data-t="7.9">Paste it into your agent, once</li>
+    <li data-t="9.8">It picks up everything you have sent</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>You don't have to remember the sentence.</b> When no agent is there, the app shows <b>Copy what to tell your agent</b> under your comments.</li>
+  <li><b>In Claude Code</b> you can also type <code>/mcp__rust-modeler__listen</code>. It waits in the background, so you can go on chatting with it.</li>
+  <li><b>It stops</b> when you tell it to, or when you close the window.</li>
+  <li><b>Nothing gets lost.</b> Comments you send while nobody listens are kept for the next agent that does.</li>
+</ul>
+<p class="note">The app reminds the agent to keep waiting every time it finishes something, but the agent decides. If yours stops early, say the sentence again.</p>
+</section>
+
+<section id="window">
+<h2>The window</h2>
+<p>The model is in the middle, its parts are on the left, and your talk with the agent is on the right. Drag the edge of a side panel to make it wider.</p>
+<figure class="tour">
+  <div>
+    <img src="guide/media/tour.webp" width="1420" height="860" loading="lazy" alt="The Anima Engine window with a small living room, the list of parts on the left and two comments on the right">
+    <a href="#w1" style="left:13.1%;top:3.3%" aria-label="1, see below">1</a>
+    <a href="#w2" style="left:29.6%;top:3.3%" aria-label="2, see below">2</a>
+    <a href="#w3" style="left:37.4%;top:3.3%" aria-label="3, see below">3</a>
+    <a href="#w4" style="left:77.9%;top:3.3%" aria-label="4, see below">4</a>
+    <a href="#w5" style="left:8.9%;top:10.1%" aria-label="5, see below">5</a>
+    <a href="#w6" style="left:23.2%;top:55.8%" aria-label="6, see below">6</a>
+    <a href="#w7" style="left:37.6%;top:10.3%" aria-label="7, see below">7</a>
+    <a href="#w8" style="left:45.1%;top:10.3%" aria-label="8, see below">8</a>
+    <a href="#w9" style="left:58.3%;top:46.9%" aria-label="9, see below">9</a>
+    <a href="#w10" style="left:28.5%;top:91.9%" aria-label="10, see below">10</a>
+    <a href="#w11" style="left:65.5%;top:85.5%" aria-label="11, see below">11</a>
+    <a href="#w12" style="left:83.8%;top:10.1%" aria-label="12, see below">12</a>
+    <a href="#w13" style="left:80.3%;top:97.9%" aria-label="13, see below">13</a>
+  </div>
+</figure>
+<ol class="parts">
+  <li id="w1"><b>Project menu.</b> Switch projects, save, export, and choose the units.</li>
+  <li id="w2"><b>Library.</b> Your <a href="#library">saved models</a>, in collections. <kbd>Ctrl</kbd>+<kbd>L</kbd> opens it too.</li>
+  <li id="w3"><b>Command search.</b> Every action by name. <kbd>Ctrl</kbd>+<kbd>K</kbd> opens it.</li>
+  <li id="w4"><b>Agent.</b> Whether it listens, works, or waits for you. Click it to go to what it is about.</li>
+  <li id="w5"><b>Scene.</b> Four tabs: the parts, inspection, saved views and the library.</li>
+  <li id="w6"><b>Tools.</b> Six ways to select, then the ruler, fly mode, framing and the list of keys.</li>
+  <li id="w7"><b>Tool options.</b> These change with the tool you picked.</li>
+  <li id="w8"><b>View controls.</b> Lighting, edges, grid, ghosting, the section plane and the camera.</li>
+  <li id="w9"><b>Pins.</b> Each comment sits where you left it. Click one to open it.</li>
+  <li id="w10"><b>Selection bar.</b> What is selected, with buttons to grow, shrink, invert and comment.</li>
+  <li id="w11"><b>Axes.</b> Click one to look straight along it.</li>
+  <li id="w12"><b>Feedback.</b> Your comments, and the revisions the agent made for them.</li>
+  <li id="w13"><b>Status.</b> The agent, unsent comments, the last action and the size of the scene.</li>
+</ol>
+<p>Hover over any button to read what it does and which key it has. <a href="controls.html">Every button and field</a> is explained on a page of its own.</p>
+</section>
+
+<section id="move">
+<h2>Move around</h2>
+<figure class="clip">
+  <video src="guide/media/navigate.mp4" poster="guide/media/navigate.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Turning, sliding and zooming the view, moving it to a selected chair, and looking along two axes"></video>
+  <ol>
+    <li data-t="0">Turn: hold Alt and drag, or drag with the middle mouse button</li>
+    <li data-t="5.2">Slide: drag with the right mouse button</li>
+    <li data-t="8.9">Zoom: scroll</li>
+    <li data-t="12.4">Select something and press F to move the view to it</li>
+    <li data-t="16.55">Click an axis to look straight along it</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>You want to</th><th>Do this</th></tr></thead>
+<tbody>
+<tr><td>Turn around the model</td><td>Drag with the middle button, or hold <kbd>Alt</kbd> and drag</td></tr>
+<tr><td>Slide the view</td><td>Drag with the right button, or hold <kbd>Shift</kbd> and drag with the middle one</td></tr>
+<tr><td>Zoom</td><td>Scroll</td></tr>
+<tr><td>Move to the selection</td><td><kbd>F</kbd>. With nothing selected it shows everything</td></tr>
+<tr><td>Look from the front, right or top</td><td>Click <b>Z</b>, <b>X</b> or <b>Y</b> on the axes at the bottom right, or open the <b>Persp</b> menu at the top right</td></tr>
+<tr><td>Look from the back, left or below</td><td>Click the small dot without a letter on the other end of that axis</td></tr>
+<tr><td>Show everything</td><td><b>Persp</b> menu, <b>Frame all</b></td></tr>
+<tr><td>Turn off perspective</td><td><b>Persp</b> menu, <b>Orthographic</b>. The menu is then called <b>Ortho</b></td></tr>
+</tbody></table></div>
+
+<h3>Fly through large scenes</h3>
+<p>Fly mode works like walking through a game. Use it when a scene is too big to turn around.</p>
+<figure class="clip">
+  <video src="guide/media/fly.mp4" poster="guide/media/fly.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Flying past a table to look at the room from the other side, then selecting the lamp with a click"></video>
+  <ol>
+    <li data-t="0">Press the key left of 1, or the plane button</li>
+    <li data-t="1.6">W A S D moves, the mouse looks around</li>
+    <li data-t="4.9">Q goes down, E goes up</li>
+    <li data-t="6.9">Click selects what is under the crosshair</li>
+    <li data-t="9.6">Esc leaves fly mode</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>Key</th><th>In fly mode</th></tr></thead>
+<tbody>
+<tr><td><kbd>`</kbd></td><td>Starts and ends it. The key is left of <kbd>1</kbd> on a US keyboard. The plane button does the same</td></tr>
+<tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></td><td>Move. The arrow keys work too</td></tr>
+<tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Down and up. <kbd>Space</kbd> also goes up</td></tr>
+<tr><td><kbd>Shift</kbd> / <kbd>Ctrl</kbd></td><td>Faster and slower while you hold it</td></tr>
+<tr><td>Scroll</td><td>Sets the normal speed. The line at the bottom shows it</td></tr>
+<tr><td>Click</td><td>Selects what is under the crosshair, with the tool you picked</td></tr>
+<tr><td><kbd>F</kbd></td><td>Jumps to the selection</td></tr>
+<tr><td><kbd>Esc</kbd> or right-click</td><td>Leaves. The view then turns around what you were looking at. Fly mode also ends when you switch to another program</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="select">
+<h2>Select what you mean</h2>
+<p>What you select tells the agent exactly which faces you are talking about. Pick a tool on the left of the 3D view or press its number. <kbd>Tab</kbd> steps through them.</p>
+
+<h3 id="box">3D box <kbd>6</kbd></h3>
+<p><b>If you are not sure which tool to use, take this one.</b> The others can only pick what is already there. The 3D box also marks a place where nothing exists yet, and tells the agent how big the new thing should be.</p>
+<figure class="clip">
+  <video src="guide/media/select-3d-box.mp4" poster="guide/media/select-3d-box.webp" width="1100" height="746" preload="none" controls muted loop playsinline aria-label="Placing a 3D box on a table, lifting it, resizing it with the coloured dots, typing an exact size and naming it Flower vase"></video>
+  <ol>
+    <li data-t="0">Press 6, then click a surface to place the box</li>
+    <li data-t="3.25">Drag the centre dot to move the box</li>
+    <li data-t="5.75">Drag a coloured dot to move just that side</li>
+    <li data-t="10.45">Or type the exact size</li>
+    <li data-t="15.55">Name it, so the agent knows what it is for</li>
+    <li data-t="17.8">It is a real 3D volume: check it from any side</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>You want to</th><th>Do this</th></tr></thead>
+<tbody>
+<tr><td>Place it</td><td>Press <kbd>6</kbd> and click a surface. The box centres on that spot, so half of it starts inside the surface</td></tr>
+<tr><td>Move it</td><td>Drag the purple dot in the middle. It follows the mouse across your view, so look from the side to lift it and from above to slide it</td></tr>
+<tr><td>Resize one side</td><td>Drag a coloured dot: red for width (X), green for height (Y), blue for depth (Z). The opposite side stays put</td></tr>
+<tr><td>Set an exact size</td><td>Click <b>X</b>, <b>Y</b> or <b>Z</b> at the top of the view and type, or drag the number sideways. It uses the unit from the project menu, and a side is at least 1 cm</td></tr>
+<tr><td>Name it</td><td>Fill in <b>Name this region</b>. The agent sees the name</td></tr>
+<tr><td>Remove it</td><td>Click the bin next to the name, or press <kbd>Esc</kbd></td></tr>
+</tbody></table></div>
+<div class="pair">
+<figure class="clip">
+  <video src="guide/media/select-3d-box-inside.mp4" poster="guide/media/select-3d-box-inside.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Shrinking a 3D box around part of a shelf until only the books are selected"></video>
+  <figcaption><b>Take everything inside.</b> Shrink the box around a group to select just those pieces, across several objects if you need to.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-3d-box-move.mp4" poster="guide/media/select-3d-box-move.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking an armchair, the floor and a table to move the same named box between them"></video>
+  <figcaption><b>Use the same box again.</b> Click another surface and the box jumps there, with its size and name.</figcaption>
+</figure>
+</div>
+<p><b>What counts as inside?</b> A face is selected when its middle is in the box. That includes faces hidden behind others, so you don't have to turn the view. Parts you have hidden are left out. The box always lines up with the X, Y and Z axes, and there is one at a time.</p>
+
+<h3 id="tools">The other tools</h3>
+<p>What you are about to select lights up in cyan before you click.</p>
+<div class="pair">
+<figure class="clip">
+  <video src="guide/media/select-part.mp4" poster="guide/media/select-part.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking three books adds them to the selection, and clicking one again removes it"></video>
+  <figcaption><b>Part <kbd>1</kbd></b> takes one connected piece. Click it again to take it out.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-surface.mp4" poster="guide/media/select-surface.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking the table top and the lamp shade, then lowering the crease angle so a click picks one strip"></video>
+  <figcaption><b>Surface <kbd>2</kbd></b> stops at sharp edges. Lower <b>Crease</b> to stop at gentler ones, raise it to flow over them.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-layer.mp4" poster="guide/media/select-layer.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking one book selects every book in the object"></video>
+  <figcaption><b>Layer <kbd>3</kbd></b> takes the whole object with one click.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-box.mp4" poster="guide/media/select-box.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Dragging boxes over two rows of books, then removing a few with Ctrl and drag"></video>
+  <figcaption><b>Box <kbd>4</kbd></b> takes the faces you can see in the rectangle. Turn on <b>Through</b> for hidden ones too. <kbd>Ctrl</kbd>+<kbd>C</kbd> switches this tool on and off.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/select-face.mp4" poster="guide/media/select-face.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Clicking floor tiles, then turning on Path to fill the tiles between clicks"></video>
+  <figcaption><b>Face <kbd>5</kbd></b> takes single polygons. With <b>Path</b> on, each click also fills the faces since the last one.</figcaption>
+</figure>
+<figure class="clip">
+  <video src="guide/media/refine-selection.mp4" poster="guide/media/refine-selection.webp" width="1100" height="912" preload="none" controls muted loop playsinline aria-label="Growing a selection on an armchair, shrinking it, inverting it, and selecting all faces that point the same way"></video>
+  <figcaption><b>Adjust any selection</b> with the bar at the bottom or the keys below.</figcaption>
+</figure>
+</div>
+
+<h3>Add, remove and adjust</h3>
+<p><b>Add</b> is on when you start, so each click adds to the selection, also across different objects, and a click on something selected takes it out again. With <b>Add</b> off, a click starts over, <kbd>Shift</kbd>+click adds, and a click beside the model clears the selection. The 3D box has no <b>Add</b>, because there is only one box.</p>
+<div class="wide"><table>
+<thead><tr><th>Do this</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td><kbd>Ctrl</kbd>+click, or <kbd>Ctrl</kbd>+drag with Box</td><td>Takes it out of the selection</td></tr>
+<tr><td><kbd>]</kbd> / <kbd>[</kbd></td><td>Grows or shrinks by one ring of faces</td></tr>
+<tr><td><kbd>I</kbd></td><td>Swaps selected and unselected faces on the selected parts</td></tr>
+<tr><td>Wand button in the bar</td><td>Adds faces on the selected parts that have a similar <b>Direction</b>, <b>Size</b> or <b>Colour</b></td></tr>
+<tr><td><kbd>A</kbd></td><td>Takes every face of the active part</td></tr>
+<tr><td><kbd>Esc</kbd> while you drag a box</td><td>Drops the box and leaves the selection as it was</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Clears everything</td></tr>
+</tbody></table></div>
+<p>You can also select a whole part by clicking its name in the <a href="#parts">Parts</a> list.</p>
+</section>
+
+<section id="comment">
+<h2>Write a comment</h2>
+<p>Select something, press <kbd>M</kbd>, type, and press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>. The comment is saved as a draft and pinned to that place. The agent doesn't get it yet, so you can walk through the model and collect as many as you like.</p>
+<figure class="clip">
+  <video src="guide/media/comment-draft.mp4" poster="guide/media/comment-draft.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Selecting a lamp shade and a table top and saving a draft comment on each"></video>
+  <ol>
+    <li data-t="0">Click what should change</li>
+    <li data-t="2.15">Press M and say what you want</li>
+    <li data-t="5.7">Ctrl+Enter saved it as a draft. Now the next place</li>
+    <li data-t="7.65">The Comment button does the same as M</li>
+    <li data-t="10.45">Both wait as drafts until you send them</li>
+  </ol>
+</figure>
+<p>To talk about the model as a whole, choose <b>Whole scene</b> instead of <b>Selection</b>. With nothing selected, a comment is always about the whole scene.</p>
+<ul>
+  <li><b>The form follows your selection.</b> It lists the selected parts. The <b>×</b> beside one takes it out.</li>
+  <li><b>You can stop halfway.</b> <b>Comments</b> at the top of the form goes back to the list and keeps your text. The button there then says <b>Continue writing</b>.</li>
+  <li><b>Save a draft before you leave.</b> Text you haven't saved is gone when you close the window.</li>
+</ul>
+
+<h3>When words are not enough</h3>
+<figure class="clip">
+  <video src="guide/media/comment-details.mp4" poster="guide/media/comment-details.webp" width="1124" height="788" preload="none" controls muted loop playsinline aria-label="Naming two selected books, attaching a snapshot and sending the comment at once"></video>
+  <ol>
+    <li data-t="0">Select two places for one comment</li>
+    <li data-t="3">Say what should happen with them</li>
+    <li data-t="4.35">Give each place a name</li>
+    <li data-t="8.45">Attach a picture of the view</li>
+    <li data-t="10.6">Skip the draft and send it at once</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Name or remove regions</b> gives each selected place a name, so you can write "swap the left one and the right one". The crosshair shows which one you are naming, and <b>×</b> takes it out.</li>
+  <li><b>Dimensions &amp; constraints</b> holds exact sizes and things that must not change, such as "opening +20 mm" or "keep the base".</li>
+  <li><b>Snapshot</b> attaches what you see in the 3D view.</li>
+  <li><b>Your own pictures</b> attach when you drop them on the window, or type an <b>Image path</b>. PNG, JPG, WebP, GIF and BMP work. Only PNG shows a preview, the others show an icon. Click a picture to take it off again.</li>
+  <li><b>Send immediately</b> skips the draft. It stays on until you turn it off.</li>
+</ul>
+
+<h3>What the agent gets</h3>
+<p>Your words, the exact faces, the names you gave, the position and size of the place, and your pictures. For an empty 3D box it gets the box's name, position and size, with a note that nothing is there. So "Put a vase here" is a complete request.</p>
+<p class="note"><b>Comments that work well</b> name one change each and say what should stay the same. "Make the legs 5 cm longer, keep the seat where it is" leaves less room for surprises than "taller, please".</p>
+</section>
+
+<section id="send">
+<h2>Send it and answer</h2>
+<p><b>Send all</b> hands every draft to the agent, also ones a filter hides. <b>Send</b> on a card sends just that one. With a single draft the button says <b>Send to agent</b>.</p>
+<figure class="clip">
+  <video src="guide/media/comment-send.mp4" poster="guide/media/comment-send.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Sending three drafts, then answering a question from the agent"></video>
+  <ol>
+    <li data-t="0">Send all hands your drafts to the agent</li>
+    <li data-t="4.65">A question from the agent moves the comment to Your turn</li>
+    <li data-t="5.95">Reply right there</li>
+  </ol>
+</figure>
+<p>The list is sorted by whose turn it is: <b>Your turn</b> on top, then your <b>Drafts</b>, then what is <b>With the agent</b>. If the agent has a question, answer with <b>Reply</b>. A reply goes out at once. Click a comment to open the whole conversation and to light up its pin.</p>
+
+<h3>Pins and what they mean</h3>
+<div class="wide"><table>
+<thead><tr><th>Pin</th><th>Where the comment stands</th></tr></thead>
+<tbody>
+<tr><td><span class="pin amber">#01</span> Amber</td><td>A draft, not sent yet</td></tr>
+<tr><td><span class="pin grey">#01</span> Grey</td><td>Sent. The card says <b>Read by the agent</b> once it has it</td></tr>
+<tr><td><span class="pin blue">#01</span> Blue</td><td>In progress: part of the revision the agent is building</td></tr>
+<tr><td><span class="pin teal">#01</span> Teal</td><td>Your turn: a question, or work to review</td></tr>
+<tr><td><span class="pin violet">#01</span> Violet</td><td>The comment you have open, or the one the agent is on right now</td></tr>
+</tbody></table></div>
+<p>Hover over a pin to read the comment. When pins would overlap, they become one, such as <b>#01 +2</b>, and each click opens the next. Comments that are done, that are about the whole scene, or whose place is gone have no pin.</p>
+
+<h3>Change your mind</h3>
+<figure class="clip">
+  <video src="guide/media/change-comments.mp4" poster="guide/media/change-comments.webp" width="1280" height="806" preload="none" controls muted loop playsinline aria-label="Rewording a draft, marking a comment as done, deleting another and bringing it back"></video>
+  <ol>
+    <li data-t="0">Edit draft changes the words. The pin stays where it is</li>
+    <li data-t="7.6">Mark done closes a comment you no longer need</li>
+    <li data-t="10.15">The three dots hold Delete</li>
+    <li data-t="14.15">Undo brings a deleted comment back</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Edit draft</b> changes the words and leaves the pin where it is.</li>
+  <li><b>Locate</b> selects the place again and moves the view there.</li>
+  <li><b>Mark done</b> closes a comment you no longer need. <b>Reopen</b> sends it to the agent again.</li>
+  <li>The <b>···</b> menu copies the text or deletes the comment. <b>Undo</b> in the message that appears brings it back.</li>
+  <li>If a comment says <b>Geometry changed</b>, the faces it was pinned to are gone. Select the new place and click <b>Attach current selection</b>.</li>
+</ul>
+<h3 id="find">Find a comment</h3>
+<figure class="clip">
+  <video src="guide/media/find-comments.mp4" poster="guide/media/find-comments.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Searching the comments by a word, showing only the drafts, and opening the comments of one part from the parts list"></video>
+  <ol>
+    <li data-t="0">Search for a word you wrote</li>
+    <li data-t="5.05">Show one kind only, such as Drafts</li>
+    <li data-t="9.35">The number beside a part opens its comments</li>
+    <li data-t="12.3">The × shows all of them again</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Search</b> looks at numbers, part names, the names you gave, your words and the replies.</li>
+  <li><b>Active</b> shows all that isn't finished. <b>Drafts</b>, <b>Review</b>, <b>Done</b> and <b>All</b> show one kind each, or everything.</li>
+  <li><b>Selected</b> shows only comments on the parts you have selected.</li>
+  <li><b>The number beside a part</b> in the parts list opens the comments on that part. <b>×</b> above the list ends it.</li>
+</ul>
+</section>
+
+<section id="watch">
+<h2>Watch the agent work</h2>
+<p>You can always see what the agent is doing, on which comment, and for how long.</p>
+<figure class="clip">
+  <video src="guide/media/agent-working.mp4" poster="guide/media/agent-working.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="The window while an agent reads two comments, widens a lampshade, adds a brass rim to a table, checks the result and hands it over"></video>
+  <ol>
+    <li data-t="0">The header shows that the agent is listening</li>
+    <li data-t="3.35">Reading: it has your comments and looks at the place you marked</li>
+    <li data-t="6.25">In its own words: what it does, and how far it is</li>
+    <li data-t="11.55">Then it looks at the result and checks the model</li>
+    <li data-t="13.85">Your turn: the result is ready to review</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>It says</th><th>The agent is</th></tr></thead>
+<tbody>
+<tr><td><b>Listening</b></td><td>Waiting for your next comment</td></tr>
+<tr><td><b>Reading</b></td><td>Getting your comments and looking at the place you marked</td></tr>
+<tr><td><b>Thinking</b></td><td>Between two steps. The app can't see what it thinks about</td></tr>
+<tr><td><b>Building</b></td><td>Changing the model. The card names the part</td></tr>
+<tr><td><b>Looking</b></td><td>Taking pictures of its own work</td></tr>
+<tr><td><b>Checking</b></td><td>Searching for holes, flipped faces and loose parts</td></tr>
+<tr><td><b>Writing</b></td><td>Writing to you</td></tr>
+</tbody></table></div>
+<p>You find this in the top bar, on a card above your comments, on the comment and its pin, in the status bar, and in the window title, so the taskbar shows it when you are in another program. Agents can also describe the step in their own words, such as "Widening the lampshade, step 1 of 3".</p>
+<ul>
+  <li><b>You can keep working.</b> Turn the view, write more comments and send them. The agent takes them next.</li>
+  <li><b>Long steps have a Cancel operation button.</b> It drops that step's result and leaves the model as it was.</li>
+  <li><b>After three minutes without a sign</b> the app says so. The agent may still be thinking. If its session has ended, your comments stay for the next one.</li>
+  <li><b>The last steps</b> are listed under <b>Inspect</b>, <b>Agent activity</b>, and when you hover over the agent in the top bar.</li>
+</ul>
+</section>
+
+<section id="review">
+<h2>Review the result</h2>
+<p>When the work is ready, the agent hands it over as a <b>revision</b>. One revision can answer several comments. Click <b>Review changes</b>. The view moves to what changed and splits in two, with before on the left of the divider and after on the right.</p>
+<figure class="clip">
+  <video src="guide/media/comment-review.mp4" poster="guide/media/comment-review.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Dragging the divider to see the old and the new lamp and table, flipping with Space, and accepting"></video>
+  <ol>
+    <li data-t="0">Open the finished work</li>
+    <li data-t="2.95">Drag the divider: before is on the left, after on the right</li>
+    <li data-t="11.65">Or press Space to flip the whole view</li>
+    <li data-t="15.05">Happy with it? Accept</li>
+  </ol>
+</figure>
+<div class="wide"><table>
+<thead><tr><th>Do this</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Drag the divider</td><td>Wipes between before and after</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Flips the whole view between them</td></tr>
+<tr><td><b>Before</b> / <b>Split</b> / <b>After</b></td><td>Shows one side only, or both</td></tr>
+<tr><td>Click a part under "changed parts"</td><td>Moves the view to that part</td></tr>
+<tr><td><kbd>F</kbd></td><td>Moves back to everything that changed</td></tr>
+<tr><td><b>Highlight changed parts</b></td><td>Colours what is different</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Closes the comparison, so you can decide later</td></tr>
+</tbody></table></div>
+<p>You can turn, slide and zoom while you compare, but not select or edit. Then click <b>Accept</b> to keep the result and close its comments.</p>
+
+<h3 id="changes">Ask for changes</h3>
+<p><b>Request changes</b> asks what should be different. <b>Revert &amp; send notes</b> then undoes the work, sends your notes to the agent and opens the comments again, so that it can try once more.</p>
+<figure class="clip">
+  <video src="guide/media/comment-request-changes.mp4" poster="guide/media/comment-request-changes.webp" width="1124" height="708" preload="none" controls muted loop playsinline aria-label="Asking for yellow tulips and a smaller vase, watching the agent rebuild them, comparing again and accepting"></video>
+  <ol>
+    <li data-t="0">Not quite right? Click Request changes</li>
+    <li data-t="4.7">Say what should be different</li>
+    <li data-t="8.7">The agent tries again</li>
+    <li data-t="13.8">Compare again, then accept</li>
+  </ol>
+</figure>
+
+<h3 id="revisions">All revisions</h3>
+<p>The <b>Revisions</b> tab lists everything the agent has handed over, with the comments each one answers. The arrow button beside <b>Request changes</b> undoes a revision without sending notes.</p>
+<figure><img src="guide/media/revisions.webp" width="1420" height="860" loading="lazy" alt="The Revisions tab with one revision ready for review and an accepted one below it"></figure>
+<ul>
+  <li><b>Look at an old one.</b> <b>Live</b>, <b>Before</b>, <b>Split</b> and <b>After</b> on a revision compare it at any time. <b>Live</b> goes back to the scene.</li>
+  <li><b>Pictures</b> the agent took of its work are under the revision. Click one to enlarge it.</li>
+  <li><b>Stop one that is under way</b> with <b>Cancel revision</b>. The model goes back to how it was before the agent started.</li>
+  <li><b>One at a time.</b> The agent can't start the next revision until you have decided about this one. You can't switch projects either.</li>
+  <li><b>One undo step.</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back a whole revision and keeps newer comments.</li>
+  <li><b>History stays small.</b> Only the two latest reviewed revisions keep their shapes for comparing. Older ones keep their summary.</li>
+</ul>
+</section>
+
+<section id="parts">
+<h2>Parts and saved views</h2>
+<p>The <b>Parts</b> tab lists everything in the scene. Parts named like <code>Lamp/Shade</code> are grouped under <b>Lamp</b>.</p>
+<figure class="clip">
+  <video src="guide/media/parts-list.mp4" poster="guide/media/parts-list.webp" width="1100" height="756" preload="none" controls muted loop playsinline aria-label="Selecting a part in the list, moving to it, hiding a group, isolating the lampshade and searching"></video>
+  <ol>
+    <li data-t="0">Click a part to select it</li>
+    <li data-t="2.55">Double-click it to move the view there</li>
+    <li data-t="3.95">The eye hides a part, or a whole group</li>
+    <li data-t="6.85">Isolate leaves only the selection on screen</li>
+    <li data-t="10.75">Show every part again</li>
+    <li data-t="12.6">Search when the list is long</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Click</b> selects a part. <b>Double-click</b> also moves the view to it.</li>
+  <li><b>The eye</b> hides a part or a whole group. The eye above the list shows everything again.</li>
+  <li><b>Isolate</b> hides all but the selection.</li>
+  <li><b>The arrow beside a group</b> folds it.</li>
+  <li><b>The bin above the list</b> or <kbd>Del</kbd> deletes the selected parts. The bin on a group appears when you point at it, and deletes the whole group. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings them back.</li>
+</ul>
+<p><kbd>Del</kbd> only takes whole parts. When just some faces of a part are selected, it does nothing and says so.</p>
+<p class="note"><b>Moving, turning and renaming parts</b> is the agent's work. Select the part and write what you want, such as "10 cm to the left" or "call this Desk lamp".</p>
+
+<h3 id="saved">Saved selections and views</h3>
+<figure class="clip">
+  <video src="guide/media/saved.mp4" poster="guide/media/saved.webp" width="1280" height="880" preload="none" controls muted loop playsinline aria-label="Keeping a selection and a camera angle under a name, then returning to both"></video>
+  <ol>
+    <li data-t="0">Select something and save it under a name</li>
+    <li data-t="5.6">Save the camera angle the same way</li>
+    <li data-t="8.1">Work somewhere else for a while</li>
+    <li data-t="11">Click a name to go back to it</li>
+  </ol>
+</figure>
+<p>The <b>Saved</b> tab, the bookmark, keeps two things in the project: a <b>selection</b>, to point at the same place later, and a <b>view</b>, to return to the same camera angle. Type a name and click <b>Save</b>. Without a name they are called Selection 1, View 1 and so on. Click one to go back to it, or <b>×</b> to delete it.</p>
+</section>
+
+<section id="undo">
+<h2>Undo and messages</h2>
+<p><kbd>Ctrl</kbd>+<kbd>Z</kbd> takes back the last change to the model and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> brings it back. The app remembers up to 40 steps, fewer in very large scenes, until you close the window.</p>
+<ul>
+  <li>Undo covers what the agent built, parts you deleted and assets you added. Your current view, comments, saved selections, saved views and project title stay in place.</li>
+  <li><b>Switching projects</b> also counts as a step. Undo or redo a switch and you return to the view you had when you left that project.</li>
+  <li><b>It waits for the agent.</b> While a revision is being built or you compare one, undo is off.</li>
+</ul>
+<p>After you delete, add or decide something, a message appears for eight seconds. Where it has an <b>Undo</b> button, that takes the step back. This is also the way to get a deleted comment back. A red message says that something went wrong and stays until you close it. The line at the bottom of the 3D view tells you what the tool you picked does.</p>
+</section>
+
+<section id="inspect">
+<h2>Look inside and measure</h2>
+<h3>Cut and ghost</h3>
+<p>The knife button cuts the model with a plane, so you can look into closed shapes and select what is behind. The ghost button fades everything except your selection. Both only change the picture, not the model.</p>
+<figure class="clip">
+  <video src="guide/media/inspect.mp4" poster="guide/media/inspect.webp" width="1100" height="756" preload="none" controls muted loop playsinline aria-label="Cutting a room with a movable plane in two directions, then fading everything except the table top"></video>
+  <ol>
+    <li data-t="0">Cut the model with a plane to see inside</li>
+    <li data-t="2.45">Drag Position to move the cut</li>
+    <li data-t="7.65">X, Y and Z choose the direction, Flip the side</li>
+    <li data-t="13.3">Ghost fades everything except the selection</li>
+  </ol>
+</figure>
+<p>The settings are in the <b>Inspect</b> tab. <b>X</b>, <b>Y</b> and <b>Z</b> choose the direction of the cut, <b>Flip</b> keeps the other half, and dragging <b>Position</b> moves the plane. <b>Show selection through geometry</b> keeps the outline of your selection visible behind other parts.</p>
+
+<h3>Measure</h3>
+<figure class="clip">
+  <video src="guide/media/measure.mp4" poster="guide/media/measure.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Measuring a table top, adding a third point for an angle and putting the numbers into a comment"></video>
+  <ol>
+    <li data-t="0">Pick the ruler and click two points</li>
+    <li data-t="5.95">A third point gives the angle</li>
+    <li data-t="8.4">Add the numbers to a comment</li>
+  </ol>
+</figure>
+<p>Click the ruler, then two points on the model for the distance. A third point gives the angle at the middle one, and a fourth starts over. <b>Add to comment</b> puts the numbers and the exact points into your comment, and <b>Clear points</b> removes them. Click the ruler again to go back to selecting. Choose metres, centimetres, millimetres or inches in the project menu.</p>
+
+<h3>See the shape</h3>
+<figure class="clip">
+  <video src="guide/media/view-modes.mp4" poster="guide/media/view-modes.webp" width="1280" height="1200" preload="none" controls muted loop playsinline aria-label="Switching between the lit, clay and wireframe view, showing edges, and turning the grid off"></video>
+  <ol>
+    <li data-t="0">Clay: colours fade towards one tone, so the shape stands out</li>
+    <li data-t="3.35">Wireframe: only the lines</li>
+    <li data-t="5.8">Lit: colours, materials and light</li>
+    <li data-t="7.95">Show edges draws the lines on top</li>
+    <li data-t="11.05">The grid button hides the floor grid and the shadow</li>
+  </ol>
+</figure>
+<p>The buttons at the top right change how the model is drawn, not the model itself.</p>
+<div class="wide"><table>
+<tbody>
+<tr><td><i class="ic" aria-hidden="true">&#xe472;</i> <b>Lit</b></td><td>Colours, materials and light. This is the normal view</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xee66;</i> <b>Clay</b></td><td>Colours fade towards one clay tone, so dents and uneven curves stand out</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xec7c;</i> <b>Wireframe only</b></td><td>Just the edges of the faces</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe6d0;</i> <b>Show edges</b></td><td>The edges on top of any of these</td></tr>
+<tr><td><i class="ic" aria-hidden="true">&#xe296;</i> <b>Ground grid and contact shadow</b></td><td>The floor grid and the soft shadow under the model</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="library">
+<h2>Asset library</h2>
+<p>The library keeps models you want to use again. Every scene shares it, and so does your agent: "Use the desk lamp from my library". It has collections, and a collection has folders and assets:</p>
+<ul>
+  <li><b>A collection</b> holds the assets that belong together, such as everything for one game.</li>
+  <li><b>A folder</b> keeps a collection in order, and can have folders in it. The <a href="#library-collections">next section</a> shows how.</li>
+  <li><b>An asset</b> is one saved model, such as a lamp, with all its parts and colours.</li>
+</ul>
+<figure class="clip">
+  <video src="guide/media/library.mp4" poster="guide/media/library.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Saving a lamp to a folder of a collection, then adding an armchair from the library at a chosen spot"></video>
+  <ol>
+    <li data-t="0">Select the parts you want to keep</li>
+    <li data-t="3.5">In the Library tab, click Save model to library</li>
+    <li data-t="8.15">Give it a name, a collection and, if you like, a folder</li>
+    <li data-t="16.85">Click the place where the next piece should stand</li>
+    <li data-t="18.7">Library in the top bar shows your collections</li>
+    <li data-t="24.95">Add puts a copy into the scene</li>
+  </ol>
+</figure>
+
+<h3>The library window</h3>
+<p>Anima Engine opens straight into the library when you launch it, filling the window so you can click an asset to open it or click <b>New empty project</b> to start blank. <b>Continue</b> goes back to the scene you had last, and the scene also appears when your agent starts to work on it. Once you are working on a model, <b>Library</b> in the top bar or <kbd>Ctrl</kbd>+<kbd>L</kbd> opens it again, and the same keys or <kbd>Esc</kbd> close it.</p>
+<figure class="tour">
+  <div>
+    <img src="guide/media/library-tour.webp" width="1420" height="860" loading="lazy" alt="The asset library with three collections and their folders on the left, and the assets of the collection Castle game on the right, one group for each folder">
+    <a href="#l1" style="left:5.1%;top:13.5%" aria-label="1, see below">1</a>
+    <a href="#l2" style="left:18.6%;top:17.9%" aria-label="2, see below">2</a>
+    <a href="#l3" style="left:5.1%;top:28.4%" aria-label="3, see below">3</a>
+    <a href="#l4" style="left:5.1%;top:38.8%" aria-label="4, see below">4</a>
+    <a href="#l5" style="left:19.4%;top:45.8%" aria-label="5, see below">5</a>
+    <a href="#l6" style="left:61.4%;top:22.8%" aria-label="6, see below">6</a>
+    <a href="#l7" style="left:55.0%;top:13.8%" aria-label="7, see below">7</a>
+    <a href="#l8" style="left:25.5%;top:28.1%" aria-label="8, see below">8</a>
+    <a href="#l9" style="left:22.3%;top:86.6%" aria-label="9, see below">9</a>
+    <a href="#l10" style="left:39.6%;top:51.3%" aria-label="10, see below">10</a>
+    <a href="#l11" style="left:69.3%;top:8.3%" aria-label="11, see below">11</a>
+    <a href="#l12" style="left:75.6%;top:12.7%" aria-label="12, see below">12</a>
+    <a href="#l13" style="left:84.9%;top:12.7%" aria-label="13, see below">13</a>
+  </div>
+</figure>
+<ol class="parts">
+  <li id="l1"><b>All assets.</b> Everything you have, collection by collection.</li>
+  <li id="l2"><b>New collection.</b> The plus beside Collections.</li>
+  <li id="l3"><b>A collection.</b> Click it to see only that. The number counts its assets, with the ones in its folders.</li>
+  <li id="l4"><b>A folder.</b> The arrow in front of a collection or folder hides the folders in it.</li>
+  <li id="l5"><b>No collection.</b> What you have not put anywhere yet, with every project you <a href="#library-projects">saved without choosing a place</a>. <b>Move to…</b> on a card puts it in a collection or folder.</li>
+  <li id="l6"><b>Add assets, New folder.</b> Beside every collection and folder. <b>New project</b> starts a project that goes there. <b>Comment</b> beside them <a href="#library-feedback">tells your agent what to change</a>.</li>
+  <li id="l7"><b>Rename and delete.</b> Beside the collection or folder you have chosen.</li>
+  <li id="l8"><b>A card.</b> Drag it to another collection or folder. Point at it to read its size, its tags and where it is.</li>
+  <li id="l9"><b>Add and Open.</b> Put a copy in the scene, or work on the asset alone.</li>
+  <li id="l10"><b>Stack, arrow, bin.</b> Choose its collections, export it, or delete it.</li>
+  <li id="l11"><b>Search.</b> Looks in what you have chosen on the left.</li>
+  <li id="l12"><b>Export.</b> Writes the assets on the right as files for <a href="#library-export">your game</a>.</li>
+  <li id="l13"><b>Save current model.</b> Saves the scene, or what you selected, as an asset.</li>
+</ol>
+
+<h3 id="library-save">Save something</h3>
+<ol>
+  <li>To save only some parts, select them first.</li>
+  <li>Click <b>Save model to library</b> in the <b>Library</b> tab, or <b>Save current model</b> in the library window.</li>
+  <li>Choose <b>Whole model</b>, which takes everything visible, or <b>Selection</b>, which takes only the selected parts.</li>
+  <li>Type a name.</li>
+  <li>Fill in the collection, and a folder in it if you like. The arrow beside a field lists the ones you have. A new name makes a new one, and <code>Props/Lighting</code> makes a folder in a folder. Leave the collection empty to sort the asset later.</li>
+  <li>Click <b>Save to library</b>.</li>
+</ol>
+<p>If you were looking at a collection or folder, both fields are already filled in.</p>
+<p>If that place already has an asset with the name, the button says <b>Replace it</b>. Another collection or folder can have one with the same name, so each of your games can have its own Torch.</p>
+
+<h3 id="library-projects">Saved projects are here too</h3>
+<p>Every project you save is also an asset in the library. You don't have to do anything for it.</p>
+<ul>
+  <li><b>The first time</b> you save a project, it is added. If you chose a collection or folder for it, it goes there. If not, it is under <b>No collection</b>.</li>
+  <li><b>Every save after that</b> updates the asset, also when you renamed it or moved it.</li>
+  <li><b>To check where Save writes,</b> point at <b>Save</b>. The tooltip and the save confirmation show the linked asset and its location.</li>
+  <li><b>If several assets share that name,</b> click <b>Save to…</b> beside <b>Save</b> to see the current destination and the other choices. Click the asset you want to replace. This saves the project immediately and remembers the choice for future saves. Click outside the list to cancel.</li>
+  <li><b>To choose the place first,</b> fill in the collection and folder when you make the project or save it for the first time. Or click <b>New project</b> beside a collection or folder in the library.</li>
+  <li><b>To move it later,</b> click <b>Move to…</b> on its card and choose a collection or folder. You can also type a new one, such as <code>Castle game/Props</code>, or drag the card.</li>
+  <li><b>When the library already has an asset with that name,</b> the app asks under <b>Save</b> which one your project is. Click it to replace it, or click <b>Add as a new asset</b>. Until you answer, the library stays as it is. It asks only once.</li>
+</ul>
+<p>Autosave does not change the library, and an empty project is not added. Switching to another project adds the one you leave when it is not in the library yet, but does not update it. Projects from before this are added the next time you save them.</p>
+
+<h3 id="library-versions">Go back to an earlier version</h3>
+<p>When an asset is replaced, the library keeps what it was before.</p>
+<ol>
+  <li>Point at the card and click the clock on its picture. An asset that was never replaced has no clock.</li>
+  <li>Click the version you want.</li>
+</ol>
+<p>The version you had until then is kept too, so you can go back again. This changes the asset, not the project you have open: if that is the same model, your next save puts it in the library again.</p>
+<p>The library keeps up to 10 versions of an asset: the last 5, and before those the last one of each day. A very large asset has fewer.</p>
+
+<h3 id="library-update">Update an asset from a copy</h3>
+<p>Your project itself is updated by <b>Save</b>. A copy of another asset in it is not: when you change a chair in a room, saving the room does not change the chair for your other projects. If you do want that:</p>
+<ol>
+  <li>Select a part of the copy you changed. <b>Update “Oak chair” in library</b> appears in the top bar, beside <b>Save</b>, with the name of the asset. In a narrow window it is shorter.</li>
+  <li>Point at it to see how many parts it saves, and click it.</li>
+</ol>
+<ul>
+  <li>The asset keeps its name, collections, description and tags. Copies you added before stay as they are.</li>
+  <li>Parts you add to the copy's group are saved with it.</li>
+  <li>Where a copy stands and which way it faces are left out. A new size is saved.</li>
+  <li>The version before is <a href="#library-versions">kept</a>.</li>
+  <li>If the button does not appear for an older copy, select all of it and save it once with <b>Save model to library</b>, under the asset's name and in its place. From then on it does.</li>
+</ul>
+
+<h3>Find it and use it again</h3>
+<figure class="clip">
+  <video src="guide/media/library-browse.mp4" poster="guide/media/library-browse.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Scrolling through the library, choosing a collection and a folder in it, hiding the folders, and searching for light"></video>
+  <ol>
+    <li data-t="0">All assets shows every collection with its folders</li>
+    <li data-t="4.5">Choose a collection to see only that</li>
+    <li data-t="6.95">Or one folder in it</li>
+    <li data-t="9.2">The arrow in front hides the folders</li>
+    <li data-t="11.9">Search looks in names, descriptions and tags</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>Add</b> puts a copy in the scene, on the spot you last clicked. With nothing selected it stands beside what is already there. Changing the copy does not change the asset until you <a href="#library-update">update it</a>.</li>
+  <li><b>Open</b> starts a new project with just that asset, to work on it alone. Your current project is saved first. You find it on the <a href="#projects">Projects screen</a>, and saving it updates the asset.</li>
+  <li><b>The Library tab</b> has the same collections and folders in less room. Click one to fold it. <b>+</b> or a double-click adds an asset.</li>
+  <li><b>The search field</b> looks at names, descriptions and tags. Agents can write descriptions and tags when they save an asset. If you can't find something, choose <b>All assets</b> first.</li>
+</ul>
+</section>
+
+<section id="library-collections">
+<h2>Collections and folders</h2>
+<p>Make a collection for each game, level or theme, and give it folders when it grows. A collection holds saved models. The scene you work on is a <a href="#projects">project</a>, which is something else.</p>
+
+<h3>Make a collection</h3>
+<figure class="clip">
+  <video src="guide/media/library-collection.mp4" poster="guide/media/library-collection.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Making the collection Castle game with the plus, then switching on five assets in the Add assets list"></video>
+  <ol>
+    <li data-t="0">Click the plus beside Collections</li>
+    <li data-t="2.25">Type a name and press Enter</li>
+    <li data-t="4.75">Add assets lists everything in your library</li>
+    <li data-t="6.9">Switch on what belongs to the collection</li>
+    <li data-t="11.95">Close the list, and they are all in one place</li>
+  </ol>
+</figure>
+<p><b>Add assets</b> has a search field for when your library is large. The switches work both ways: switch an asset off and it leaves the collection, but stays in the library.</p>
+
+<h3 id="library-folders">Sort it into folders</h3>
+<figure class="clip">
+  <video src="guide/media/library-folders.mp4" poster="guide/media/library-folders.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Making the folders Buildings, Props and Lighting in Castle game, then dragging a torch, a barrel, a crate, a chest and a tower into them"></video>
+  <ol>
+    <li data-t="0">New folder makes a folder in the collection</li>
+    <li data-t="4.1">With a slash you get a folder in a folder</li>
+    <li data-t="7.9">Drag an asset onto a folder on the left</li>
+    <li data-t="18.1">Or drop it on the folder's own place</li>
+    <li data-t="21.35">Click a folder to see only what is in it</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>New folder</b> makes a folder in the collection or folder it is beside. Folders can be 7 levels deep.</li>
+  <li><b>To move an asset,</b> drag its card to a folder on the left or to the folder's place on the right. The place lights up when you can let go.</li>
+  <li><b>To take it out of its folder,</b> drag it to the collection's name.</li>
+  <li><b>In each collection an asset is in one folder.</b> Dragging it to another folder of the same collection moves it.</li>
+</ul>
+
+<h3 id="library-share">Use one asset in several collections</h3>
+<figure class="clip">
+  <video src="guide/media/library-share.mp4" poster="guide/media/library-share.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Putting the wooden crate of Castle game in the folder Props of Beach level too, then starting the collection Island demo with a palm tree"></video>
+  <ol>
+    <li data-t="0">The stack on a card lists your collections</li>
+    <li data-t="2.95">Switch on another one. The crate stays in the first</li>
+    <li data-t="5">Then choose a folder there</li>
+    <li data-t="7.05">Now both collections use the same crate</li>
+    <li data-t="11.25">A new name in the list starts a new collection</li>
+  </ol>
+</figure>
+<ul>
+  <li><b>The stack on a card</b> lists every collection. Switch on the ones that should have the asset. The folders of a collection appear once the asset is in it.</li>
+  <li><b>Dragging a card to another collection</b> does the same: the asset is added there and stays in the first one.</li>
+  <li><b>It is one asset, not a copy.</b> Save a new version under the same name in the same place, and every collection has it.</li>
+</ul>
+
+<h3 id="library-tidy">Rename and delete</h3>
+<figure class="clip">
+  <video src="guide/media/library-tidy.mp4" poster="guide/media/library-tidy.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Renaming the folder Props to Objects, deleting the folder Lighting, then deleting the collection Living room and finding its assets again"></video>
+  <ol>
+    <li data-t="0">The pencil renames the folder you have chosen</li>
+    <li data-t="5.15">The bin deletes a folder, with a second click</li>
+    <li data-t="10">Its assets move up one level</li>
+    <li data-t="12">Delete a whole collection the same way</li>
+    <li data-t="16.85">Its assets stay in the library, in no collection</li>
+  </ol>
+</figure>
+<p>Choose the collection or folder on the left first. The pencil and the bin are then beside its name. Deleting one never deletes an asset:</p>
+<div class="wide"><table>
+<thead><tr><th>When you</th><th>The assets</th></tr></thead>
+<tbody>
+<tr><td>Delete a folder</td><td>Move up one level, with everything from the folders in it</td></tr>
+<tr><td>Delete a collection</td><td>Stay in the library and in their other collections. The ones that were only in this collection are under <b>No collection</b></td></tr>
+<tr><td>Switch a collection off on the stack, or drag a card to <b>No collection</b></td><td>Leaves that one collection</td></tr>
+<tr><td>Click the bin on a card twice</td><td>Is gone from every collection. Its files go to a <code>.trash</code> folder inside the library, so you can still get it back by hand</td></tr>
+</tbody></table></div>
+<p><kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes changes to the scene, not to the library.</p>
+
+<h3 id="library-agent">Let your agent do it</h3>
+<figure class="clip">
+  <video src="guide/media/library-agent.mp4" poster="guide/media/library-agent.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="The library window while an agent sorts the five assets of Castle game into four folders"></video>
+  <ol>
+    <li data-t="0">Ask your agent to sort the collection into folders</li>
+    <li data-t="2.7">It makes the folders and puts the assets in</li>
+    <li data-t="7.9">Look through the result, folder by folder</li>
+  </ol>
+</figure>
+<p>For example:</p>
+<ul>
+  <li>"Sort the assets of Castle game into folders."</li>
+  <li>"Save the selected lamp in Castle game, under Props/Lighting."</li>
+  <li>"Put every tree from my library in Beach level too."</li>
+  <li>"Rename the desk lamp to Reading lamp."</li>
+</ul>
+
+<h3 id="library-feedback">Tell your agent what to change</h3>
+<p>You can comment on a collection, a folder or an asset, just as on a part of your scene.</p>
+<figure>
+  <img src="guide/media/library-feedback.webp" width="1280" height="828" loading="lazy" alt="The library with the feedback column on the right. The agent has asked how wide the foot of the desk lamp should be, and has finished a comment on the folder Furniture">
+</figure>
+<ol>
+  <li>Click <b>Comment</b> beside the collection or folder. For an asset, point at its card and click the speech bubble on the picture.</li>
+  <li>Type what should change, then click <b>Save draft</b>. With <b>Send immediately</b> on, the button says <b>Send comment</b>.</li>
+  <li>Click <b>Send to agent</b>, or <b>Send all</b> when you have several.</li>
+  <li>When the comment says <b>Ready for review</b>, look at the assets. Click <b>Mark done</b>, or <b>Reply</b> with what is still wrong and the agent gets it back.</li>
+</ol>
+<ul>
+  <li><b>Feedback</b> in the library window shows and hides the column. It lists the comments about what you have chosen on the left.</li>
+  <li><b>The Feedback panel</b> lists these comments too, with numbers such as L01. <b>Show in library</b> opens the place.</li>
+  <li><b>Every project shows them,</b> because the library is shared. They follow a collection, folder or asset that gets another name.</li>
+  <li><b>There is no before and after.</b> The agent changes the library itself, and <b>Revert</b> is only for the scene.</li>
+</ul>
+
+<h3 id="library-sections">Where the files are</h3>
+<p>On disk, each asset is a few files in a section and a subsection of the <a href="#files">library folder</a>. The app chooses them when you save, and putting an asset in a collection or folder does not move its files. You don't need sections to use the library, and the window does not show them. Your agent does, because it calls an asset by its section, subsection and name.</p>
+</section>
+
+<section id="library-export">
+<h2>Export to your game</h2>
+<p>A collection can go to Godot or Blender in one go, with the same folders. Every asset becomes its own <code>.glb</code> file.</p>
+<figure class="clip">
+  <video src="guide/media/library-export.mp4" poster="guide/media/library-export.webp" width="1280" height="784" preload="none" controls muted loop playsinline aria-label="Choosing Castle game, clicking Export, typing a folder in a Godot project and exporting five assets"></video>
+  <ol>
+    <li data-t="0">Choose the collection you want to export</li>
+    <li data-t="2.55">Click Export at the top</li>
+    <li data-t="4.6">Type a folder. Godot projects are recognised</li>
+    <li data-t="7.7">Export writes the same folders into your game</li>
+  </ol>
+</figure>
+<p>With the folder <code>~/games/castle/assets</code>, the files are:</p>
+<div class="wide"><table>
+<thead><tr><th>In the library</th><th>In your game</th></tr></thead>
+<tbody>
+<tr><td>Castle game › Buildings › Watchtower</td><td><code>castle_game/buildings/watchtower.glb</code></td></tr>
+<tr><td>Castle game › Props › Barrel</td><td><code>castle_game/props/barrel.glb</code></td></tr>
+<tr><td>Castle game › Props › Lighting › Torch</td><td><code>castle_game/props/lighting/torch.glb</code></td></tr>
+</tbody></table></div>
+<ul>
+  <li><b>What is exported</b> is what you see. Choose a collection, a folder or <b>All assets</b>, and search to narrow it down. The arrow on a card exports just that asset, into its place in the collection.</li>
+  <li><b>Godot</b> writes names like <code>oak_bookshelf.glb</code>. Point it at a folder inside your Godot project, and a line below the field confirms that it found the project. Godot reads the files when you switch to its window. Export again and it updates them.</li>
+  <li><b>Blender</b> keeps the original names. In Blender, use File, Import, glTF 2.0.</li>
+  <li><b>Without a collection,</b> as with <b>All assets</b>, the files go into folders named after <a href="#library-sections">where the library stores them</a>.</li>
+  <li><b>If you move an asset</b> to another folder and export again, delete the file in its old place yourself.</li>
+</ul>
+<p>The options are the same as when you <a href="#export">export a scene</a>. The app remembers them for next time.</p>
+</section>
+
+<section id="projects">
+<h2>Projects and saving</h2>
+<p>This is about the scene you work on. Every project you save is <a href="#library-projects">in the library</a> as well.</p>
+<p>A project holds the model, your comments, saved views and the revision history. <kbd>Ctrl</kbd>+<kbd>O</kbd> shows them all with a picture. <kbd>Ctrl</kbd>+<kbd>N</kbd> starts a new one and saves the one you are leaving.</p>
+<figure><img src="guide/media/projects.webp" width="1420" height="860" loading="lazy" alt="The Projects view with three saved projects and a field for a new one"></figure>
+<ul>
+  <li><b>Make one:</b> type a name at the top and click <b>Create</b>. It starts empty and is saved by itself. Below the name you can choose its <a href="#library-projects">collection and folder in the library</a>.</li>
+  <li><b>Switch:</b> click a picture. The project you are leaving is saved first.</li>
+  <li><b>Open a file from elsewhere:</b> type its path at the bottom. It ends in <code>.spatial.json</code>, and then stays in the list.</li>
+  <li><b>Delete:</b> the bin needs a second click and moves the project to a <code>.trash</code> folder. A file from elsewhere is only taken off the list. You can't delete the project that is open. Its asset in the library stays.</li>
+</ul>
+
+<h3 id="saving">Save and go back</h3>
+<ul>
+  <li><b>You don't lose unsaved work.</b> The app stores the scene as you go and opens with it again, also when it never got a name.</li>
+  <li><b><kbd>Ctrl</kbd>+<kbd>S</kbd></b> writes the project file and keeps the previous version beside it as <code>.bak</code>. The first time, it asks where, and suggests your projects folder. It also <a href="#library-projects">updates the project in your library</a>.</li>
+  <li><b>Autosave on</b> in the top bar means that the project has a file. After every change the app also writes a copy beside it, which ends in <code>.autosave</code>.</li>
+  <li><b>Recover autosave</b> in the project menu loads that copy. Use it when a project file is damaged or gone. To go back to the version before your last save instead, rename the <code>.bak</code> file so that it ends in <code>.spatial.json</code>, and open it.</li>
+  <li><b>Save project as</b> writes a second file and goes on working in that one. The library gets a second asset for it.</li>
+</ul>
+
+<h3>Title and units</h3>
+<p>The project menu also has the <b>Project title</b> and the <b>Display units</b>: metres, centimetres, millimetres or inches. Units change what you read and type in the app. The model itself is always stored in metres.</p>
+</section>
+
+<section id="export">
+<h2>Import and export</h2>
+<p>Choose <b>Export model</b> in the project menu, pick a format, type where the file should go and click <b>Export scene</b>. Hidden parts are left out. A path can start with <code>~</code> for your home folder. A name without a folder goes to the folder you started the app from.</p>
+<figure><img src="guide/media/export.webp" width="1420" height="860" loading="lazy" alt="The Export model dialog set to GLB with a baked texture"></figure>
+<div class="wide"><table>
+<thead><tr><th>Format</th><th>Good for</th></tr></thead>
+<tbody>
+<tr><td><b>GLB</b></td><td>Games, Blender and the web. Keeps names, colours and materials</td></tr>
+<tr><td><b>OBJ</b></td><td>Other 3D programs</td></tr>
+<tr><td><b>STL</b></td><td>3D printing. Shape only, no colours</td></tr>
+</tbody></table></div>
+<p>GLB has options for games:</p>
+<ul>
+  <li><b>Merge parts that share a material</b> makes the file faster to draw. Turn it off to move parts separately later.</li>
+  <li><b>Collision</b> adds shapes that Godot uses for physics: <b>One box</b>, a <b>Convex hull</b>, a <b>Box per part</b>, or the <b>Exact mesh</b>, which only suits things that don't move.</li>
+  <li><b>Triangle budget</b> simplifies the model to about that many triangles. Empty means that nothing is simplified, unless you bake.</li>
+  <li><b>Bake colours into a texture</b> keeps paint, patterns, text and images on a simpler model. Turn it on to keep details like brickwork or a book title in the .glb. Choose a larger texture for finer detail.</li>
+</ul>
+<p>Save inside a Godot project and Godot picks the file up by itself.</p>
+<h3>Import</h3>
+<p>Ask your agent: "Import ~/models/chair.glb". It reads GLB, OBJ and STL. A file with several objects becomes a group of parts that keep their names, places and colours. PNG pictures inside a GLB give each corner of the model its colour, so fine detail on large flat faces is lost. Other pictures, such as JPEG, are not read. The agent gets a warning when something was left out. For a file made in millimetres, say so, and the agent scales it.</p>
+</section>
+
+<section id="ask">
+<h2>What you can ask for</h2>
+<p>You don't need to know the agent's tools. These are the kinds of work they cover, with things you could say.</p>
+<div class="wide"><table class="ask">
+<thead><tr><th>Kind of work</th><th>For example</th></tr></thead>
+<tbody>
+<tr><td>Build from simple shapes</td><td>"Build a round side table with a turned leg."</td></tr>
+<tr><td>Follow an outline or a path</td><td>"Add a handrail that follows the stairs."</td></tr>
+<tr><td>Cut and join</td><td>"Cut an arched window into this wall."</td></tr>
+<tr><td>Repeat and scatter</td><td>"Put 12 of these posts in a circle", "Scatter small stones on the path."</td></tr>
+<tr><td>Bend, twist and taper</td><td>"Bend this branch down a little."</td></tr>
+<tr><td>Sculpt and carve</td><td>"Round this rock off and press a dent into the top."</td></tr>
+<tr><td>Colour and material</td><td>"Make it worn brass", "Moss on everything that faces up."</td></tr>
+<tr><td>Patterns, pictures and text</td><td>"Give the wall bricks", "Put this logo on the front", "Write OPEN on the sign."</td></tr>
+<tr><td>Keep and sort models</td><td>"Save this lamp in Castle game, under Props", "Sort Beach level into folders."</td></tr>
+<tr><td>Check and prepare</td><td>"Check for holes and get it under 20,000 triangles."</td></tr>
+</tbody></table></div>
+<p>The <a href="tools.html">full list of tools</a> explains each one with everything it accepts.</p>
+</section>
+
+<section id="keys">
+<h2>Keys and commands</h2>
+<h3>Every action by name</h3>
+<p>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. Words can be in any order, the arrow keys choose, and <kbd>Enter</kbd> runs it. This is the quickest way to anything whose key or button you don't know. The list only shows what is possible right now. Here are <a href="controls.html#commands">all commands</a>.</p>
+<figure class="clip">
+  <video src="guide/media/command-palette.mp4" poster="guide/media/command-palette.webp" width="1280" height="722" preload="none" controls muted loop playsinline aria-label="Finding the clay view and the top view by typing in the command list"></video>
+  <ol>
+    <li data-t="0">Press Ctrl+K anywhere</li>
+    <li data-t="1.6">Type a few letters of what you want</li>
+    <li data-t="2.9">Enter runs it</li>
+    <li data-t="4.4">Arrow keys move through the list</li>
+  </ol>
+</figure>
+<h3>Keys</h3>
+<p><kbd>F1</kbd> or <kbd>?</kbd> shows them in the app. The keys for fly mode are <a href="#move">further up</a>.</p>
+<div class="keys">
+<table>
+<caption>Select</caption>
+<tbody>
+<tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></td><td>Part, Surface, Layer</td></tr>
+<tr><td><kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd></td><td>Box, Face, 3D box</td></tr>
+<tr><td><kbd>Tab</kbd></td><td>Next tool</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd></td><td>Box on and off</td></tr>
+<tr><td><kbd>Shift</kbd>+click</td><td>Add</td></tr>
+<tr><td><kbd>Ctrl</kbd>+click</td><td>Remove</td></tr>
+<tr><td><kbd>]</kbd> <kbd>[</kbd></td><td>Grow, shrink</td></tr>
+<tr><td><kbd>I</kbd></td><td>Invert</td></tr>
+<tr><td><kbd>A</kbd></td><td>All faces of the part</td></tr>
+<tr><td><kbd>Esc</kbd> or <kbd>C</kbd></td><td>Clear</td></tr>
+</tbody></table>
+<table>
+<caption>Comment and review</caption>
+<tbody>
+<tr><td><kbd>M</kbd></td><td>Write a comment</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Save the draft, send or reply</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Flip before and after</td></tr>
+<tr><td><kbd>F</kbd></td><td>Show what changed</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Leave the comparison, or put away what you are writing and keep the text</td></tr>
+</tbody></table>
+<table>
+<caption>View</caption>
+<tbody>
+<tr><td>Middle-drag, <kbd>Alt</kbd>+drag</td><td>Turn</td></tr>
+<tr><td>Right-drag, <kbd>Shift</kbd>+middle-drag</td><td>Slide</td></tr>
+<tr><td>Scroll</td><td>Zoom</td></tr>
+<tr><td><kbd>F</kbd></td><td>Move to the selection</td></tr>
+<tr><td><kbd>`</kbd></td><td>Fly mode</td></tr>
+</tbody></table>
+<table>
+<caption>Project</caption>
+<tbody>
+<tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Commands</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Projects</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New project</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Asset library</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>Redo</td></tr>
+<tr><td><kbd>Del</kbd></td><td>Delete the selected parts</td></tr>
+</tbody></table>
+</div>
+</section>
+
+<section id="files">
+<h2>Files and options</h2>
+<p>Everything you make is on your own computer, in <code>~/.local/share/rust_modeler</code>, or <code>%LOCALAPPDATA%\rust_modeler</code> on Windows. If <code>XDG_DATA_HOME</code> is set, the folder is in there instead.</p>
+<div class="wide"><table>
+<thead><tr><th>File or folder</th><th>What it holds</th></tr></thead>
+<tbody>
+<tr><td><code>scene.json</code></td><td>What is open right now, saved or not</td></tr>
+<tr><td><code>projects/</code></td><td>Your projects, one <code>.spatial.json</code> file each. <code>.bak</code> is the version before the last save, <code>.autosave</code> the latest automatic copy</td></tr>
+<tr><td><code>projects/Name.attachments/</code></td><td>Snapshots from your comments. Before a project has a file, they go to <code>attachments/</code></td></tr>
+<tr><td><code>library/</code></td><td>The asset library, with a folder for each section. Beside every asset, a <code>.meta.json</code> file names its collections and folders. <code>projects.json</code> lists the collections and folders themselves, so that empty ones are kept. <code>comments.json</code> has <a href="#library-feedback">your comments on the library</a>. The first two call a collection a project, its older name</td></tr>
+<tr><td><code>library/.versions/</code></td><td>What your assets were <a href="#library-versions">before they were replaced</a></td></tr>
+<tr><td><code>.trash/</code> in both</td><td>What you deleted. Nothing empties it, so clear it yourself when you like</td></tr>
+</tbody></table></div>
+<h3>Settings before you start</h3>
+<p>Set these for the window and for your agent, or the two look in different places.</p>
+<div class="wide"><table>
+<thead><tr><th>Setting</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>RUST_MODELER_PROJECTS</code></td><td>Another folder for projects</td></tr>
+<tr><td><code>RUST_MODELER_LIBRARY</code></td><td>Another folder for the library</td></tr>
+<tr><td><code>RUST_MODELER_WAIT_SECONDS</code></td><td>Only for the agent: how long one wait for your comments lasts</td></tr>
+</tbody></table></div>
+<h3>Commands for a terminal</h3>
+<p>These are for scripts and for looking into problems. You don't need them to use the app.</p>
+<div class="wide"><table>
+<thead><tr><th>Command</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>rust_modeler</code></td><td>Opens the window</td></tr>
+<tr><td><code>rust_modeler --mcp</code></td><td>Runs the tools for an agent. Agents start this themselves</td></tr>
+<tr><td><code>rust_modeler --cmd '{"tool":"get_scene_info","args":{}}'</code></td><td>Runs one <a href="tools.html">tool</a> and prints the answer. It talks to the open window, or works on the stored scene when none is open</td></tr>
+<tr><td><code>rust_modeler --preview-studio picture.png</code></td><td>Draws the window into a picture without opening it. Add <code>--project file.spatial.json</code> for another project and <code>--review-tab</code> for the revisions</td></tr>
+</tbody></table></div>
+<p>After <code>cargo build</code>, the program is <code>target/debug/rust_modeler</code> in the project folder (<code>target\debug\rust_modeler.exe</code> on Windows).</p>
+</section>
+
+<section id="trouble">
+<h2>When something is wrong</h2>
+<details><summary>"No agent is listening yet"</summary>
+<p>Your comments are safe. Click <b>Copy what to tell your agent</b> and paste it there. If the agent answers that it doesn't know Anima Engine, it isn't <a href="#connect">connected</a>. In Claude Code, <code>/mcp</code> shows whether <b>rust-modeler</b> is there.</p></details>
+<details><summary>The agent can't start the app's tools</summary>
+<p>Agents give up on a program that takes long to start, and the first build does. Run <code>cargo build</code> in the project folder yourself, then connect again.</p></details>
+<details><summary>"No sign of the agent"</summary>
+<p>It hasn't done anything in the app for three minutes. Look at the agent's own window: it may be thinking, or asking you for permission. If its session has ended, start a new one and tell it to listen.</p></details>
+<details><summary>The agent stops after one comment</summary>
+<p>Tell it again to keep listening until you say stop. In Codex, check that the <a href="#connect">two waiting lines</a> are in its settings.</p></details>
+<details><summary>I can't open another project, or the agent says it can't start</summary>
+<p>A revision is waiting for you. Accept it, ask for changes or undo it in the <b>Revisions</b> tab.</p></details>
+<details><summary>"Geometry changed" on a comment</summary>
+<p>The faces it was pinned to were rebuilt. Select the place it is about now and click <b>Attach current selection</b>.</p></details>
+<details><summary>I deleted a comment or a part by mistake</summary>
+<p>Click <b>Undo</b> in the message that appears. For a part, <kbd>Ctrl</kbd>+<kbd>Z</kbd> also works later. A comment is gone once the message has closed.</p></details>
+<details><summary>I can't find an asset in my library</summary>
+<p>Choose <b>All assets</b> on the left and empty the search field. An asset that is in no collection is at the end, under <b>No collection</b>.</p></details>
+<details><summary>I saved over an asset by mistake</summary>
+<p>Point at its card in the library, click the clock on the picture and choose <a href="#library-versions">the version you want back</a>.</p></details>
+<details><summary>I hid something and can't find it</summary>
+<p>Click the eye above the parts list to show every part. If the model looks cut off, turn off the section plane with the knife button.</p></details>
+<details><summary>I don't know where my export went</summary>
+<p>The status bar at the bottom names the file. A name without a folder goes to the folder you started the app from. Type a whole path, such as <code>~/models/chair.glb</code>, to choose the place.</p></details>
+<details><summary>The window doesn't open</summary>
+<p>Start it from a terminal with <code>RUST_LOG=info cargo run</code> (PowerShell: <code>$env:RUST_LOG="info"; cargo run</code>) and read the last lines. On Linux, check that a Vulkan driver is installed (<code>vulkaninfo --summary</code> should list your graphics card). On Windows, check that your graphics driver supports DirectX 12 or Vulkan.</p></details>
+<details><summary>Two windows are open</summary>
+<p>Close both and start one. The agent only talks to the window that opened last.</p></details>
+<details><summary>How do I update?</summary>
+<p>Run this in the project folder, then restart the window and connect your agent again. Your projects and library stay as they are.</p>
+<pre><code>git pull
+cargo build</code></pre></details>
+<p>Anything else? <a href="https://github.com/coluracetam/rust-ai-3d-modeler/issues">Tell us on GitHub</a>.</p>
+</section>
+
+</main>
+</div>
+<footer>
+  <p>The clips show the app itself with a small sample room and a few sample models. The agent's steps in them were scripted and shortened, a real agent takes longer.</p>
+  <p><a href="https://github.com/coluracetam/rust-ai-3d-modeler">Source code</a> · <a href="https://github.com/coluracetam/rust-ai-3d-modeler/blob/master/AGENTS.md">How it works inside</a></p>
+</footer>
+</body>
+</html>

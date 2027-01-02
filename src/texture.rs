@@ -2,7 +2,7 @@
 //! image projected straight onto the part from a rectangle in its local space, so it needs no
 //! UV unwrap, survives mesh edits and costs no triangles. The viewport shader, the texture
 //! baker and the tests all evaluate a layer the same way (`TextureLayer::sample`).
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -32,6 +32,21 @@ impl TextureImage {
 
     /// Reads a PNG file, shrinking it to `MAX_IMAGE_SIDE` if it is larger.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let reader = image::ImageReader::open(path)
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?
+            .with_guessed_format()
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+        const MAX_LOAD_SIDE: u32 = 16384;
+        const MAX_LOAD_PIXELS: u64 = 8192 * 8192;
+        if w == 0 || h == 0 || w > MAX_LOAD_SIDE || h > MAX_LOAD_SIDE || (w as u64) * (h as u64) > MAX_LOAD_PIXELS {
+            return Err(format!(
+                "Image {} ({w}x{h}) is too large to load (at most {MAX_LOAD_SIDE}px per side and as many pixels as 8192x8192)",
+                path.display()
+            ));
+        }
         let image = image::open(path).map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
         let image = if image.width().max(image.height()) > MAX_IMAGE_SIDE {
             image.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
@@ -57,9 +72,17 @@ impl TextureImage {
     }
 
     pub fn from_png(bytes: &[u8]) -> Result<Self, String> {
-        let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?
-            .into_rgba8();
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let (w, h) = reader.into_dimensions().map_err(|e| e.to_string())?;
+        if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+            return Err(format!("Images must be between 1 and {MAX_IMAGE_SIDE} pixels on each side"));
+        }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_SIDE);
+        limits.max_image_height = Some(MAX_IMAGE_SIDE);
+        reader.limits(limits);
+        let rgba = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
         Self::new(rgba.width(), rgba.height(), rgba.into_raw())
     }
 
@@ -191,6 +214,29 @@ impl TextureLayer {
         Some([r, g, b, a * self.opacity.clamp(0.0, 1.0)])
     }
 
+    /// The layer on a copy of the part whose mesh was moved by `m`. On a mirrored copy the image
+    /// moves to the other side but is not reversed, so text can still be read.
+    pub fn moved(&self, m: Mat4) -> Self {
+        let mut layer = self.clone();
+        layer.origin = m.transform_point3(self.origin);
+        layer.u_axis = m.transform_vector3(self.u_axis);
+        layer.v_axis = m.transform_vector3(self.v_axis);
+        if m.determinant() < 0.0 {
+            layer.origin += layer.u_axis;
+            layer.u_axis = -layer.u_axis;
+        }
+        layer.depth = m.transform_vector3(self.normal() * self.depth).dot(layer.normal()).abs();
+        layer
+    }
+
+    /// Whether both layers cover the same rectangle.
+    pub fn same_place(&self, other: &Self) -> bool {
+        let size = self.u_axis.length().max(self.v_axis.length());
+        [(self.origin, other.origin), (self.u_axis, other.u_axis), (self.v_axis, other.v_axis)]
+            .iter()
+            .all(|(a, b)| a.distance(*b) < 1e-3 * size)
+    }
+
     /// Length of one image pixel on the surface, in local units.
     pub fn texel_size(&self) -> f32 {
         (self.u_axis.length() / self.image.width as f32).min(self.v_axis.length() / self.image.height as f32)
@@ -226,17 +272,42 @@ pub struct TextStyle {
 /// Draws `text` as large as fits a `width` x `height` image, centred. `\n` starts a new line.
 pub fn render_text(text: &str, width: u32, height: u32, style: &TextStyle) -> Result<TextureImage, String> {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // Tabs and other wide spaces are drawn as a space, and signs that only join letters not at all.
+    // Neither are other invisible signs that come along with copied text, such as word joiners.
+    let joins = |c: char| {
+        matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+    };
+    let plain = |line: &str| -> String {
+        line.trim().chars().filter(|&c| !joins(c)).map(|c| if c.is_whitespace() { ' ' } else { c }).collect()
+    };
+    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return Err("The text is empty".into());
     }
-    let image = TextureImage::new(width, height, vec![0; (width * height * 4) as usize])?;
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(format!("Images must be between 1 and {MAX_IMAGE_SIDE} pixels on each side"));
+    }
+    let pixels = (width as usize) * (height as usize);
+    let image = TextureImage::new(width, height, vec![0; pixels * 4])?;
     let font_bytes: &[u8] = if style.bold {
         include_bytes!("../assets/fonts/FiraSans-SemiBold.ttf")
     } else {
         include_bytes!("../assets/fonts/FiraSans-Regular.ttf")
     };
     let font = FontRef::try_from_slice(font_bytes).map_err(|e| e.to_string())?;
+    // The font draws a box with a question mark for these.
+    let mut unknown: Vec<char> = lines.iter().flat_map(|l| l.chars()).filter(|&c| font.glyph_id(c).0 == 0).collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    if !unknown.is_empty() {
+        let listed: Vec<String> = unknown.iter().take(10).map(|c| format!("'{}'", c.escape_debug())).collect();
+        let more = if unknown.len() > 10 { " and others" } else { "" };
+        return Err(format!(
+            "The font has no {}{more}. It has Latin, Greek and Cyrillic letters and common signs; for others make a PNG and pass image_path",
+            listed.join(", ")
+        ));
+    }
 
     // Measure at a reference size, then scale so the widest line and the stack both fit.
     let line_width = |line: &str, scale: f32| -> f32 {
@@ -374,7 +445,49 @@ mod tests {
         assert!(label.rgba.chunks_exact(4).all(|p| p[3] == 255));
         assert!(label.rgba.chunks_exact(4).any(|p| p[0] < 40) && label.rgba[0] == 255);
         assert!(render_text("  ", 64, 64, &style).is_err());
+
+        // Letters the font lacks are named instead of drawn as boxes, whatever the weight.
+        for bold in [false, true] {
+            let style = TextStyle { bold, ..style };
+            let refused = |text: &str| render_text(text, 128, 64, &style).unwrap_err();
+            let message = refused("Tea 茶 and 茶 ★");
+            assert!(message.contains("no '★', '茶'.") && message.contains("image_path"), "{message}");
+            assert!(refused("一二三四五六七八九十百").contains("and others"));
+            assert!(refused("\u{200B}").contains("empty"));
+            // A sign that cannot be seen is named by its number.
+            assert!(refused("a\u{7}").contains("no '\\u{7}'."), "{}", refused("a\u{7}"));
+            let copied = render_text("a\u{2060}\u{AD}\u{202A}\u{2009}b\u{202C}", 128, 64, &style).unwrap();
+            assert_eq!(copied, render_text("a b", 128, 64, &style).unwrap());
+            render_text("Čapek ß Ωμέγα Жук № 5 → 20 € “½”", 256, 64, &style).unwrap();
+            assert_eq!(render_text("a\tb\u{FE0F}", 128, 64, &style).unwrap(), render_text("a b", 128, 64, &style).unwrap());
+        }
         assert!(TextureImage::new(4096, 16, Vec::new()).is_err());
+        let style = TextStyle { color: [1.0; 3], background: None, bold: true, padding: 0.1 };
+        assert!(render_text("Hi", 0, 64, &style).is_err());
+        assert!(render_text("Hi", 65_536, 65_536, &style).is_err());
+        assert!(render_text("Hi", MAX_IMAGE_SIDE + 1, 16, &style).is_err());
+    }
+
+    #[test]
+    fn from_png_rejects_oversized_dimensions_from_header() {
+        // Minimal valid-header PNG claiming 4096x4096 (exceeds MAX_IMAGE_SIDE = 2048) with no
+        // compressed pixel data: must be rejected from IHDR without trying to allocate 64 MB.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0xf2a3_2417u32.to_be_bytes());
+        // Empty IDAT header so the PNG reader stops scanning header chunks and returns IHDR dimensions.
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&0x35af_061eu32.to_be_bytes());
+        let err = TextureImage::from_png(&png).unwrap_err();
+        assert!(err.contains(&MAX_IMAGE_SIDE.to_string()), "{err}");
     }
 
     #[test]
@@ -384,5 +497,17 @@ mod tests {
         layer.validate().unwrap();
         let point = layer.origin + layer.u_axis * 0.75 + layer.v_axis * 0.75;
         assert_eq!(layer.uv(point, Vec3::Z), Some((0.75, 0.75)));
+    }
+
+    #[test]
+    fn load_shrinks_8k_pictures_and_refuses_larger_ones() {
+        let path = std::env::temp_dir().join(format!("rust_modeler_8k_{}.png", std::process::id()));
+        image::GrayImage::from_pixel(8192, 8192, image::Luma([128])).save(&path).unwrap();
+        let loaded = TextureImage::load(&path).map(|t| (t.width, t.height));
+        image::GrayImage::from_pixel(8200, 8200, image::Luma([128])).save(&path).unwrap();
+        let refused = TextureImage::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, Ok((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)));
+        assert!(refused.unwrap_err().contains("too large"));
     }
 }
