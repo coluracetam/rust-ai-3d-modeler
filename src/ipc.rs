@@ -2415,6 +2415,8 @@ fn dispatch(
                     ("collision", options.collision != crate::gltf::Collision::None),
                     ("max_triangles", options.max_triangles.is_some()),
                     ("bake_texture", options.bake_texture.is_some()),
+                    ("bake_pbr", options.bake_pbr),
+                    ("lods", options.lods > 0),
                 ];
                 if let Some((option, _)) = glb_only.iter().find(|(_, used)| *used) {
                     return IpcResponse::error(format!(

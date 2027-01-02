@@ -3246,6 +3246,8 @@ fn library_export_form(
                 scale: 1.0,
                 max_triangles: export.max_triangles(),
                 bake_texture: export.bake_texture(),
+                bake_pbr: false,
+                lods: 0,
                 collection: collection.clone(),
             };
             let path = std::path::Path::new(&directory);

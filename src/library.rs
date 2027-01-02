@@ -1137,6 +1137,10 @@ pub struct ExportOptions {
     pub max_triangles: Option<usize>,
     /// Bake colours into a texture of this size instead of vertex colours.
     pub bake_texture: Option<u32>,
+    /// Also bake tangent-space normal and ORM maps alongside albedo.
+    pub bake_pbr: bool,
+    /// Number of additional simplified LOD levels (`0..=3`).
+    pub lods: u32,
     /// Write the files into the folders of this collection.
     pub collection: Option<String>,
 }
@@ -1197,6 +1201,8 @@ pub fn export_asset(
         max_triangles: options.max_triangles,
         godot,
         bake_texture: options.bake_texture,
+        bake_pbr: options.bake_pbr,
+        lods: options.lods,
     };
     let parts: Vec<&SceneObject> = asset.objects.iter().collect();
     let report = crate::gltf::export_glb(&parts, &path, &gltf)?;
@@ -1976,6 +1982,14 @@ pub fn dispatch(
                 scale,
                 max_triangles: args["max_triangles"].as_u64().filter(|&b| b > 0).map(|b| b as usize),
                 bake_texture: crate::gltf::parse_bake_texture(args, None)?,
+                bake_pbr: args["bake_pbr"].as_bool().unwrap_or(false),
+                lods: {
+                    let l = args["lods"].as_u64().unwrap_or(0);
+                    if l > 3 {
+                        return Err("'lods' must be between 0 and 3".into());
+                    }
+                    l as u32
+                },
             };
             let single_asset = optional_nonempty("asset")?;
             let section_filter = optional_nonempty("section")?.map(str::to_lowercase);

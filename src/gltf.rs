@@ -87,6 +87,10 @@ pub struct GltfOptions {
     /// by edge collapse, unwrapped and written with `TEXCOORD_0` instead of `COLOR_0`, so
     /// painted detail survives a small triangle budget (see `crate::bake`).
     pub bake_texture: Option<u32>,
+    /// Also bake tangent-space normal and ORM (occlusion/roughness/metallic) maps alongside albedo.
+    pub bake_pbr: bool,
+    /// Number of additional simplified LOD levels (`0..=3`) to embed.
+    pub lods: u32,
 }
 
 impl GltfOptions {
@@ -118,6 +122,18 @@ impl GltfOptions {
             Some(t) => return Err(format!("Unknown target '{t}'. Use godot or blender.")),
         }
         self.bake_texture = parse_bake_texture(args, self.bake_texture)?;
+        if let Some(pbr) = args["bake_pbr"].as_bool() {
+            self.bake_pbr = pbr;
+            if pbr && self.bake_texture.is_none() {
+                self.bake_texture = Some(crate::bake::DEFAULT_SIZE);
+            }
+        }
+        if let Some(lods) = args["lods"].as_u64() {
+            if lods > 3 {
+                return Err("'lods' must be between 0 and 3".into());
+            }
+            self.lods = lods as u32;
+        }
         if let Some(name) = args["root_name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
             self.root_name = name.to_string();
         }
@@ -159,6 +175,8 @@ impl Default for GltfOptions {
             max_triangles: None,
             godot: false,
             bake_texture: None,
+            bake_pbr: false,
+            lods: 0,
         }
     }
 }
@@ -182,12 +200,14 @@ pub struct ExportReport {
     pub texture_bytes: usize,
     /// Texture pixels per metre on painted surfaces (0 when nothing is painted).
     pub texels_per_metre: f32,
+    /// Additional LOD levels exported: `(level, triangle_count)`.
+    pub lod_levels: Vec<(u32, usize)>,
     pub warnings: Vec<String>,
 }
 
 impl ExportReport {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "parts": self.parts,
             "meshes": self.meshes,
             "materials": self.materials,
@@ -201,7 +221,16 @@ impl ExportReport {
             "texture_bytes": self.texture_bytes,
             "texels_per_metre": self.texels_per_metre,
             "warnings": self.warnings,
-        })
+        });
+        if !self.lod_levels.is_empty() {
+            out["lod_levels"] = json!(
+                self.lod_levels
+                    .iter()
+                    .map(|&(level, triangles)| json!({ "level": level, "triangles": triangles }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        out
     }
 }
 
@@ -213,6 +242,8 @@ struct Geometry {
     colors: Vec<[f32; 3]>,
     /// Atlas coordinates; only baked geometry has them (and then no colours).
     uvs: Vec<[f32; 2]>,
+    /// Per-vertex tangents (w = bitangent sign) when normal maps are baked.
+    tangents: Vec<[f32; 4]>,
     indices: Vec<u32>,
 }
 
@@ -229,6 +260,10 @@ impl Geometry {
         }));
         self.colors.extend_from_slice(&other.colors);
         self.uvs.extend_from_slice(&other.uvs);
+        self.tangents.extend(other.tangents.iter().map(|&t| {
+            let v = matrix.transform_vector3(Vec3::new(t[0], t[1], t[2])).try_normalize().unwrap_or(Vec3::X);
+            [v.x, v.y, v.z, if flip { -t[3] } else { t[3] }]
+        }));
         for tri in other.indices.chunks_exact(3) {
             // A mirrored part needs its triangles turned to stay outward-facing.
             let tri = if flip { [tri[0], tri[2], tri[1]] } else { [tri[0], tri[1], tri[2]] };
@@ -333,6 +368,8 @@ struct MaterialKey {
     color: Option<[i32; 3]>,
     /// The base colour is the baked atlas.
     textured: bool,
+    /// Normal + ORM maps are baked, so roughness/metallic come from the atlas.
+    pbr_maps: bool,
 }
 
 fn quantize(v: f32) -> i32 {
@@ -351,6 +388,15 @@ impl MaterialKey {
             emission: obj.emission_color.map(|c| quantize(c.max(0.0) * strength)),
             color: color.map(|c| c.map(quantize)),
             textured: false,
+            pbr_maps: false,
+        }
+    }
+
+    fn with_bake(self, textured: bool, pbr_maps: bool) -> Self {
+        if pbr_maps {
+            Self { roughness: 1000, metallic: 1000, textured: true, pbr_maps: true, ..self }
+        } else {
+            Self { textured, pbr_maps: false, ..self }
         }
     }
 }
@@ -439,6 +485,13 @@ impl Writer {
         if key.textured {
             material["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
         }
+        if key.pbr_maps {
+            material["normalTexture"] = json!({ "index": 1 });
+            material["occlusionTexture"] = json!({ "index": 2 });
+            material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({ "index": 2 });
+            material["pbrMetallicRoughness"]["metallicFactor"] = json!(1.0);
+            material["pbrMetallicRoughness"]["roughnessFactor"] = json!(1.0);
+        }
         let emission = key.emission.map(unq);
         let peak = emission.iter().copied().fold(0.0_f32, f32::max);
         if peak > 0.0 {
@@ -480,6 +533,7 @@ impl Writer {
                 normals: corners.map(|c| geometry.normals[c]).to_vec(),
                 colors: vec![[1.0; 3]; 3],
                 uvs: Vec::new(),
+                tangents: Vec::new(),
                 indices: vec![0, 1, 2],
             };
             let material = self.material(MaterialKey { color: Some(average.map(quantize)), ..*key });
@@ -515,6 +569,16 @@ impl Writer {
                     "type": "VEC2",
                 }));
                 attributes["TEXCOORD_0"] = json!(self.accessors.len() - 1);
+            }
+            if !geometry.tangents.is_empty() {
+                let view = self.view(bytemuck::cast_slice(&geometry.tangents), 34962);
+                self.accessors.push(json!({
+                    "bufferView": view,
+                    "componentType": 5126,
+                    "count": geometry.tangents.len(),
+                    "type": "VEC4",
+                }));
+                attributes["TANGENT"] = json!(self.accessors.len() - 1);
             }
             primitive["material"] = json!(material);
             self.report.vertices += geometry.positions.len();
@@ -569,8 +633,17 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     let mut simplified: Vec<SceneObject> = Vec::new();
     // Baking simplifies by edge collapse itself and keeps the colours in a texture.
     let keep_collision = matches!(options.collision, Collision::Mesh | Collision::PartBoxes);
-    let mut baked = match options.bake_texture {
-        Some(size) => Some(crate::bake::bake(objects, options.max_triangles, size, options.merge, keep_collision)?),
+    let bake_size = options.bake_texture.or(options.bake_pbr.then_some(crate::bake::DEFAULT_SIZE));
+    let mut baked = match bake_size {
+        Some(size) => Some(crate::bake::bake_with_options(
+            objects,
+            options.max_triangles,
+            size,
+            options.merge,
+            keep_collision,
+            options.bake_pbr,
+            options.lods,
+        )?),
         None => None,
     };
     let budget = options.max_triangles.filter(|&b| b < source_triangles && baked.is_none());
@@ -596,6 +669,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         normals: part.normals,
         colors: Vec::new(),
         uvs: part.uvs,
+        tangents: part.tangents,
         indices: part.indices,
     };
     let baked_geometry = |parts: Vec<crate::bake::BakedPart>| {
@@ -634,14 +708,21 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     }
     let (min, max) = bounds(world_points(placement)).unwrap();
 
+    let pbr_maps = baked.as_ref().is_some_and(|b| b.normal_png.is_some() && b.orm_png.is_some());
+    let tex_count = baked.as_ref().map_or(0, |b| 1 + b.normal_png.is_some() as usize + b.orm_png.is_some() as usize);
+    let tex_bytes = baked.as_ref().map_or(0, |b| {
+        b.png.len()
+            + b.normal_png.as_ref().map_or(0, Vec::len)
+            + b.orm_png.as_ref().map_or(0, Vec::len)
+    });
     let mut w = Writer {
         report: ExportReport {
             parts: parts.len(),
             source_triangles,
             size: (max - min).to_array(),
-            textures: baked.is_some() as usize,
+            textures: tex_count,
             texture_size: baked.as_ref().map_or(0, |b| b.size),
-            texture_bytes: baked.as_ref().map_or(0, |b| b.png.len()),
+            texture_bytes: tex_bytes,
             texels_per_metre: baked.as_ref().map_or(0.0, |b| b.texels_per_unit * b.painted as u8 as f32 / options.scale),
             ..Default::default()
         },
@@ -672,11 +753,12 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     // It is node 0, which is where `GODOT_single_root` expects the scene root.
     w.nodes.push(Value::Null);
     let mut children: Vec<usize> = Vec::new();
+    let mut lod0_node: Option<usize> = None;
     if options.merge {
         // One mesh; parts that share a material become one primitive (one draw call).
         let mut groups: Vec<(MaterialKey, Geometry)> = Vec::new();
         for (obj, geometry) in &parts {
-            let key = MaterialKey { textured, ..MaterialKey::of(obj, None, 0.1) };
+            let key = MaterialKey::of(obj, None, 0.1).with_bake(textured, pbr_maps);
             let index = groups.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
                 groups.push((key, Geometry::default()));
                 groups.len() - 1
@@ -687,14 +769,16 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             groups.iter().map(|(key, geometry)| (*key, geometry, !textured)).collect();
         let primitives = w.mesh_primitives(&groups, options.godot);
         let mesh = w.mesh(&options.root_name, primitives);
-        children.push(w.node(json!({ "name": format!("{} Mesh", options.root_name), "mesh": mesh })));
+        let node = w.node(json!({ "name": format!("{} Mesh", options.root_name), "mesh": mesh }));
+        lod0_node = Some(node);
+        children.push(node);
     } else {
         // Every part keeps its name and transform; "Group/Part" names become a parent node.
         let mut group_nodes: Vec<(String, Vec<usize>)> = Vec::new();
         for (obj, geometry) in &parts {
             let matrix = placement * obj.transform.matrix();
             let uniform = if textured { None } else { geometry.uniform_color() };
-            let key = MaterialKey { textured, ..MaterialKey::of(obj, uniform, 0.001) };
+            let key = MaterialKey::of(obj, uniform, 0.001).with_bake(textured, pbr_maps);
             let colored = uniform.is_none() && !textured;
             let (group, name) = match obj.name.split_once('/') {
                 Some((group, name)) if !group.trim().is_empty() && !name.trim().is_empty() => {
@@ -728,6 +812,102 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         for (group, list) in group_nodes {
             children.push(w.node(json!({ "name": group, "children": list })));
         }
+    }
+    // Emit optional simplified LOD levels (1..=3) sharing materials and textures.
+    let mut has_msft_lod = false;
+    let mut lod_node_ids = Vec::new();
+    let lod_count = options.lods.min(3);
+    for level in 1..=lod_count {
+        let factor = 0.5_f32.powi(level as i32);
+        let owned_objs: Vec<SceneObject>;
+        let lod_parts: Vec<(&SceneObject, Geometry)> = match &mut baked {
+            Some(b) => match b.lod_parts.get_mut((level - 1) as usize) {
+                Some(list) => baked_geometry(std::mem::take(list))
+                    .filter(|(_, g)| !g.indices.is_empty())
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => {
+                owned_objs = objects
+                    .iter()
+                    .map(|obj| {
+                        let mut copy = (*obj).clone();
+                        let t = triangles(obj);
+                        if t >= 48 {
+                            let target = ((t as f32) * factor).round().max(12.0) as usize;
+                            if target < t {
+                                crate::modeling_ops::decimate(&mut copy.mesh, target);
+                            }
+                        }
+                        copy
+                    })
+                    .collect();
+                owned_objs
+                    .iter()
+                    .map(|o| (o, part_geometry(o)))
+                    .filter(|(_, g)| !g.indices.is_empty())
+                    .collect()
+            }
+        };
+        if lod_parts.is_empty() {
+            continue;
+        }
+        let tris_before = w.report.triangles;
+        let verts_before = w.report.vertices;
+        let mut lod_tris = 0usize;
+        if options.merge {
+            let mut groups: Vec<(MaterialKey, Geometry)> = Vec::new();
+            for (obj, geometry) in &lod_parts {
+                let key = MaterialKey::of(obj, None, 0.1).with_bake(textured, pbr_maps);
+                let index = groups.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+                    groups.push((key, Geometry::default()));
+                    groups.len() - 1
+                });
+                groups[index].1.append(geometry, placement * obj.transform.matrix());
+            }
+            lod_tris = groups.iter().map(|(_, g)| g.indices.len() / 3).sum();
+            let groups: Vec<(MaterialKey, &Geometry, bool)> =
+                groups.iter().map(|(key, geometry)| (*key, geometry, !textured)).collect();
+            let primitives = w.mesh_primitives(&groups, options.godot);
+            let mesh = w.mesh(&format!("{} LOD{level}", options.root_name), primitives);
+            let node = w.node(json!({ "name": format!("{} Mesh_lod{level}", options.root_name), "mesh": mesh }));
+            lod_node_ids.push(node);
+            children.push(node);
+        } else {
+            let mut level_nodes = Vec::new();
+            for (obj, geometry) in &lod_parts {
+                let matrix = placement * obj.transform.matrix();
+                let uniform = if textured { None } else { geometry.uniform_color() };
+                let key = MaterialKey::of(obj, uniform, 0.001).with_bake(textured, pbr_maps);
+                let colored = uniform.is_none() && !textured;
+                let base_name = obj.name.rsplit('/').next().unwrap_or("Part").trim();
+                let name = format!("{base_name}_lod{level}");
+                lod_tris += geometry.indices.len() / 3;
+                let node = if matrix.determinant() < 0.0 {
+                    let mut flipped = Geometry::default();
+                    flipped.append(geometry, matrix);
+                    let primitives = w.mesh_primitives(&[(key, &flipped, colored)], options.godot);
+                    let mesh = w.mesh(&name, primitives);
+                    w.node(json!({ "name": name, "mesh": mesh }))
+                } else {
+                    let primitives = w.mesh_primitives(&[(key, geometry, colored)], options.godot);
+                    let mesh = w.mesh(&name, primitives);
+                    let mut node = json!({ "name": name, "mesh": mesh });
+                    set_transform(&mut node, matrix);
+                    w.node(node)
+                };
+                level_nodes.push(node);
+            }
+            children.push(w.node(json!({ "name": format!("LOD{level}"), "children": level_nodes })));
+        }
+        // Keep report.triangles/vertices equal to LOD0; report LODs separately.
+        w.report.triangles = tris_before;
+        w.report.vertices = verts_before;
+        w.report.lod_levels.push((level, lod_tris));
+    }
+    if let (Some(lod0), false) = (lod0_node, lod_node_ids.is_empty()) {
+        w.nodes[lod0]["extensions"] = json!({ "MSFT_lod": { "ids": lod_node_ids } });
+        has_msft_lod = true;
     }
     w.report.meshes = w.meshes.len();
 
@@ -792,7 +972,12 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         }
     }
 
-    let image_view = baked.as_ref().map(|baked| w.view(&baked.png, 0));
+    let image_views: Option<(usize, Option<usize>, Option<usize>)> = baked.as_ref().map(|baked| {
+        let color_view = w.view(&baked.png, 0);
+        let normal_view = baked.normal_png.as_ref().map(|png| w.view(png, 0));
+        let orm_view = baked.orm_png.as_ref().map(|png| w.view(png, 0));
+        (color_view, normal_view, orm_view)
+    });
     while w.bin.len() % 4 != 0 {
         w.bin.push(0);
     }
@@ -807,15 +992,30 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         "bufferViews": w.views,
         "accessors": w.accessors,
     });
-    if let Some(view) = image_view {
-        // glTF base colour textures are sRGB-encoded; the bake writes them that way.
-        document["images"] = json!([{ "name": format!("{} colour", options.root_name), "bufferView": view, "mimeType": "image/png" }]);
+    if let Some((color_view, normal_view, orm_view)) = image_views {
+        // glTF base colour is sRGB; normal and ORM maps are linear.
+        let mut images = vec![json!({ "name": format!("{} colour", options.root_name), "bufferView": color_view, "mimeType": "image/png" })];
+        let mut textures = vec![json!({ "sampler": 0, "source": 0 })];
+        if let Some(view) = normal_view {
+            let idx = images.len();
+            images.push(json!({ "name": format!("{} normal", options.root_name), "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "sampler": 0, "source": idx }));
+        }
+        if let Some(view) = orm_view {
+            let idx = images.len();
+            images.push(json!({ "name": format!("{} orm", options.root_name), "bufferView": view, "mimeType": "image/png" }));
+            textures.push(json!({ "sampler": 0, "source": idx }));
+        }
+        document["images"] = json!(images);
         document["samplers"] = json!([{ "magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071 }]);
-        document["textures"] = json!([{ "sampler": 0, "source": 0 }]);
+        document["textures"] = json!(textures);
     }
     let mut extensions = Vec::new();
     if w.emissive_strength {
         extensions.push("KHR_materials_emissive_strength");
+    }
+    if has_msft_lod {
+        extensions.push("MSFT_lod");
     }
     if options.godot {
         // Use our root as the scene root instead of wrapping it in another node.
@@ -986,6 +1186,8 @@ mod tests {
             max_triangles: None,
             godot: false,
             bake_texture: None,
+            bake_pbr: false,
+            lods: 0,
         };
         let (glb, report) = build_glb(&parts, &options).unwrap();
         let doc = document(&glb);
@@ -1405,5 +1607,95 @@ mod tests {
             .find(|n| n["name"].as_str() == Some("Wing-convcolonly"))
             .expect("Wing-convcolonly node");
         assert!(col_node.get("scale").is_none(), "mirrored collision box should be baked without negative scale: {col_node}");
+    }
+
+    #[test]
+    fn bake_pbr_embeds_normal_and_orm_textures_and_merges_different_roughness_into_one_material() {
+        let mut wall = SceneObject::new_mesh(1, "Wall", Mesh::cube(1.0), [0.75, 0.32, 0.24]);
+        wall.roughness = 0.9;
+        wall.metallic = 0.0;
+        wall.pattern = ProceduralPattern::Bricks;
+        wall.secondary_color = [0.55, 0.52, 0.48];
+        wall.texture_scale = 2.0;
+
+        let mut trim = SceneObject::new_mesh(2, "Trim", Mesh::cube(0.3), [0.9, 0.75, 0.35]);
+        trim.transform.translation = Vec3::new(0.0, 0.65, 0.0);
+        trim.roughness = 0.15;
+        trim.metallic = 0.95;
+
+        let options = GltfOptions {
+            merge: true,
+            bake_texture: Some(256),
+            bake_pbr: true,
+            ..Default::default()
+        };
+        let (glb, report) = build_glb(&[&wall, &trim], &options).unwrap();
+        assert_eq!(report.textures, 3);
+        assert_eq!(report.materials, 1, "merged PBR bake should collapse differing roughness/metallic into one material");
+
+        let doc = document(&glb);
+        assert_eq!(doc["images"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["textures"].as_array().unwrap().len(), 3);
+        let mat = &doc["materials"][0];
+        assert_eq!(mat["pbrMetallicRoughness"]["baseColorTexture"]["index"], 0);
+        assert_eq!(mat["normalTexture"]["index"], 1);
+        assert_eq!(mat["occlusionTexture"]["index"], 2);
+        assert_eq!(mat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"], 2);
+        assert!(doc["meshes"][0]["primitives"][0]["attributes"]["TANGENT"].is_number());
+
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin = &glb[20 + json_len + 8..];
+        let image_bytes = |idx: usize| {
+            let view_idx = doc["images"][idx]["bufferView"].as_u64().unwrap() as usize;
+            let view = &doc["bufferViews"][view_idx];
+            let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+            let len = view["byteLength"].as_u64().unwrap() as usize;
+            &bin[start..start + len]
+        };
+
+        let normal_img = image::load_from_memory(image_bytes(1)).unwrap().to_rgb8();
+        let non_flat_normals = normal_img
+            .pixels()
+            .filter(|p| (p[0] as i32 - 128).abs() > 8 || (p[1] as i32 - 128).abs() > 8)
+            .count();
+        assert!(non_flat_normals > 20, "expected brick bump relief in normal map, found {non_flat_normals}");
+
+        let orm_img = image::load_from_memory(image_bytes(2)).unwrap().to_rgb8();
+        let has_rough_dielectric = orm_img.pixels().any(|p| p[1] > 200 && p[2] < 20);
+        let has_shiny_metal = orm_img.pixels().any(|p| p[1] < 60 && p[2] > 210);
+        assert!(has_rough_dielectric, "expected rough dielectric pixels in ORM map");
+        assert!(has_shiny_metal, "expected shiny metallic pixels in ORM map");
+    }
+
+    #[test]
+    fn export_lods_generates_decreasing_triangle_levels() {
+        let sphere = SceneObject::new_mesh(1, "Sphere", Mesh::sphere(1.0, 16, 24), [0.7, 0.7, 0.8]);
+
+        // Unbaked LODs.
+        let (glb, report) = build_glb(
+            &[&sphere],
+            &GltfOptions { merge: true, lods: 2, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(report.lod_levels.len(), 2);
+        let (l1, l2) = (report.lod_levels[0].1, report.lod_levels[1].1);
+        assert!(l1 < report.triangles, "expected LOD1 ({l1}) < LOD0 ({})", report.triangles);
+        assert!(l2 <= l1, "expected LOD2 ({l2}) <= LOD1 ({l1})");
+        let doc = document(&glb);
+        assert!(doc["extensionsUsed"].as_array().unwrap().iter().any(|e| e == "MSFT_lod"));
+        assert!(doc["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "Model Mesh_lod1"));
+        assert!(doc["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "Model Mesh_lod2"));
+
+        // Baked LODs.
+        let (baked_glb, baked_report) = build_glb(
+            &[&sphere],
+            &GltfOptions { merge: true, bake_texture: Some(256), lods: 2, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(baked_report.lod_levels.len(), 2);
+        assert!(baked_report.lod_levels[0].1 < baked_report.triangles);
+        assert!(baked_report.lod_levels[1].1 <= baked_report.lod_levels[0].1);
+        let baked_doc = document(&baked_glb);
+        assert!(baked_doc["extensionsUsed"].as_array().unwrap().iter().any(|e| e == "MSFT_lod"));
     }
 }

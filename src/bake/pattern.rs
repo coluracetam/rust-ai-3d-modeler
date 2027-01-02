@@ -112,6 +112,75 @@ impl Pattern {
         };
         color.to_array()
     }
+
+    /// Scalar relief height in `0.0..=1.0` for normal-map baking of procedural patterns.
+    fn height(&self, point: Vec3, normal: Vec3) -> f32 {
+        use ProceduralPattern::*;
+        let p = point * self.scale;
+        let n = normal.abs();
+        let uv = if n.y > n.x && n.y > n.z {
+            p.xz()
+        } else if n.x > n.z {
+            p.zy()
+        } else {
+            p.xy()
+        };
+        match self.kind {
+            None | MarbleVeins => 0.5,
+            Checker => interior(uv.fract_gl(), 0.06, 0.06),
+            Bricks => {
+                let row = (uv.y * 2.0).floor();
+                let brick = Vec2::new(uv.x + row * 0.5, uv.y * 2.0);
+                interior(brick.fract_gl(), 0.06, 0.09)
+            }
+            StoneBlocks => {
+                let row = (uv.y * 1.4).floor();
+                let jitter = hash31(Vec3::new(row, 1.0, 2.0)) * 0.7;
+                let stone = Vec2::new(uv.x * 0.9 + jitter, uv.y * 1.4);
+                let f = stone.fract_gl();
+                let warp = (fbm3(p * 2.2) - 0.5) * 0.07;
+                let split = smoothstep(0.0, 0.07, (f.x - 0.5 + warp).abs());
+                interior(f, 0.06, 0.07) * split
+            }
+            WoodGrain => {
+                let warp = fbm3(p * 1.5) * 0.65;
+                let radial = (p.xz() + warp).length() * 4.5;
+                smoothstep(-0.6, 0.6, (radial * 6.28318).sin())
+            }
+            HexGrid => {
+                let s = Vec2::new(1.0, 1.7320508);
+                let u = uv * 2.2;
+                let a = ((u / s).fract_gl() - 0.5) * s;
+                let b = (((u - s * 0.5) / s).fract_gl() - 0.5) * s;
+                let g = if a.length_squared() < b.length_squared() { a } else { b };
+                let distance = g.x.abs().max(g.abs().dot(Vec2::new(0.5, 0.8660254)));
+                1.0 - smoothstep(0.43, 0.48, distance)
+            }
+            RuneCircuit => {
+                let grid = (uv * 2.0).fract_gl();
+                let flip = hash31((uv * 2.0).floor().extend(3.0)) > 0.5;
+                let x = if flip { 1.0 - grid.x } else { grid.x };
+                let d = (x + grid.y - 0.5).abs().min((x + grid.y - 1.5).abs());
+                1.0 - smoothstep(0.03, 0.08, d)
+            }
+        }
+    }
+
+    /// Perturbs `normal` using the pattern's height gradient in local space.
+    pub fn bump_normal(&self, point: Vec3, normal: Vec3) -> Vec3 {
+        let n = normal.normalize_or_zero();
+        if n == Vec3::ZERO || matches!(self.kind, ProceduralPattern::None | ProceduralPattern::MarbleVeins) {
+            return n;
+        }
+        let t1 = n.any_orthonormal_vector();
+        let t2 = n.cross(t1).normalize_or_zero();
+        let eps = 0.015 / self.scale.max(0.1);
+        let h0 = self.height(point, n);
+        let dh_du = self.height(point + t1 * eps, n) - h0;
+        let dh_dv = self.height(point + t2 * eps, n) - h0;
+        let strength = 0.55;
+        (n - (t1 * dh_du + t2 * dh_dv) * strength).normalize_or_zero()
+    }
 }
 
 fn smoothstep(low: f32, high: f32, value: f32) -> f32 {
