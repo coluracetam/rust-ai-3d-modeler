@@ -35,7 +35,7 @@ fn ensure_colors(mesh: &mut Mesh) {
 // Polygon triangulation (ear clipping)
 // ---------------------------------------------------------------------------
 
-fn polygon_area(points: &[Vec2]) -> f32 {
+pub fn polygon_area(points: &[Vec2]) -> f32 {
     let n = points.len();
     (0..n)
         .map(|i| points[i].perp_dot(points[(i + 1) % n]))
@@ -68,6 +68,12 @@ pub fn triangulate_polygon(points: &[Vec2]) -> Vec<[usize; 3]> {
                     return false;
                 }
                 let p = points[k];
+                if (p - pa).length_squared() < 1e-12
+                    || (p - pb).length_squared() < 1e-12
+                    || (p - pc).length_squared() < 1e-12
+                {
+                    return false;
+                }
                 (pb - pa).perp_dot(p - pa) >= 0.0
                     && (pc - pb).perp_dot(p - pb) >= 0.0
                     && (pa - pc).perp_dot(p - pc) >= 0.0
@@ -95,12 +101,146 @@ pub fn triangulate_polygon(points: &[Vec2]) -> Vec<[usize; 3]> {
     tris
 }
 
+/// Whether `p` is inside a closed ring.
+pub fn inside_ring(p: Vec2, ring: &[Vec2]) -> bool {
+    let crosses = |i: usize| {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+    };
+    (0..ring.len()).filter(|&i| crosses(i)).count() % 2 == 1
+}
+
+/// Whether sides of these rings cross each other or themselves.
+pub fn rings_cross(rings: &[Vec<Vec2>]) -> bool {
+    let side = |ring: usize, i: usize| (rings[ring][i], rings[ring][(i + 1) % rings[ring].len()]);
+    let all: Vec<(Vec2, Vec2)> = (0..rings.len()).flat_map(|r| (0..rings[r].len()).map(move |i| (r, i))).map(|(r, i)| side(r, i)).collect();
+    let cross = |&(a, b): &(Vec2, Vec2), &(c, d): &(Vec2, Vec2)| {
+        let apart = a.max(b).cmplt(c.min(d)).any() || c.max(d).cmplt(a.min(b)).any();
+        !apart
+            && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) < 0.0
+            && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) < 0.0
+    };
+    all.iter().enumerate().any(|(i, one)| all[i + 1..].iter().any(|other| cross(one, other)))
+}
+
+/// Refuses holes that are not inside `outer`, or that touch it or each other.
+fn check_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Result<(), String> {
+    let (low, high) = outer.iter().fold((outer[0], outer[0]), |(low, high), &p| (low.min(p), high.max(p)));
+    let touching = (high - low).max_element() * 1e-5;
+    let near = |p: Vec2, ring: &[Vec2]| {
+        (0..ring.len()).any(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let t = ((p - a).dot(b - a) / (b - a).length_squared().max(1e-20)).clamp(0.0, 1.0);
+            p.distance(a.lerp(b, t)) < touching
+        })
+    };
+    let meet = |a: &[Vec2], b: &[Vec2]| {
+        a.iter().any(|&p| near(p, b)) || b.iter().any(|&p| near(p, a)) || rings_cross(&[a.to_vec(), b.to_vec()])
+    };
+    for (i, hole) in holes.iter().enumerate() {
+        if meet(hole, outer) {
+            return Err(format!("Hole {} touches the edge of the outline; draw an opening at the edge as part of the outline", i + 1));
+        }
+        if !inside_ring(hole[0], outer) {
+            return Err(format!("Hole {} is outside the outline", i + 1));
+        }
+        for (k, other) in holes[..i].iter().enumerate() {
+            if meet(hole, other) || inside_ring(hole[0], other) || inside_ring(other[0], hole) {
+                return Err(format!("Holes {} and {} overlap", k + 1, i + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Triangulates a polygon with holes, in any winding. The numbers in the triangles count through
+/// the outer ring and then through each hole; the triangles run counter-clockwise.
+pub fn triangulate_polygon_with_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Result<Vec<[usize; 3]>, String> {
+    let points: Vec<Vec2> = outer.iter().chain(holes.iter().flatten()).copied().collect();
+    // The outer ring counter-clockwise, holes clockwise.
+    let ring = |first: usize, points: &[Vec2], ccw: bool| -> Vec<usize> {
+        let ring = first..first + points.len();
+        if (polygon_area(points) >= 0.0) == ccw { ring.collect() } else { ring.rev().collect() }
+    };
+    let mut around = ring(0, outer, true);
+    let mut first = outer.len();
+    let mut cuts: Vec<Vec<usize>> = Vec::new();
+    for hole in holes {
+        let mut hole_ring = ring(first, hole, false);
+        // Starts at its rightmost point.
+        let right = (0..hole_ring.len()).max_by(|&a, &b| points[hole_ring[a]].x.total_cmp(&points[hole_ring[b]].x));
+        hole_ring.rotate_left(right.ok_or("A hole has no points")?);
+        cuts.push(hole_ring);
+        first += hole.len();
+    }
+    // From right to left, so that the way to the outer ring only crosses holes already joined to it.
+    cuts.sort_by(|a, b| points[b[0]].x.total_cmp(&points[a[0]].x));
+    for hole in cuts {
+        let at = bridge_to(&points, &around, points[hole[0]]).ok_or("A hole is not inside the outline")?;
+        let back = [hole[0], around[at]];
+        around.splice(at + 1..at + 1, hole.iter().copied().chain(back));
+    }
+    let outline: Vec<Vec2> = around.iter().map(|&v| points[v]).collect();
+    Ok(triangulate_polygon(&outline).into_iter().map(|t| t.map(|i| around[i])).filter(|[a, b, c]| a != b && b != c && c != a).collect())
+}
+
+/// Where in the ring `around` (counter-clockwise) a straight line from `m`, a point inside it, can go
+/// without crossing it.
+fn bridge_to(points: &[Vec2], around: &[usize], m: Vec2) -> Option<usize> {
+    let n = around.len();
+    let at = |i: usize| points[around[i % n]];
+    // The first side to the right of the point.
+    let mut hit: Option<(f32, usize)> = None;
+    for i in 0..n {
+        let (a, b) = (at(i), at(i + 1));
+        // The inside is on the left, so the side goes up.
+        if a.y <= m.y && b.y > m.y {
+            let x = a.x + (m.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if x >= m.x && hit.is_none_or(|(nearest, _)| x < nearest) {
+                hit = Some((x, i));
+            }
+        }
+    }
+    let (x, side) = hit?;
+    let seen = Vec2::new(x, m.y);
+    // The corner belongs to the ring more than once after a bridge; only one of them looks at `m`.
+    let looks_at = |i: usize| {
+        let (before, here, next) = (at(i + n - 1), at(i), at(i + 1));
+        let (left_of_in, left_of_out) = ((here - before).perp_dot(m - here) >= 0.0, (next - here).perp_dot(m - here) >= 0.0);
+        if (here - before).perp_dot(next - here) >= 0.0 { left_of_in && left_of_out } else { left_of_in || left_of_out }
+    };
+    let end = if at(side).x > at(side + 1).x { side } else { (side + 1) % n };
+    let corner = at(end);
+    // A corner of the ring inside this triangle is in the way; the one at the flattest angle is free.
+    let (a, b, c) = if corner.y < m.y { (m, corner, seen) } else { (m, seen, corner) };
+    let between = |p: Vec2| (b - a).perp_dot(p - a) >= 0.0 && (c - b).perp_dot(p - b) >= 0.0 && (a - c).perp_dot(p - c) >= 0.0;
+    let slope = |i: usize| (at(i).y - m.y).abs() / (at(i).x - m.x).max(1e-12);
+    let in_the_way = (0..n).filter(|&i| at(i) != corner && at(i).x > m.x && between(at(i)) && looks_at(i));
+    let nearest = |&i: &usize, &k: &usize| {
+        slope(i).total_cmp(&slope(k)).then(at(i).distance_squared(m).total_cmp(&at(k).distance_squared(m)))
+    };
+    in_the_way.min_by(nearest).or_else(|| (0..n).find(|&i| at(i) == corner && looks_at(i))).or(Some(end))
+}
+
+/// A closed ring moved inwards by `dist`, or outwards where it runs clockwise (the edge of a hole).
+fn inset_ring(ring: &[Vec2], dist: f32) -> Vec<Vec2> {
+    let n = ring.len();
+    let side = |i: usize| (ring[(i + 1) % n] - ring[i % n]).normalize_or_zero().perp();
+    let corner = |i: usize| {
+        let (a, b) = (side(i + n - 1), side(i));
+        // Mitred; the point of a spike is cut short.
+        ring[i] + (a + b) / (1.0 + a.dot(b)).max(0.25) * dist
+    };
+    (0..n).map(corner).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Generators
 // ---------------------------------------------------------------------------
 
 /// Extrude a 2D outline (`[x, z]` points on the ground plane) upward along Y by `height`.
 /// `top_scale` tapers the top about the outline's centroid; `twist_deg` rotates it.
+#[cfg(test)]
 pub fn extrude_profile(
     profile: &[Vec2],
     height: f32,
@@ -110,53 +250,126 @@ pub fn extrude_profile(
     cap: bool,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
-    let mut outline: Vec<Vec2> = profile.to_vec();
-    if outline.len() >= 2 && outline[0].distance(*outline.last().unwrap()) < 1e-6 {
-        outline.pop();
+    extrude_with_holes(profile, &[], height, top_scale, twist_deg, segments, cap, 0.0, 1, color)
+}
+
+/// `extrude_profile` with `holes` cut through, and the edges at the top and bottom bevelled by
+/// `bevel`, flat with one of `bevel_segments` and round with more.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_with_holes(
+    profile: &[Vec2],
+    holes: &[Vec<Vec2>],
+    height: f32,
+    top_scale: f32,
+    twist_deg: f32,
+    segments: usize,
+    cap: bool,
+    bevel: f32,
+    bevel_segments: usize,
+    color: [f32; 3],
+) -> Result<Mesh, String> {
+    if !height.is_finite() || height.abs() < 1e-6 {
+        return Err("height must be finite and not zero".into());
     }
-    if outline.len() < 3 {
-        return Err("profile needs at least 3 [x, z] points".into());
+    // The outline runs counter-clockwise and holes clockwise, so that the solid is on the left.
+    let ring = |points: &[Vec2], what: &str, ccw: bool| {
+        let mut ring = points.to_vec();
+        if ring.len() >= 2 && ring[0].distance(ring[ring.len() - 1]) < 1e-6 {
+            ring.pop();
+        }
+        if ring.len() < 3 {
+            return Err(format!("{what} needs at least 3 [x, z] points"));
+        }
+        if ring.iter().any(|p| !p.is_finite()) {
+            return Err(format!("The points of {what} must be finite"));
+        }
+        let area = polygon_area(&ring);
+        if area.abs() < 1e-9 {
+            return Err(format!("{what} has no area"));
+        }
+        if (area > 0.0) != ccw {
+            ring.reverse();
+        }
+        Ok(ring)
+    };
+    let mut rings = vec![ring(profile, "profile", true)?];
+    for (i, hole) in holes.iter().enumerate() {
+        rings.push(ring(hole, &format!("Hole {}", i + 1), false)?);
     }
-    if outline.iter().any(|p| !p.is_finite()) || !height.is_finite() || height.abs() < 1e-6 {
-        return Err("profile points and height must be finite, and height non-zero".into());
+    check_holes(&rings[0], &rings[1..])?;
+    if !(bevel.is_finite() && bevel >= 0.0) {
+        return Err("bevel_size must be 0 or more".into());
     }
-    if polygon_area(&outline).abs() < 1e-9 {
-        return Err("profile has no area".into());
+    if bevel > 0.0 && !cap {
+        return Err("bevel_size rounds the edges of the caps, so it needs cap: true".into());
     }
-    let n = outline.len();
-    let segments = if twist_deg.abs() > 1e-3 { segments.clamp(2, 256) } else { segments.clamp(1, 256) };
-    let centroid = outline.iter().copied().sum::<Vec2>() / n as f32;
-    let mut positions = Vec::with_capacity(n * (segments + 1));
-    for s in 0..=segments {
-        let t = s as f32 / segments as f32;
+    let fits = |bevel: f32| {
+        let inset: Vec<Vec<Vec2>> = rings.iter().map(|ring| inset_ring(ring, bevel)).collect();
+        let side = |ring: &[Vec2], i: usize| ring[(i + 1) % ring.len()] - ring[i];
+        let turned = |(was, now): (&Vec<Vec2>, &Vec<Vec2>)| (0..was.len()).any(|i| side(was, i).dot(side(now, i)) <= 0.0);
+        // Some of the height is left for the walls.
+        bevel * 2.0 < height.abs() * 0.999 && !rings.iter().zip(&inset).any(turned)
+            && !rings_cross(&inset[..1])
+            && check_holes(&inset[0], &inset[1..]).is_ok()
+    };
+    if bevel > 0.0 && !fits(bevel) {
+        if rings_cross(&rings[..1]) {
+            return Err("The profile crosses itself, so its edges cannot be bevelled".into());
+        }
+        let most = crate::modeling::widest_that_fits(bevel, fits);
+        return Err(format!("A bevel_size of {bevel} is too large for this profile and height; up to {most} fits here"));
+    }
+
+    // The cross-sections from bottom to top: how far up they are (0 to 1) and how far inwards.
+    let segments = segments.clamp(if twist_deg.abs() > 1e-3 { 2 } else { 1 }, 256);
+    let share = bevel / height.abs();
+    let mut slices: Vec<(f32, f32)> =
+        (0..=segments).map(|s| (share + (1.0 - 2.0 * share) * s as f32 / segments as f32, 0.0)).collect();
+    if bevel > 0.0 {
+        let steps = bevel_segments.clamp(1, 8);
+        let curve = (1..=steps).map(|s| (std::f32::consts::FRAC_PI_2 * s as f32 / steps as f32).sin_cos());
+        for (sin, cos) in curve {
+            slices.push((1.0 - share + share * sin, bevel * (1.0 - cos)));
+            slices.insert(0, (share - share * sin, bevel * (1.0 - cos)));
+        }
+    }
+
+    let centroid = rings[0].iter().copied().sum::<Vec2>() / rings[0].len() as f32;
+    let per_slice: usize = rings.iter().map(Vec::len).sum();
+    let mut positions = Vec::with_capacity(per_slice * slices.len());
+    for &(t, inwards) in &slices {
         let scale = 1.0 + (top_scale - 1.0) * t;
         let (sin, cos) = (twist_deg.to_radians() * t).sin_cos();
-        for p in &outline {
-            let d = (*p - centroid) * scale;
+        for p in rings.iter().flat_map(|ring| if inwards > 0.0 { inset_ring(ring, inwards) } else { ring.clone() }) {
+            let d = (p - centroid) * scale;
             let r = Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + centroid;
             positions.push(Vec3::new(r.x, height * t, r.y));
         }
     }
     let mut faces = Vec::new();
-    for s in 0..segments {
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let (a, b) = (s * n + i, s * n + j);
-            faces.push(vec![a, b, b + n, a + n]);
+    for s in 0..slices.len() - 1 {
+        let mut first = s * per_slice;
+        for n in rings.iter().map(Vec::len) {
+            for i in 0..n {
+                let (a, b) = (first + i, first + (i + 1) % n);
+                faces.push(vec![a, b, b + per_slice, a + per_slice]);
+            }
+            first += n;
         }
     }
     if cap {
-        let top = segments * n;
-        for t in triangulate_polygon(&outline) {
+        let inset: Vec<Vec<Vec2>> = rings.iter().map(|ring| inset_ring(ring, bevel)).collect();
+        let top = (slices.len() - 1) * per_slice;
+        for t in triangulate_polygon_with_holes(&inset[0], &inset[1..])? {
             // Opposite to the side walls along every shared edge.
             faces.push(vec![t[0], t[2], t[1]]);
-            faces.push(vec![top + t[0], top + t[1], top + t[2]]);
+            faces.push(t.map(|v| top + v).to_vec());
         }
     }
     let mut mesh = Mesh::new(positions, faces);
     if cap {
         orient_outward(&mut mesh);
-    } else if polygon_area(&outline) * height > 0.0 {
+    } else if height > 0.0 {
         flip_faces(&mut mesh);
     }
     if top_scale.abs() < 1e-6 {
@@ -582,10 +795,79 @@ pub fn smooth_vertices(mesh: &mut Mesh, strength: f32, iterations: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic 3D noise (used by displace deformer and procedural scripting)
+// ---------------------------------------------------------------------------
+
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+fn value_noise_3d(p: Vec3, seed: u32) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (Vec3::splat(3.0) - f * 2.0);
+    let corner = |dx: i32, dy: i32, dz: i32| -> f32 {
+        let h = hash_u32(
+            ((i.x as i32 + dx) as u32).wrapping_mul(374_761_393)
+                ^ ((i.y as i32 + dy) as u32).wrapping_mul(668_265_263)
+                ^ ((i.z as i32 + dz) as u32).wrapping_mul(2_147_483_647)
+                ^ seed.wrapping_mul(1_597_334_677),
+        );
+        (h as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c000 = corner(0, 0, 0);
+    let c100 = corner(1, 0, 0);
+    let c010 = corner(0, 1, 0);
+    let c110 = corner(1, 1, 0);
+    let c001 = corner(0, 0, 1);
+    let c101 = corner(1, 0, 1);
+    let c011 = corner(0, 1, 1);
+    let c111 = corner(1, 1, 1);
+    let x00 = lerp(c000, c100, u.x);
+    let x10 = lerp(c010, c110, u.x);
+    let x01 = lerp(c001, c101, u.x);
+    let x11 = lerp(c011, c111, u.x);
+    let y0 = lerp(x00, x10, u.y);
+    let y1 = lerp(x01, x11, u.y);
+    lerp(y0, y1, u.z)
+}
+
+/// Deterministic 3D fractal Brownian motion noise in roughly `[-1, 1]`.
+pub fn fbm_noise_3d(p: Vec3, octaves: usize, seed: u64) -> f32 {
+    let octs = octaves.clamp(1, 8);
+    let mut sum = 0.0_f32;
+    let mut amp = 0.5_f32;
+    let mut freq = 1.0_f32;
+    let mut norm = 0.0_f32;
+    let base_seed = (seed ^ (seed >> 32)) as u32;
+    for o in 0..octs {
+        sum += value_noise_3d(p * freq, base_seed.wrapping_add(o as u32 * 97)) * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+fn bernstein(n: usize, i: usize, t: f32) -> f32 {
+    let mut comb = 1.0_f32;
+    for k in 0..i {
+        comb *= (n - k) as f32 / (k + 1) as f32;
+    }
+    comb * t.powi(i as i32) * (1.0 - t).powi((n - i) as i32)
+}
+
+// ---------------------------------------------------------------------------
 // Deformers
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Deform {
     /// Curve the part along `axis` by a total angle, curling toward `toward`.
     Bend { angle_deg: f32, toward: usize },
@@ -593,6 +875,16 @@ pub enum Deform {
     Twist { angle_deg: f32 },
     /// Scale the cross-section from 1 at the start of `axis` to `factor` at the end.
     Taper { factor: f32 },
+    /// Displace vertices along welded normals using deterministic 3D fBm noise.
+    Displace {
+        amplitude: f32,
+        frequency: f32,
+        octaves: usize,
+        seed: u64,
+    },
+    /// 3D Free-Form Deformation (Bernstein-Bezier cage) over the target bounding box.
+    /// `res` is `[nx, ny, nz]` (each 2..=5) and `deltas` has `nx * ny * nz` entries indexed `i + nx * (j + ny * k)`.
+    Lattice { res: [usize; 3], deltas: Vec<Vec3> },
 }
 
 /// Deform the selected faces' vertices (the whole mesh when nothing is selected) in local space.
@@ -622,8 +914,9 @@ pub fn deform(mesh: &mut Mesh, axis: usize, kind: Deform) -> Result<usize, Strin
         min = min.min(mesh.positions[i]);
         max = max.max(mesh.positions[i]);
     }
+    let is_axis_op = matches!(kind, Deform::Bend { .. } | Deform::Twist { .. } | Deform::Taper { .. });
     let length = max[axis] - min[axis];
-    if length < 1e-6 {
+    if is_axis_op && length < 1e-6 {
         return Err("the part has no extent along that axis".into());
     }
     let centre = (min + max) * 0.5;
@@ -669,6 +962,64 @@ pub fn deform(mesh: &mut Mesh, axis: usize, kind: Deform) -> Result<usize, Strin
                 q[axis] = min[axis] + offset * a.sin();
                 q[toward] = centre[toward] + radius - offset * a.cos();
                 mesh.positions[i] = q;
+            }
+        }
+        Deform::Displace {
+            amplitude,
+            frequency,
+            octaves,
+            seed,
+        } => {
+            // Vertices in the same place move together, so that nothing tears.
+            let grid = mesh.weld_grid(1e-5);
+            let mut norm_map: HashMap<(i32, i32, i32), Vec3> = HashMap::new();
+            for (fi, face) in mesh.faces.iter().enumerate() {
+                let area = mesh.face_area_vector(fi);
+                for &vi in face {
+                    *norm_map.entry(grid.place(mesh.positions[vi])).or_default() += area;
+                }
+            }
+            let old = mesh.positions.clone();
+            for &i in &targets {
+                let p = old[i];
+                let dir = norm_map
+                    .get(&grid.place(p))
+                    .copied()
+                    .unwrap_or(Vec3::Y)
+                    .normalize_or(Vec3::Y);
+                let n = fbm_noise_3d(p * frequency, octaves, seed);
+                mesh.positions[i] = p + dir * (n * amplitude);
+            }
+        }
+        Deform::Lattice { res, deltas } => {
+            let [nx, ny, nz] = res;
+            if !(2..=5).contains(&nx) || !(2..=5).contains(&ny) || !(2..=5).contains(&nz) {
+                return Err("lattice resolution must be between 2 and 5 on each axis".into());
+            }
+            if deltas.len() != nx * ny * nz {
+                return Err(format!(
+                    "lattice expected {} offsets ({nx}x{ny}x{nz}), got {}",
+                    nx * ny * nz,
+                    deltas.len()
+                ));
+            }
+            let extent = (max - min).max(Vec3::splat(1e-6));
+            for &vi in &targets {
+                let p = mesh.positions[vi];
+                let uvw = ((p - min) / extent).clamp(Vec3::ZERO, Vec3::ONE);
+                let bx: Vec<f32> = (0..nx).map(|i| bernstein(nx - 1, i, uvw.x)).collect();
+                let by: Vec<f32> = (0..ny).map(|j| bernstein(ny - 1, j, uvw.y)).collect();
+                let bz: Vec<f32> = (0..nz).map(|k| bernstein(nz - 1, k, uvw.z)).collect();
+                let mut shift = Vec3::ZERO;
+                for k in 0..nz {
+                    for j in 0..ny {
+                        let byz = by[j] * bz[k];
+                        for i in 0..nx {
+                            shift += deltas[i + nx * (j + ny * k)] * (bx[i] * byz);
+                        }
+                    }
+                }
+                mesh.positions[vi] = p + shift;
             }
         }
     }
@@ -905,6 +1256,34 @@ pub fn check_mesh(mesh: &Mesh) -> MeshReport {
     }
 }
 
+/// Extract a compacted standalone mesh containing only `keep_faces` (preserving colors & winding).
+pub fn extract_submesh(mesh: &Mesh, keep_faces: &HashSet<usize>) -> Mesh {
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut colors = Vec::new();
+    let mut faces = Vec::new();
+    let mut ordered: Vec<usize> = keep_faces.iter().copied().filter(|&f| f < mesh.faces.len()).collect();
+    ordered.sort_unstable();
+    for fi in ordered {
+        let mut nf = Vec::with_capacity(mesh.faces[fi].len());
+        for &vi in &mesh.faces[fi] {
+            let ni = *remap.entry(vi).or_insert_with(|| {
+                let idx = positions.len();
+                positions.push(mesh.positions[vi]);
+                colors.push(mesh.colors.get(vi).copied().unwrap_or([1.0; 3]));
+                idx
+            });
+            nf.push(ni);
+        }
+        faces.push(nf);
+    }
+    let mut out = Mesh::new(positions, faces);
+    out.colors = colors.into();
+    out.recalculate_normals();
+    out.bump_version();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,6 +1477,123 @@ mod tests {
             let p = m.transform_point3(Vec3::ZERO);
             assert!(p.y.abs() < 1e-4 && p.x.abs() <= 2.001 && p.z.abs() <= 2.001);
         }
+    }
+
+    #[test]
+    fn extrude_with_holes_and_cap_bevel_is_watertight() {
+        let outer = [
+            Vec2::new(-2.0, -2.0),
+            Vec2::new(2.0, -2.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(-2.0, 2.0),
+        ];
+        let hole_a = vec![
+            Vec2::new(-1.2, -0.5),
+            Vec2::new(-0.3, -0.5),
+            Vec2::new(-0.3, 0.5),
+            Vec2::new(-1.2, 0.5),
+        ];
+        let hole_b = vec![
+            Vec2::new(0.3, -0.5),
+            Vec2::new(1.2, -0.5),
+            Vec2::new(1.2, 0.5),
+            Vec2::new(0.3, 0.5),
+        ];
+        // Square 4x4 = 16 minus two 0.9x1.0 holes = 14.2, times height 1.0.
+        let m = extrude_with_holes(&outer, &[hole_a.clone(), hole_b.clone()], 1.0, 1.0, 0.0, 1, true, 0.0, 1, [0.8; 3]).unwrap();
+        let r = check_mesh(&m);
+        assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "{r:?}");
+        assert!((r.signed_volume - 14.2).abs() < 1e-2, "vol={}", r.signed_volume);
+
+        // With smooth 2-segment cap bevel and holes.
+        let mb = extrude_with_holes(&outer, &[hole_a, hole_b], 1.0, 1.0, 0.0, 1, true, 0.1, 2, [0.8; 3]).unwrap();
+        let rb = check_mesh(&mb);
+        assert!(rb.watertight && !rb.inside_out && rb.inconsistent_edges == 0, "{rb:?}");
+        assert!(rb.signed_volume > 12.0 && rb.signed_volume < 14.2, "vol={}", rb.signed_volume);
+    }
+
+    #[test]
+    fn extrude_refuses_what_it_cannot_make() {
+        let square = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(Vec2::from);
+        let hole = |x: f32, y: f32, size: f32| square.map(|p| p * size * 0.5 + Vec2::new(x, y)).to_vec();
+        let make = |holes: &[Vec<Vec2>], bevel: f32| {
+            extrude_with_holes(&square, holes, 0.5, 1.0, 0.0, 1, true, bevel, 2, [1.0; 3]).map(|_| ())
+        };
+        for (holes, bevel, wanted) in [
+            (vec![hole(1.0, 0.0, 0.5)], 0.0, "Hole 1 touches the edge"),
+            // A door drawn as a hole that reaches the floor.
+            (vec![hole(0.0, -0.75, 0.5)], 0.0, "Hole 1 touches the edge"),
+            (vec![hole(3.0, 0.0, 0.5)], 0.0, "Hole 1 is outside"),
+            (vec![hole(0.0, 0.0, 1.0), hole(0.1, 0.1, 0.2)], 0.0, "Holes 1 and 2 overlap"),
+            (vec![hole(-0.4, 0.0, 0.6), hole(0.1, 0.0, 0.6)], 0.0, "Holes 1 and 2 overlap"),
+            (vec![], 0.3, "up to 0.24 fits"),
+            (vec![hole(0.0, 0.0, 1.8)], 0.2, "up to 0.049 fits"),
+        ] {
+            let said = make(&holes, bevel).unwrap_err();
+            assert!(said.contains(wanted), "{said}");
+        }
+        assert!(make(&[hole(-0.4, 0.0, 0.6), hole(0.4, 0.0, 0.6)], 0.05).is_ok());
+    }
+
+    #[test]
+    fn caps_cover_exactly_the_profile_around_any_holes() {
+        let mut rng = Rng::new(7);
+        for round in 0..300 {
+            // A star-shaped outline with a grid of holes, some in every row at the same height.
+            let n = 5 + round % 14;
+            let outer: Vec<Vec2> = (0..n)
+                .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / n as f32) * (2.5 + 2.0 * rng.next_f32()))
+                .collect();
+            let mut holes: Vec<Vec<Vec2>> = Vec::new();
+            for (x, y) in (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x as f32, y as f32))) {
+                let sides = 3 + (rng.next_f32() * 6.0) as usize;
+                let (size, turn) = (0.15 + 0.3 * rng.next_f32(), if round % 2 == 0 { 0.0 } else { rng.next_f32() });
+                let corner = |i: usize| Vec2::from_angle(turn + std::f32::consts::TAU * i as f32 / sides as f32) * size + Vec2::new(x, y);
+                let hole: Vec<Vec2> = (0..sides).map(corner).collect();
+                if rng.next_f32() < 0.7 && check_holes(&outer, std::slice::from_ref(&hole)).is_ok() {
+                    holes.push(hole);
+                }
+            }
+            let made = extrude_with_holes(&outer, &holes, 1.0, 1.0, 0.0, 1, true, 0.0, 1, [1.0; 3]).unwrap();
+            let report = check_mesh(&made);
+            let area = polygon_area(&outer) - holes.iter().map(|h| polygon_area(h)).sum::<f32>();
+            assert!(report.watertight && report.inconsistent_edges == 0, "round {round}: {report:?}");
+            assert!((report.signed_volume - area).abs() < 1e-3, "round {round}: {} {area}", report.signed_volume);
+            // No triangle of the cap may be turned over, which the volume alone would not show.
+            let covered: f32 = (0..made.faces.len()).filter(|&f| made.face_center(f).y > 0.999).map(|f| made.face_area(f)).sum();
+            assert!((covered - area).abs() < 1e-3, "round {round}: {covered} {area}");
+        }
+    }
+
+    #[test]
+    fn displace_and_lattice_deformers_keep_solids_valid() {
+        let mut sphere = Mesh::sphere(1.0, 12, 16);
+        deform(
+            &mut sphere,
+            1,
+            Deform::Displace {
+                amplitude: 0.15,
+                frequency: 2.0,
+                octaves: 3,
+                seed: 42,
+            },
+        )
+        .unwrap();
+        assert!(closed(&sphere));
+
+        let mut cube = Mesh::cube(2.0);
+        subdivide_smooth(&mut cube, 1).unwrap();
+        let mut deltas = vec![Vec3::ZERO; 8];
+        // Pull the +Y top corners outward & up.
+        for k in 0..2 {
+            for i in 0..2 {
+                deltas[i + 2 * (1 + 2 * k)] = Vec3::new(0.0, 0.5, 0.0);
+            }
+        }
+        deform(&mut cube, 1, Deform::Lattice { res: [2, 2, 2], deltas }).unwrap();
+        let (_, hi) = cube.bounds();
+        assert!(hi.y > 1.2);
+        assert!(closed(&cube));
     }
 }
 

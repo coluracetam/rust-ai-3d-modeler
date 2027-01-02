@@ -55,16 +55,20 @@ pub fn bevel_selected(mesh: &mut Mesh, width: f32) -> Result<usize, String> {
         *mesh = done;
         return Ok(edges);
     }
-    let (mut fits, mut folded) = (0.0, width);
+    let fits = widest_that_fits(width, |width| bevel(width).is_ok_and(|(_, done)| done.is_some()));
+    Err(format!("A bevel of {width} is wider than the faces it cuts into; up to {fits} fits here"))
+}
+
+/// The largest width below `too_wide` that `fits`, rounded down to two digits.
+pub fn widest_that_fits(too_wide: f32, fits: impl Fn(f32) -> bool) -> String {
+    let (mut most, mut not) = (0.0, too_wide);
     for _ in 0..24 {
-        let middle = (fits + folded) * 0.5;
-        if bevel(middle)?.1.is_some() { fits = middle } else { folded = middle }
+        let middle = (most + not) * 0.5;
+        if fits(middle) { most = middle } else { not = middle }
     }
-    // Rounded down to two digits.
-    let place = fits.max(1e-9).log10().floor() as i32 - 1;
-    let fits = (fits / 10f32.powi(place)).floor() * 10f32.powi(place);
-    let decimals = (-place).max(0) as usize;
-    Err(format!("A bevel of {width} is wider than the faces it cuts into; up to {fits:.decimals$} fits here"))
+    let place = most.max(1e-9).log10().floor() as i32 - 1;
+    let most = (most / 10f32.powi(place)).floor() * 10f32.powi(place);
+    format!("{most:.0$}", (-place).max(0) as usize)
 }
 
 /// Whether an edge of a face in `before` turned round in `after`, where the same faces come first.
@@ -704,6 +708,44 @@ pub fn sweep(
     end_scale: f32,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
+    sweep_scaled(path, section, closed_path, cap, twist_deg, end_scale, &[], color)
+}
+
+/// Gives the path a point at every `t` (a share of its length), and returns where its points are.
+fn add_stops(path: &mut Vec<Vec3>, closed: bool, stops: impl Iterator<Item = f32>) -> Vec<f32> {
+    let mut length = vec![0.0f32];
+    for i in 1..path.len() + usize::from(closed) {
+        length.push(length[i - 1] + path[i - 1].distance(path[i % path.len()]));
+    }
+    let total = length[length.len() - 1];
+    for at in stops.map(|t| t * total) {
+        let next = length.partition_point(|&l| l < at);
+        let close = |i: usize| (length[i] - at).abs() < total * 1e-4;
+        if next == 0 || next == length.len() || close(next) || close(next - 1) {
+            continue;
+        }
+        let t = (at - length[next - 1]) / (length[next] - length[next - 1]);
+        let point = path[next - 1].lerp(path[next % path.len()], t);
+        path.insert(next, point);
+        length.insert(next, at);
+    }
+    length.truncate(path.len());
+    length.into_iter().map(|l| l / total).collect()
+}
+
+/// `sweep` with a size for the section at some places: `(t, scale)` pairs, where `t` is the share of
+/// the path's length. In between the size changes evenly.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_scaled(
+    path: &[Vec3],
+    section: &[Vec2],
+    closed_path: bool,
+    cap: bool,
+    twist_deg: f32,
+    end_scale: f32,
+    scale_curve: &[(f32, f32)],
+    color: [f32; 3],
+) -> Result<Mesh, String> {
     if path.len() < 2 {
         return Err("A sweep path needs at least two points".into());
     }
@@ -724,6 +766,30 @@ pub fn sweep(
         return Err(format!("A {} needs at least {} different points",
             if closed_path { "closed sweep path" } else { "sweep path" }, if closed_path { 3 } else { 2 }));
     }
+    let mut scales = scale_curve.to_vec();
+    scales.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for &(t, scale) in &scales {
+        if !(0.0..=1.0).contains(&t) || !(scale >= 0.0 && scale.is_finite()) {
+            return Err(format!("scale_curve has [{t}, {scale}]; the first number goes from 0 to 1, the second is 0 or more"));
+        }
+        if scale < 1e-6 && (closed_path || (t > 0.0 && t < 1.0)) {
+            return Err("In scale_curve only the two ends of an open path can be 0, which makes a point".into());
+        }
+    }
+    let scale_at = |t: f32| match scales.iter().position(|key| key.0 >= t) {
+        Some(0) => scales[0].1,
+        None => scales[scales.len() - 1].1,
+        Some(i) => {
+            let ((t0, s0), (t1, s1)) = (scales[i - 1], scales[i]);
+            s0 + (s1 - s0) * (t - t0) / (t1 - t0)
+        }
+    };
+    if closed_path && !scales.is_empty() && (scale_at(0.0) - scale_at(1.0)).abs() > 1e-4 {
+        return Err("On a closed path scale_curve must end at the scale it starts with".into());
+    }
+    // Every size that is given needs a section of its own.
+    let stops = (!scales.is_empty()).then(|| add_stops(&mut path, closed_path, scales.iter().map(|key| key.0)));
+    let n = path.len();
     let direction = |i: usize| (path[(i + 1) % n] - path[i]).normalize();
     // The directions into and out of a point; at the ends of an open path they are the same.
     let around = |i: usize| match i {
@@ -753,14 +819,17 @@ pub fn sweep(
     };
     let mut normal = first;
     let mut positions = Vec::new();
+    let mut pointed = false;
     let m = section.len();
     for i in 0..n {
         let t = tangent(i);
         if i > 0 {
             normal = carried(normal, i - 1);
         }
-        let s = 1.0 + (end_scale - 1.0) * i as f32 / (n - 1) as f32;
-        let twist = (twist_deg * i as f32 / (n - 1) as f32).to_radians() - turned * i as f32 / n as f32;
+        let frac = stops.as_ref().map_or(i as f32 / (n - 1) as f32, |stops| stops[i]);
+        let s = if scales.is_empty() { 1.0 + (end_scale - 1.0) * frac } else { scale_at(frac) };
+        pointed |= s.abs() < 1e-6;
+        let twist = (twist_deg * frac).to_radians() - turned * i as f32 / n as f32;
         let u = Quat::from_axis_angle(t, twist) * normal;
         let v = t.cross(u);
         // The mitre is longer than the section is wide; very sharp corners are cut short.
@@ -783,8 +852,14 @@ pub fn sweep(
         }
     }
     if cap && !closed_path {
-        faces.push((0..m).rev().collect());
-        faces.push(((n - 1) * m..n * m).collect());
+        let turn = |k: usize| (section[(k + 1) % m] - section[k]).perp_dot(section[(k + 2) % m] - section[(k + 1) % m]);
+        let convex = (0..m).all(|k| turn(k) >= 0.0) || (0..m).all(|k| turn(k) <= 0.0);
+        // One face can only show a section without inner corners.
+        let caps = if convex { vec![(0..m).collect()] } else { crate::modeling_ops::triangulate_polygon(section).iter().map(|t| t.to_vec()).collect() };
+        for cap in caps {
+            faces.push(cap.iter().rev().copied().collect());
+            faces.push(cap.iter().map(|k| (n - 1) * m + k).collect());
+        }
     }
     let mut mesh = Mesh::new(positions, faces);
     let outward = if closed_path || cap {
@@ -796,8 +871,8 @@ pub fn sweep(
     if !outward {
         flip_faces(&mut mesh);
     }
-    if end_scale.abs() < 1e-6 {
-        // The last section is a single point, so its cap and one side of its faces are empty.
+    if pointed {
+        // A section at the end is a single point, so its cap and one side of its faces are empty.
         crate::modeling_ops::weld(&mut mesh, 1e-6);
     }
     Ok(finish(mesh, color))

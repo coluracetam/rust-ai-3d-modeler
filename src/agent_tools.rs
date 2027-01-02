@@ -8,8 +8,9 @@ use crate::mesh::{Mesh, SimilarBy};
 use crate::modeling_ops as ops;
 use crate::renderer::{ViewportShading, render_views_headless, save_rgba_image};
 use crate::scene::{Scene, SceneObject, SelectionVolume};
+use crate::solids;
 use crate::ui::UiState;
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,6 +25,8 @@ pub const GEOMETRY: &[&str] = &[
     "scatter_object",
     "paint_faces",
     "set_texture",
+    "join_objects",
+    "separate_object",
 ];
 /// `edit_mesh` operations with lengths or angles. They run on the part at the size it has in the
 /// scene, so a cube stretched into a board is edited like a real board.
@@ -39,6 +42,8 @@ pub const REAL_SIZE_OPS: &[&str] = &[
     "weld",
     "merge_vertices",
     "decimate",
+    "bevel_edges",
+    "solidify",
 ];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
@@ -48,6 +53,8 @@ pub const HEAVY: &[&str] = &[
     "deform_object",
     "scatter_object",
     "paint_faces",
+    "join_objects",
+    "separate_object",
     "capture_views",
     "check_mesh",
     "batch",
@@ -385,19 +392,6 @@ fn points3(v: &Value) -> Vec<Vec3> {
         .unwrap_or_default()
 }
 
-fn points2(v: &Value) -> Vec<Vec2> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    let p = p.as_array()?;
-                    Some(Vec2::new(p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn place_new_object(scene: &mut Scene, idx: usize, args: &Value) -> Value {
     if args["name"].is_null() {
         scene.make_name_free(idx);
@@ -474,6 +468,29 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
             }
             Ok(message)
         }
+        "bevel_edges" => {
+            let segments = usize_arg(args, "segments", 1);
+            let selected_only = bool_arg(args, "selected_only", !mesh.selected_faces.is_empty());
+            let angle = f32_arg(args, "angle_deg", if selected_only { 1.0 } else { 30.0 });
+            let edges = solids::bevel_edges(mesh, f32_arg(args, "width", 0.03), segments, angle, selected_only);
+            edges.map(|n| format!("bevelled {n} edges{}", if selected_only { " of the selected faces" } else { "" }))
+        }
+        "solidify" => {
+            let thickness = f32_arg(args, "thickness", 0.05);
+            let selected_only = bool_arg(args, "selected_only", !mesh.selected_faces.is_empty());
+            let rim = solids::solidify(mesh, thickness, f32_arg(args, "offset", 0.0), selected_only);
+            let of = if selected_only { "the selected faces" } else { "the part" };
+            rim.map(|rim| format!("gave {of} walls {thickness} thick, with {rim} faces closing open edges"))
+        }
+        "bisect" => {
+            let (front, back) = (bool_arg(args, "clear_outer", false), bool_arg(args, "clear_inner", false));
+            let (point, normal) = (parse_vec3(&args["plane_point"], Vec3::ZERO), parse_vec3(&args["plane_normal"], Vec3::Y));
+            let close = bool_arg(args, "fill", front || back);
+            solids::bisect(mesh, point, normal, back, front, close).map(|cut| {
+                let open = if cut.open { "; the cut stays open, because the part is open there" } else { "" };
+                format!("cut along the plane, from {} to {} faces{open}", cut.faces_before, cut.faces)
+            })
+        }
         "invert_selection" => {
             mesh.invert_selection();
             Ok(format!("{} faces selected", mesh.selected_faces.len()))
@@ -494,7 +511,7 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
     })
 }
 
-pub const EXTRA_EDIT_OPS: &str = "bridge, fill_holes, weld, flip_normals, smooth, subdivide_smooth, decimate, invert_selection, grow_selection, shrink_selection";
+pub const EXTRA_EDIT_OPS: &str = "bridge, fill_holes, weld, flip_normals, smooth, subdivide_smooth, decimate, bevel_edges, solidify, bisect, invert_selection, grow_selection, shrink_selection";
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch(
@@ -1000,15 +1017,7 @@ pub fn dispatch(
 
         "add_extrude" => {
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
-            let mesh = tri!(ops::extrude_profile(
-                &points2(&args["profile"]),
-                f32_arg(args, "height", 1.0),
-                f32_arg(args, "top_scale", 1.0),
-                f32_arg(args, "twist_deg", 0.0),
-                usize_arg(args, "segments", if f32_arg(args, "twist_deg", 0.0).abs() > 1e-3 { 16 } else { 1 }),
-                bool_arg(args, "cap", true),
-                [1.0; 3],
-            ));
+            let mesh = tri!(crate::generators::extrude(args));
             history.record("MCP: add_extrude", scene);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Extrusion");
             let idx = scene.add_mesh_object(name, mesh, color);
@@ -1019,16 +1028,7 @@ pub fn dispatch(
 
         "add_loft" => {
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
-            let sections: Vec<Vec<Vec3>> = args["sections"]
-                .as_array()
-                .map(|a| a.iter().map(points3).collect())
-                .unwrap_or_default();
-            let mesh = tri!(ops::loft(
-                &sections,
-                bool_arg(args, "cap", true),
-                bool_arg(args, "closed", false),
-                [1.0; 3],
-            ));
+            let mesh = tri!(crate::generators::loft(args));
             history.record("MCP: add_loft", scene);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Loft");
             let idx = scene.add_mesh_object(name, mesh, color);
@@ -1050,8 +1050,70 @@ pub fn dispatch(
                 },
                 "twist" => ops::Deform::Twist { angle_deg: f32_arg(args, "angle_deg", 45.0) },
                 "taper" => ops::Deform::Taper { factor: f32_arg(args, "factor", 0.5) },
+                "displace" | "noise" => ops::Deform::Displace {
+                    amplitude: f32_arg(args, "amplitude", 0.1),
+                    frequency: f32_arg(args, "frequency", 2.0),
+                    octaves: usize_arg(args, "octaves", 3),
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(1),
+                },
+                "lattice" | "ffd" => {
+                    let res_arr = args
+                        .get("resolution")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_u64())
+                                .map(|x| x as usize)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|| vec![2, 2, 2]);
+                    if res_arr.len() != 3 {
+                        return Some(IpcResponse::error("lattice resolution must be [nx, ny, nz] (each 2..5)"));
+                    }
+                    let res = [res_arr[0], res_arr[1], res_arr[2]];
+                    if res.iter().any(|&r| !(2..=5).contains(&r)) {
+                        return Some(IpcResponse::error("lattice resolution entries must be between 2 and 5"));
+                    }
+                    let total = res[0] * res[1] * res[2];
+                    let mut deltas = if let Some(arr) = args.get("offsets").and_then(|v| v.as_array()) {
+                        let v: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, Vec3::ZERO)).collect();
+                        if v.len() != total {
+                            return Some(IpcResponse::error(format!(
+                                "lattice offsets needs {total} [dx,dy,dz] entries for {}x{}x{}, got {}",
+                                res[0], res[1], res[2], v.len()
+                            )));
+                        }
+                        v
+                    } else {
+                        vec![Vec3::ZERO; total]
+                    };
+                    if let Some(pts) = args.get("points").and_then(|v| v.as_array()) {
+                        for item in pts {
+                            let Some(ijk) = item.get("ijk").and_then(|v| v.as_array()) else {
+                                return Some(IpcResponse::error("each lattice point needs 'ijk': [i, j, k] and 'delta': [dx, dy, dz]"));
+                            };
+                            let (Some(i), Some(j), Some(k)) = (
+                                ijk.first().and_then(|v| v.as_u64()).map(|v| v as usize),
+                                ijk.get(1).and_then(|v| v.as_u64()).map(|v| v as usize),
+                                ijk.get(2).and_then(|v| v.as_u64()).map(|v| v as usize),
+                            ) else {
+                                return Some(IpcResponse::error("lattice point 'ijk' must be 3 non-negative integers"));
+                            };
+                            if i >= res[0] || j >= res[1] || k >= res[2] {
+                                return Some(IpcResponse::error(format!(
+                                    "lattice point ijk=[{i},{j},{k}] is out of range for resolution {:?}",
+                                    res
+                                )));
+                            }
+                            deltas[i + res[0] * (j + res[1] * k)] = parse_vec3(&item["delta"], Vec3::ZERO);
+                        }
+                    }
+                    ops::Deform::Lattice { res, deltas }
+                }
                 other => {
-                    return Some(IpcResponse::error(format!("Unknown mode '{other}'. Use bend, twist or taper.")));
+                    return Some(IpcResponse::error(format!(
+                        "Unknown mode '{other}'. Use bend, twist, taper, displace or lattice."
+                    )));
                 }
             };
             if scene.objects[idx].voxel_grid.is_some() {
@@ -1073,6 +1135,14 @@ pub fn dispatch(
                 format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
                 json!({"object_id": obj.id, "vertices_moved": moved, "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
             )
+        }
+
+        // --------------------------------------------------------- join / separate
+        "join_objects" | "separate_object" => {
+            let act = if req.tool == "join_objects" { crate::pieces::join } else { crate::pieces::separate };
+            let answer = tri!(act(scene, history, args));
+            ui_state.status_message = answer.message.clone();
+            answer
         }
 
         "align_object" => {

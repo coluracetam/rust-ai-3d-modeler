@@ -371,6 +371,7 @@ mod tests {
             "boolean" => json!({"tool_object_id": other}),
             "align_object" => json!({"target_object_id": other}),
             "deform_object" => json!({"mode": "bend"}),
+            "add_extrude" | "add_lathe" | "add_sweep" => json!({"profile": [[0, 0], [1, 0], [1, 1]]}),
             "select_faces" => json!({"mode": "all"}),
             "set_texture" => json!({"text": "A", "side": "front"}),
             "sculpt_stroke" => json!({"point": [1, 1, 1]}),

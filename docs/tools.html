@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Every agent tool · Anima Engine</title>
-<meta name="description" content="All 73 tools that Anima Engine gives an AI agent, with everything each one accepts.">
+<meta name="description" content="All 75 tools that Anima Engine gives an AI agent, with everything each one accepts.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="guide/icon.svg" type="image/svg+xml">
 <link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -86,6 +86,8 @@
       <li><a href="#edit_mesh">edit_mesh</a></li>
       <li><a href="#boolean">boolean</a></li>
       <li><a href="#deform_object">deform_object</a></li>
+      <li><a href="#join_objects">join_objects</a></li>
+      <li><a href="#separate_object">separate_object</a></li>
       <li><a href="#sculpt_stroke">sculpt_stroke</a></li>
       <li><a href="#voxel_brush">voxel_brush</a></li>
       <li><a href="#voxel_remesh">voxel_remesh</a></li>
@@ -138,7 +140,7 @@
 
 <main id="content">
 <h1>Every agent tool</h1>
-<p>These are the 73 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
+<p>These are the 75 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
 <ul>
   <li><b>Lengths</b> are in metres, and Y points up. Angles are in degrees.</li>
   <li><b>Colours</b> are red, green and blue, each from 0 to 1.</li>
@@ -424,16 +426,23 @@
 <tr><td><code>subdivisions</code></td><td>whole number, at most 512</td><td>Segment/ring count or voxel grid resolution (default 16; 12..64 for voxel_sphere).</td></tr>
 </tbody></table></div>
 <h3 id="add_extrude"><code>add_extrude</code></h3>
-<p>Extrude a 2D outline into a solid: floor plans, walls, brackets, gears, letters, plates, any prism. <code>profile</code> is [[x,z], ...] on the ground plane (convex or concave, either winding, do not repeat the first point); the solid rises along +Y by <code>height</code>. top_scale tapers the top (0.5 = half size, 0.01 = a point), twist_deg rotates it.</p>
+<p>Extrude a 2D outline into a solid: floor plans, walls with windows, brackets, gears, letters, plates, any prism. Give the outline on the ground plane as one of <code>profile</code> ([[x,z], ...], convex or concave, either winding, do not repeat the first point), <code>profile_shape</code> or <code>profile_commands</code>; <code>holes</code> are cut through it. The solid rises along +Y by <code>height</code>. top_scale tapers the top (0.5 = half size, 0 = a point), twist_deg rotates it, bevel_size takes the edge off the top and the bottom.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>height</code> <b>needed</b></td><td>number</td><td>How tall it is, 1 by default.</td></tr>
-<tr><td><code>profile</code> <b>needed</b></td><td>list of points</td><td>The outline seen from above, as pairs of X and Z.</td></tr>
+<tr><td><code>bevel_segments</code></td><td>whole number from 1 to 8</td><td>Steps of that bevel: 1 is flat (default), more are round.</td></tr>
+<tr><td><code>bevel_size</code></td><td>number, at least 0</td><td>Width of a bevel around the top and the bottom, default 0.</td></tr>
 <tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
 <tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>curve</code></td><td><code>polyline</code>, <code>catmull_rom</code>, <code>bezier</code></td><td>How to join the points of <code>profile</code> and of holes given as points: straight lines (default), a smooth curve through all of them, or cubic Bezier pieces (point, handle, handle, point, ...).</td></tr>
+<tr><td><code>curve_steps</code></td><td>whole number, at least 1</td><td>Steps of every curved piece, default 8.</td></tr>
+<tr><td><code>holes</code></td><td>list of items</td><td>Openings inside the outline, each [[x,z], ...] or an object like profile_shape. They must not touch the edge or each other.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
 <tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>profile</code></td><td>list of points</td><td>The outline seen from above, as pairs of X and Z.</td></tr>
+<tr><td><code>profile_commands</code></td><td>list of items</td><td>An outline drawn piece by piece: {cmd: move, to}, {cmd: line, to}, {cmd: quad, c, to}, {cmd: cubic, c1, c2, to}, {cmd: arc, center, radius, start_deg, end_deg}. Curves take steps.</td></tr>
+<tr><td><code>profile_shape</code></td><td>group of values</td><td>An outline by its kind instead of its points. circle: radius, segments. ellipse: rx, ry, segments. polygon: sides, radius. rounded_rect: width, height, radius, corner_segments. star: points, outer_radius, inner_radius. gear: teeth, outer_radius, inner_radius, tooth_width (0..1, how much of the rim is teeth). arch (stands on 0, for doors and windows): width, height, arch_height, segments. center [x, y] moves it.</td></tr>
 <tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
 <tr><td><code>scale</code></td><td>3 numbers</td><td>Stretch along X, Y and Z, 1 by default.</td></tr>
 <tr><td><code>segments</code></td><td>whole number</td><td>Steps along the height (default 1, or 16 when twisting).</td></tr>
@@ -441,21 +450,24 @@
 <tr><td><code>twist_deg</code></td><td>number</td><td>How far the top is turned against the bottom.</td></tr>
 </tbody></table></div>
 <h3 id="add_lathe"><code>add_lathe</code></h3>
-<p>Create a solid of revolution (vase, column, bowl, wheel, finial) by revolving a profile of [radius, height] points around the local Y axis. Points with radius 0 close the ends.</p>
+<p>Create a solid of revolution (vase, column, bowl, wheel, finial) by revolving a profile of [radius, height] points around the local Y axis. Points with radius 0 close the ends. Pass the profile as <code>profile</code> points, smooth with <code>curve</code>, or as <code>profile_commands</code>.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>profile</code> <b>needed</b></td><td>list of points</td><td>[[radius, height], ...]. End with the first point again for a ring, such as a tyre or a frame.</td></tr>
 <tr><td><code>angle_deg</code></td><td>number</td><td>How far to turn, default 360. Negative turns the other way.</td></tr>
 <tr><td><code>cap</code></td><td>true or false</td><td>Make it solid up to the axis: flat caps on open ends, and cut faces when angle_deg is less than 360 (default true). Use false for a thin curved wall.</td></tr>
 <tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>curve</code></td><td><code>polyline</code>, <code>catmull_rom</code>, <code>bezier</code></td><td>How to join the points of <code>profile</code>: straight lines (default), a smooth curve through all of them, or cubic Bezier pieces (point, handle, handle, point, ...).</td></tr>
+<tr><td><code>curve_steps</code></td><td>whole number, at least 1</td><td>Steps of every curved piece, default 8.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
 <tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>profile</code></td><td>list of points</td><td>[[radius, height], ...]. End with the first point again for a ring, such as a tyre or a frame.</td></tr>
+<tr><td><code>profile_commands</code></td><td>list of items</td><td>An outline drawn piece by piece: {cmd: move, to}, {cmd: line, to}, {cmd: quad, c, to}, {cmd: cubic, c1, c2, to}, {cmd: arc, center, radius, start_deg, end_deg}. Curves take steps.</td></tr>
 <tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
 <tr><td><code>segments</code></td><td>whole number</td><td>Steps around the axis, 32 by default. More is rounder.</td></tr>
 </tbody></table></div>
 <h3 id="add_sweep"><code>add_sweep</code></h3>
-<p>Create a tube, rail, branch, cable, handle or molding by sweeping a cross-section along a 3D path. Use <code>radius</code>+<code>sides</code> for a round tube or <code>profile</code> ([[x, y], ...], counter-clockwise) for a custom section. Supports closed loops, twist and tapering via end_scale.</p>
+<p>Create a tube, rail, branch, cable, handle or molding by sweeping a cross-section along a 3D path. Use <code>radius</code>+<code>sides</code> for a round tube, or one of <code>profile</code> ([[x, y], ...]), <code>profile_shape</code> and <code>profile_commands</code> for another section. <code>curve</code> makes the path smooth. Supports closed loops, twist, tapering via end_scale and a changing thickness via scale_curve.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -463,17 +475,23 @@
 <tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
 <tr><td><code>closed</code></td><td>true or false</td><td>Join the end to the start, for a ring.</td></tr>
 <tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>curve</code></td><td><code>polyline</code>, <code>catmull_rom</code>, <code>bezier</code></td><td>How to join the points of <code>path</code>: straight lines (default), a smooth curve through all of them, or cubic Bezier pieces (point, handle, handle, point, ...).</td></tr>
+<tr><td><code>curve_steps</code></td><td>whole number, at least 1</td><td>Steps of every curved piece of the path and the section, default 8.</td></tr>
 <tr><td><code>end_scale</code></td><td>number</td><td>Size at the end compared with the start, 1 by default.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
 <tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
 <tr><td><code>profile</code></td><td>list of points</td><td>The cross-section, as pairs of numbers. For a round one, use <code>radius</code>.</td></tr>
+<tr><td><code>profile_commands</code></td><td>list of items</td><td>An outline drawn piece by piece: {cmd: move, to}, {cmd: line, to}, {cmd: quad, c, to}, {cmd: cubic, c1, c2, to}, {cmd: arc, center, radius, start_deg, end_deg}. Curves take steps.</td></tr>
+<tr><td><code>profile_curve</code></td><td><code>polyline</code>, <code>catmull_rom</code>, <code>bezier</code></td><td>How to join the points of <code>profile</code>: straight lines (default), a smooth curve through all of them, or cubic Bezier pieces (point, handle, handle, point, ...).</td></tr>
+<tr><td><code>profile_shape</code></td><td>group of values</td><td>An outline by its kind instead of its points. circle: radius, segments. ellipse: rx, ry, segments. polygon: sides, radius. rounded_rect: width, height, radius, corner_segments. star: points, outer_radius, inner_radius. gear: teeth, outer_radius, inner_radius, tooth_width (0..1, how much of the rim is teeth). arch (stands on 0, for doors and windows): width, height, arch_height, segments. center [x, y] moves it.</td></tr>
 <tr><td><code>radius</code></td><td>number above 0</td><td>Half the thickness, 0.1 by default.</td></tr>
 <tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale_curve</code></td><td>list of points</td><td>[[t, scale], ...]: the size of the section at shares of the path's length from 0 to 1, instead of end_scale. A scale of 0 at an end makes a point.</td></tr>
 <tr><td><code>sides</code></td><td>whole number</td><td>Corners of the round cross-section, 12 by default.</td></tr>
 <tr><td><code>twist_deg</code></td><td>number</td><td>How far it turns around itself on the way.</td></tr>
 </tbody></table></div>
 <h3 id="add_loft"><code>add_loft</code></h3>
-<p>Skin a surface through cross-sections: hulls, bottles, fuselages, limbs, transitions between shapes. <code>sections</code> is a list of rings, each [[x,y,z], ...] with the same number of points in the same winding order, listed from one end to the other. cap closes the ends; closed joins the last section back to the first.</p>
+<p>Skin a surface through cross-sections: hulls, bottles, fuselages, limbs, transitions between shapes. <code>sections</code> is a list of rings, each [[x,y,z], ...] in the same winding order and starting on the same side, listed from one end to the other. Rings with fewer points than the others get more. cap closes the ends; closed joins the last section back to the first.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -481,8 +499,11 @@
 <tr><td><code>cap</code></td><td>true or false</td><td>Close the ends. On by default.</td></tr>
 <tr><td><code>closed</code></td><td>true or false</td><td>Join the last ring to the first.</td></tr>
 <tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>curve</code></td><td><code>polyline</code>, <code>catmull_rom</code>, <code>bezier</code></td><td>How to join the points of every ring: straight lines (default), a smooth curve through all of them, or cubic Bezier pieces (point, handle, handle, point, ...).</td></tr>
+<tr><td><code>curve_steps</code></td><td>whole number, at least 1</td><td>Steps of every curved piece, default 6.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>A name for the new part.</td></tr>
 <tr><td><code>position</code></td><td>3 numbers</td><td>Where it goes: X, Y and Z in metres.</td></tr>
+<tr><td><code>resample_points</code></td><td>whole number from 3 to 512</td><td>Give every ring this many points, spread evenly.</td></tr>
 <tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
 <tr><td><code>scale</code></td><td>3 numbers</td><td>Stretch along X, Y and Z, 1 by default.</td></tr>
 </tbody></table></div>
@@ -611,30 +632,40 @@
 <section id="change-a-shape">
 <h2>Change a shape</h2>
 <h3 id="edit_mesh"><code>edit_mesh</code></h3>
-<p>Perform polygonal mesh modeling operations: select faces by index or normal direction, extrude faces (each connected region along its own normal), inset faces, bevel (chamfer) the border of the selected region by <code>width</code>, loop-cut/subdivide, or translate/rotate/scale/delete selected faces. Also: bridge (join exactly two selected faces of equal corner count with a tube of quads), fill_holes (cap open boundaries), weld (merge duplicate vertices within <code>tolerance</code>), flip_normals (selected faces, or all), smooth (relax selected vertices: <code>strength</code>, <code>iterations</code>), subdivide_smooth (Catmull-Clark rounding, <code>levels</code> 1-4), decimate (thin the part to <code>ratio</code> of its triangles or to a number of <code>triangles</code>, keeping corners, silhouette and painted borders), and invert_selection / grow_selection / shrink_selection (<code>steps</code>).</p>
+<p>Perform polygonal mesh modeling operations: select faces by index or normal direction, extrude faces (each connected region along its own normal), inset faces, bevel (chamfer) the border of the selected region by <code>width</code>, bevel_edges (bevel every edge sharper than <code>angle_deg</code>, flat or rounded with <code>segments</code>; closed parts stay closed), solidify (give an open surface or the selected faces walls of <code>thickness</code>), bisect (cut along a plane, and with clear_inner or clear_outer take one side away), loop-cut/subdivide, or translate/rotate/scale/delete selected faces. Also: bridge (join exactly two selected faces of equal corner count with a tube of quads), fill_holes (cap open boundaries), weld (merge duplicate vertices within <code>tolerance</code>), flip_normals (selected faces, or all), smooth (relax selected vertices: <code>strength</code>, <code>iterations</code>), subdivide_smooth (Catmull-Clark rounding, <code>levels</code> 1-4), decimate (thin the part to <code>ratio</code> of its triangles or to a number of <code>triangles</code>, keeping corners, silhouette and painted borders), and invert_selection / grow_selection / shrink_selection (<code>steps</code>).</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>operation</code> <b>needed</b></td><td><code>select_by_normal</code>, <code>select_all</code>, <code>clear_selection</code>, <code>extrude</code>, <code>inset</code>, <code>bevel</code>, <code>subdivide</code>, <code>translate_selected</code>, <code>scale_selected</code>, <code>rotate_selected</code>, <code>delete_selected</code>, <code>bridge</code>, <code>fill_holes</code>, <code>weld</code>, <code>flip_normals</code>, <code>smooth</code>, <code>subdivide_smooth</code>, <code>decimate</code>, <code>invert_selection</code>, <code>grow_selection</code>, <code>shrink_selection</code></td><td>Mesh editing operation to perform. Lengths are in meters at the size the part has in the scene, also when its scale stretched it; directions follow the part's own axes.</td></tr>
+<tr><td><code>operation</code> <b>needed</b></td><td><code>select_by_normal</code>, <code>select_all</code>, <code>clear_selection</code>, <code>extrude</code>, <code>inset</code>, <code>bevel</code>, <code>bevel_edges</code>, <code>solidify</code>, <code>bisect</code>, <code>subdivide</code>, <code>translate_selected</code>, <code>scale_selected</code>, <code>rotate_selected</code>, <code>delete_selected</code>, <code>bridge</code>, <code>fill_holes</code>, <code>weld</code>, <code>flip_normals</code>, <code>smooth</code>, <code>subdivide_smooth</code>, <code>decimate</code>, <code>invert_selection</code>, <code>grow_selection</code>, <code>shrink_selection</code></td><td>Mesh editing operation to perform. Lengths are in meters at the size the part has in the scene, also when its scale stretched it; directions follow the part's own axes.</td></tr>
+<tr><td><code>angle_deg</code></td><td>number from 0 to 180</td><td>'bevel_edges' bevels edges where the surface turns by at least this angle (default 30, or any angle when it is for selected faces).</td></tr>
+<tr><td><code>clear_inner</code></td><td>true or false</td><td>'bisect' takes away what is behind the plane.</td></tr>
+<tr><td><code>clear_outer</code></td><td>true or false</td><td>'bisect' takes away what is in front of the plane, where plane_normal points.</td></tr>
 <tr><td><code>delta</code></td><td>3 numbers</td><td>Translation vector [dx, dy, dz] in meters along the part's own axes, for 'translate_selected'.</td></tr>
 <tr><td><code>depth</code></td><td>number</td><td>Inset depth offset along normal in meters (for 'inset', default 0.0).</td></tr>
 <tr><td><code>distance</code></td><td>number</td><td>Extrusion distance along normal in meters (for 'extrude', default 0.45).</td></tr>
+<tr><td><code>fill</code></td><td>true or false</td><td>'bisect' closes the cut with a face (default true when a side is taken away).</td></tr>
 <tr><td><code>inset_factor</code></td><td>number</td><td>Inset proportion in 0.05..0.90 (for 'inset', default 0.28).</td></tr>
 <tr><td><code>iterations</code></td><td>whole number</td><td>Passes for 'smooth' (default 2).</td></tr>
 <tr><td><code>levels</code></td><td>whole number</td><td>Rounds of 'subdivide_smooth' (default 1, max 4).</td></tr>
 <tr><td><code>min_dot</code></td><td>number</td><td>Minimum dot product threshold for select_faces_by_normal (default 0.65).</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>offset</code></td><td>number from -1 to 1</td><td>Where 'solidify' puts the walls: -1 behind the surface, 0 half on each side (default), 1 in front of it.</td></tr>
+<tr><td><code>plane_normal</code></td><td>3 numbers</td><td>The direction the plane for 'bisect' faces, in the part's local space (default up).</td></tr>
+<tr><td><code>plane_point</code></td><td>3 numbers</td><td>A point of the plane for 'bisect', in the part's local space (default its origin).</td></tr>
 <tr><td><code>ratio</code></td><td>number</td><td>Fraction of the triangles to keep for 'decimate' (default 0.5).</td></tr>
 <tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>Euler angles [rx, ry, rz] in degrees for 'rotate_selected'.</td></tr>
 <tr><td><code>scale</code></td><td>3 numbers</td><td>Scale factor [sx, sy, sz] for 'scale_selected'.</td></tr>
+<tr><td><code>segments</code></td><td>whole number from 1 to 6</td><td>Steps of a 'bevel_edges' bevel: 1 is flat (default), more are round.</td></tr>
 <tr><td><code>select_faces</code></td><td>list of whole numbers</td><td>Optional list of face indices to select prior to executing the operation.</td></tr>
 <tr><td><code>select_faces_by_normal</code></td><td>3 numbers</td><td>Optional direction vector [nx, ny, nz] to select faces pointing in that direction (e.g. [0, 1, 0] for top faces).</td></tr>
+<tr><td><code>selected_only</code></td><td>true or false</td><td>Use 'bevel_edges' only on the edges of the selected faces, and 'solidify' only on these faces (default true when faces are selected).</td></tr>
 <tr><td><code>steps</code></td><td>whole number</td><td>Rings for grow_selection / shrink_selection (default 1).</td></tr>
 <tr><td><code>strength</code></td><td>number</td><td>0..1 for 'smooth' (default 0.5).</td></tr>
+<tr><td><code>thickness</code></td><td>number above 0</td><td>Thickness of the walls in meters for 'solidify' (default 0.05).</td></tr>
 <tr><td><code>tolerance</code></td><td>number</td><td>Merge distance for 'weld' (default 0.0001).</td></tr>
 <tr><td><code>triangles</code></td><td>whole number</td><td>Number of triangles to reduce to for 'decimate', instead of <code>ratio</code>. The result says how few the shape needs.</td></tr>
-<tr><td><code>width</code></td><td>number</td><td>Chamfer width in meters (for 'bevel', default 0.05).</td></tr>
+<tr><td><code>width</code></td><td>number</td><td>Width of the bevel in meters, for 'bevel' (default 0.05) and 'bevel_edges' (default 0.03).</td></tr>
 </tbody></table></div>
 <h3 id="boolean"><code>boolean</code></h3>
 <p>Constructive solid geometry between two closed parts: union, subtract (cut tool_object out of the target, e.g. windows, holes, grooves) or intersect. The target (object_id/name) receives the result in its own local space; the tool part is removed unless keep_tool=true. Works best on closed, watertight meshes of moderate size.</p>
@@ -648,18 +679,44 @@
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="deform_object"><code>deform_object</code></h3>
-<p>Bend, twist or taper a part (or only its selected faces) along its own axes, at the size it has in the scene. bend curves it along <code>axis</code> by angle_deg, curling toward the <code>toward</code> axis; twist rotates progressively around <code>axis</code>; taper scales the cross-section from 1 at the start of <code>axis</code> to <code>factor</code> at the end. Needs enough segments along the axis to deform smoothly - subdivide first if it looks faceted.</p>
+<p>Bend, twist, taper, roughen or reshape a part (or only its selected faces) along its own axes, at the size it has in the scene. bend curves it along <code>axis</code> by angle_deg, curling toward the <code>toward</code> axis; twist rotates progressively around <code>axis</code>; taper scales the cross-section from 1 at the start of <code>axis</code> to <code>factor</code> at the end; displace moves the surface in and out by noise, for rock, bark or dented metal; lattice pulls on a grid of handles around the part. Needs enough segments along the axis to deform smoothly - subdivide first if it looks faceted.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>mode</code> <b>needed</b></td><td><code>bend</code>, <code>twist</code>, <code>taper</code></td><td>What to do with it.</td></tr>
+<tr><td><code>mode</code> <b>needed</b></td><td><code>bend</code>, <code>twist</code>, <code>taper</code>, <code>displace</code>, <code>lattice</code></td><td>What to do with it.</td></tr>
+<tr><td><code>amplitude</code></td><td>number</td><td>For displace: how far the surface moves at most, in meters (default 0.1).</td></tr>
 <tr><td><code>angle_deg</code></td><td>number</td><td>For bend and twist, 45 by default.</td></tr>
-<tr><td><code>axis</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>Axis the deformation runs along (default y).</td></tr>
+<tr><td><code>axis</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>Axis that bend, twist and taper run along (default y).</td></tr>
 <tr><td><code>factor</code></td><td>number</td><td>For taper: the size at the end, 0.5 by default.</td></tr>
+<tr><td><code>frequency</code></td><td>number above 0</td><td>For displace: bumps per meter, roughly (default 2).</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>octaves</code></td><td>whole number from 1 to 8</td><td>For displace: layers of finer and finer noise (default 3).</td></tr>
+<tr><td><code>offsets</code></td><td>list of points</td><td>For lattice: [dx, dy, dz] of every handle instead, x fastest, then y, then z.</td></tr>
+<tr><td><code>points</code></td><td>list of items</td><td>For lattice: the handles to move, each {ijk: [0, 1, 0], delta: [dx, dy, dz]}; ijk counts from the lowest corner.</td></tr>
+<tr><td><code>resolution</code></td><td>3 whole numbers</td><td>For lattice: handles along x, y and z, each 2 to 5 (default [2, 2, 2]).</td></tr>
+<tr><td><code>seed</code></td><td>whole number</td><td>For displace: another number gives other bumps.</td></tr>
 <tr><td><code>selected_only</code></td><td>true or false</td><td>Only move the selected faces (default true when faces are selected).</td></tr>
 <tr><td><code>toward</code></td><td><code>x</code>, <code>y</code>, <code>z</code></td><td>For bend: the direction it leans.</td></tr>
+</tbody></table></div>
+<h3 id="join_objects"><code>join_objects</code></h3>
+<p>Make one part out of several (object_ids or a group). It keeps the id, place and material of the first; the others are removed. Colours and texture layers stay. Overlapping walls stay inside: use boolean union to merge solids into one clean surface.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>group</code></td><td>text</td><td>Join every part of this group instead.</td></tr>
+<tr><td><code>new_name</code></td><td>text</td><td>A new name for the joined part.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>The parts to join; the first one stays.</td></tr>
+</tbody></table></div>
+<h3 id="separate_object"><code>separate_object</code></h3>
+<p>Make several parts out of one. mode loose (default) makes every loose piece a part; mode selected splits off the selected faces. The first piece keeps the id, and all keep the place and the material.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>mode</code></td><td><code>loose</code>, <code>selected</code></td><td>What to split: every loose piece, or the selected faces.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>new_name</code></td><td>text</td><td>A name for the new parts, numbered when there are several. The name of the part if left out.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="sculpt_stroke"><code>sculpt_stroke</code></h3>
 <p>Apply a 3D sculpting brush dab or multi-point stroke (draw, inflate, smooth, flatten, grab, pinch, crease) with optional symmetry and Dyntopo auto-tessellation.</p>

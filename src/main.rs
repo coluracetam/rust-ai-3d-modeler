@@ -10,7 +10,9 @@ pub mod codec;
 #[cfg(test)]
 mod copy_tests;
 pub mod camera;
+pub mod curves;
 mod floating;
+mod generators;
 pub mod gizmo;
 mod groups;
 pub mod gltf;
@@ -31,6 +33,7 @@ pub mod mesh;
 pub mod modeling;
 mod modeling_ops;
 mod navigation;
+mod pieces;
 pub mod project;
 pub mod renderer;
 pub mod review;
@@ -41,6 +44,7 @@ mod comment_loop_tests;
 #[cfg(test)]
 mod stretched_tests;
 pub mod scene;
+mod solids;
 pub mod texture;
 mod tool_check;
 #[cfg(test)]

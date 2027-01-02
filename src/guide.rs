@@ -28,7 +28,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "transform_object", "align_object", "duplicate_object", "mirror_object", "array_object",
         "scatter_object", "delete_object", "clear_scene",
     ]),
-    ("Change a shape", "", &["edit_mesh", "boolean", "deform_object", "sculpt_stroke", "voxel_brush", "voxel_remesh"]),
+    ("Change a shape", "", &["edit_mesh", "boolean", "deform_object", "join_objects", "separate_object", "sculpt_stroke", "voxel_brush", "voxel_remesh"]),
     ("Colour and texture", "", &["set_material", "paint_faces", "set_texture"]),
     ("Select", "", &["select_object", "select_faces", "clear_selection"]),
     ("Projects and files", "", &[

@@ -82,7 +82,7 @@ fn lost_detail_warning(lost: f32, voxel_size: f32) -> Option<String> {
 }
 
 /// Says which texture layers a joined part has no room for.
-fn missing_labels(names: Vec<String>) -> Option<String> {
+pub(crate) fn missing_labels(names: Vec<String>) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!("A part holds {} texture layers, so these were left out: {}", crate::texture::MAX_LAYERS, names.join(", "))
     })
@@ -1550,51 +1550,8 @@ fn dispatch(
 
         "add_lathe" | "add_sweep" => {
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
-            let points2 = |v: &Value| -> Vec<glam::Vec2> {
-                v.as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|p| {
-                                let p = p.as_array()?;
-                                Some(glam::Vec2::new(p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let cap = args.get("cap").and_then(|v| v.as_bool()).unwrap_or(true);
-            let result = if req.tool == "add_lathe" {
-                crate::modeling::lathe(
-                    &points2(&args["profile"]),
-                    args.get("segments").and_then(|v| v.as_u64()).unwrap_or(32) as usize,
-                    args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(360.0) as f32,
-                    cap,
-                    [1.0; 3],
-                )
-            } else {
-                let path: Vec<Vec3> = args["path"]
-                    .as_array()
-                    .map(|a| a.iter().map(|p| parse_vec3(p, Vec3::NAN)).collect())
-                    .unwrap_or_default();
-                let section = if args["profile"].is_array() {
-                    points2(&args["profile"])
-                } else {
-                    crate::modeling::circle_section(
-                        args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.1) as f32,
-                        args.get("sides").and_then(|v| v.as_u64()).unwrap_or(12) as usize,
-                    )
-                };
-                crate::modeling::sweep(
-                    &path,
-                    &section,
-                    args.get("closed").and_then(|v| v.as_bool()).unwrap_or(false),
-                    cap,
-                    args.get("twist_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                    args.get("end_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
-                    [1.0; 3],
-                )
-            };
-            let mesh = match result {
+            let make = if req.tool == "add_lathe" { crate::generators::lathe } else { crate::generators::sweep };
+            let mesh = match make(args) {
                 Ok(m) => m,
                 Err(e) => return IpcResponse::error(e),
             };

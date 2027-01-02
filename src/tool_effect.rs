@@ -18,6 +18,14 @@ const DEPENDENT: &[(&str, &[&str])] = &[
     ("top_coat_strength", &["top_coat_color"]),
 ];
 
+/// Options of other tools that do nothing without one of these.
+const MODIFYING: &[(&str, &str, &[&str])] = &[
+    ("add_extrude", "bevel_segments", &["bevel_size"]),
+    ("add_extrude", "curve", &["profile", "holes"]),
+    ("add_lathe", "curve", &["profile"]),
+    ("add_sweep", "profile_curve", &["profile"]),
+];
+
 /// Colours that are tints: they multiply the part's colour, and above 1 they lighten it.
 const TINTS: &[&str] = &["wear_color", "crevice_color"];
 
@@ -25,7 +33,24 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
     check_colors(args)?;
     let given = |key: &str| !args[key].is_null() && args[key] != false;
     let part = resolve_object_index(scene, args).and_then(|i| scene.objects.get(i));
+    for (_, key, needs) in MODIFYING.iter().filter(|(of, ..)| *of == tool) {
+        if given(key) && !needs.iter().any(|need| given(need)) {
+            return Err(format!("`{key}` does nothing without {}", needs.join(" or ")));
+        }
+    }
     match tool {
+        "add_sweep" if given("scale_curve") && given("end_scale") => {
+            return Err("Pass `scale_curve` or `end_scale`, not both: the last scale of the curve is the one at the end".into());
+        }
+        "deform_object" => {
+            let mode = args["mode"].as_str().unwrap_or("").to_lowercase();
+            if mode == "lattice" && !given("points") && !given("offsets") {
+                return Err("lattice needs `points` (or `offsets`), the handles to move and how far".into());
+            }
+            if mode == "displace" && args["amplitude"].as_f64() == Some(0.0) {
+                return Err("`amplitude` must not be 0".into());
+            }
+        }
         "transform_object" => {
             let changes = ["position", "translate_delta", "rotation_deg", "rotate_delta_deg", "scale", "new_name"];
             if args["visible"].is_null() && !changes.iter().any(|key| given(key)) {
@@ -70,6 +95,9 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
             if vec3(&args["offset"]) == Some(Vec3::ZERO) && turn == Vec3::ZERO && size == 1.0 {
                 return Err("Every copy would be in the same place. Pass an `offset`, `rotation_deg` or `scale`".into());
             }
+        }
+        "join_objects" | "separate_object" if args["new_name"].as_str().is_some_and(|name| name.trim().is_empty()) => {
+            return Err("`new_name` is empty".into());
         }
         "scatter_object" => {
             for key in ["count", "scale", "scale_min", "scale_max"] {
@@ -132,6 +160,10 @@ fn check_face_edit(args: &Value, part: &SceneObject) -> Result<(), String> {
                 part.name
             ));
         }
+    }
+    let given = |key: &str| args[key].as_bool() == Some(true);
+    if operation == "bisect" && given("fill") && !given("clear_inner") && !given("clear_outer") {
+        return Err("`fill` closes the side that stays, so it needs clear_inner or clear_outer".into());
     }
     if matches!(operation.as_str(), "extrude" | "extrude_faces") && args["distance"].as_f64() == Some(0.0) {
         return Err("`distance` must not be 0; use inset to add an edge loop without moving the face".into());

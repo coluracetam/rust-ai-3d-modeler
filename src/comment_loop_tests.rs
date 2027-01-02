@@ -15,7 +15,7 @@ pub(crate) struct Editor {
     pub scene: Scene,
     pub ui: UiState,
     camera: OrbitCamera,
-    history: UndoHistory,
+    pub history: UndoHistory,
 }
 
 impl Editor {
