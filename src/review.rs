@@ -107,6 +107,7 @@ pub fn object_hash(object: &SceneObject) -> u64 {
     format!("{:?}", object.pattern).hash(&mut h);
     hash_floats(&mut h, object.secondary_color);
     hash_floats(&mut h, object.emission_color);
+    crate::parametric::hash_recipe(object, &mut h);
     h.finish()
 }
 

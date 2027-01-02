@@ -27,6 +27,11 @@ pub const GEOMETRY: &[&str] = &[
     "set_texture",
     "join_objects",
     "separate_object",
+    "update_part_recipe",
+    "set_modifiers",
+    "add_modifier",
+    "remove_modifier",
+    "apply_modifiers",
 ];
 /// `edit_mesh` operations with lengths or angles. They run on the part at the size it has in the
 /// scene, so a cube stretched into a board is edited like a real board.
@@ -55,6 +60,10 @@ pub const HEAVY: &[&str] = &[
     "paint_faces",
     "join_objects",
     "separate_object",
+    "update_part_recipe",
+    "set_modifiers",
+    "add_modifier",
+    "remove_modifier",
     "capture_views",
     "check_mesh",
     "batch",
@@ -415,6 +424,83 @@ fn place_new_object(scene: &mut Scene, idx: usize, args: &Value) -> Value {
         "world_bounds_min": round3(b.0),
         "world_bounds_max": round3(b.1),
     })
+}
+
+/// The axis and the kind of a `deform_object` call.
+pub fn deform_args(mode: &str, args: &Value) -> Result<(usize, ops::Deform), String> {
+    let axis = axis_arg(args, "axis", 1)?;
+    let kind = match mode {
+        "bend" => ops::Deform::Bend {
+            angle_deg: f32_arg(args, "angle_deg", 45.0),
+            toward: axis_arg(args, "toward", (axis + 1) % 3)?,
+        },
+        "twist" => ops::Deform::Twist { angle_deg: f32_arg(args, "angle_deg", 45.0) },
+        "taper" => ops::Deform::Taper { factor: f32_arg(args, "factor", 0.5) },
+        "displace" | "noise" => ops::Deform::Displace {
+            amplitude: f32_arg(args, "amplitude", 0.1),
+            frequency: f32_arg(args, "frequency", 2.0),
+            octaves: usize_arg(args, "octaves", 3),
+            seed: args["seed"].as_u64().unwrap_or(1),
+        },
+        "lattice" | "ffd" => lattice_args(args)?,
+        other => return Err(format!("Unknown mode '{other}'. Use bend, twist, taper, displace or lattice.")),
+    };
+    Ok((axis, kind))
+}
+
+fn lattice_args(args: &Value) -> Result<ops::Deform, String> {
+    let whole3 = |value: &Value| -> Option<[usize; 3]> {
+        let list = value.as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect::<Option<Vec<_>>>()?;
+        list.try_into().ok()
+    };
+    let res = if args["resolution"].is_null() { Some([2; 3]) } else { whole3(&args["resolution"]) };
+    let res = res.filter(|res| res.iter().all(|n| (2..=5).contains(n))).ok_or("lattice `resolution` is [nx, ny, nz], each from 2 to 5")?;
+    let total = res[0] * res[1] * res[2];
+    let mut deltas = vec![Vec3::ZERO; total];
+    if let Some(offsets) = args["offsets"].as_array() {
+        if offsets.len() != total {
+            return Err(format!("lattice `offsets` needs {total} entries for {res:?}, got {}", offsets.len()));
+        }
+        deltas = offsets.iter().map(|p| parse_vec3(p, Vec3::ZERO)).collect();
+    }
+    for (n, point) in args["points"].as_array().into_iter().flatten().enumerate() {
+        let [i, j, k] = whole3(&point["ijk"]).ok_or_else(|| format!("`points[{n}]` needs ijk [i, j, k] and delta [dx, dy, dz]"))?;
+        if i >= res[0] || j >= res[1] || k >= res[2] {
+            return Err(format!("`points[{n}]` is at {:?}, but the handles go from 0 to {:?}", [i, j, k], res.map(|n| n - 1)));
+        }
+        deltas[i + res[0] * (j + res[1] * k)] = parse_vec3(&point["delta"], Vec3::ZERO);
+    }
+    Ok(ops::Deform::Lattice { res, deltas })
+}
+
+/// How many copies `array_object` makes, and the step from one to the next.
+pub fn array_args(args: &Value) -> Result<(usize, Mat4), String> {
+    let count = usize_arg(args, "count", 3).clamp(2, 128);
+    let offset = parse_vec3(&args["offset"], Vec3::X);
+    let turn = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
+    let size = f32_arg(args, "scale", 1.0);
+    if !offset.is_finite() || !turn.is_finite() || !(size.is_finite() && size > 0.0) {
+        return Err("Array offset, rotation and scale must be finite".into());
+    }
+    Ok((count, crate::modeling::array_step(offset, turn, size)))
+}
+
+/// An array as one mesh, and how many walls between touching copies were left out. The step applies
+/// to the part at its real size (`scale`): turning the unstretched mesh and stretching it afterwards
+/// would skew the copies.
+pub fn merged_array(mesh: &Mesh, scale: Vec3, count: usize, step: Mat4) -> Result<(Mesh, usize), String> {
+    if mesh.faces.len() * count > 3_000_000 {
+        return Err("That array would have more than 3,000,000 faces; lower count or decimate the part".into());
+    }
+    let stretch = Mat4::from_scale(scale);
+    let unstretch = stretch.inverse();
+    let mut places = vec![Mat4::IDENTITY];
+    let mut at = Mat4::IDENTITY;
+    for _ in 1..count {
+        at = step * at;
+        places.push(unstretch * at * stretch);
+    }
+    Ok(crate::modeling::join_touching_copies(mesh, &places))
 }
 
 /// Extra `edit_mesh` operations. `None` means the operation is not one of these.
@@ -1023,6 +1109,7 @@ pub fn dispatch(
             let idx = scene.add_mesh_object(name, mesh, color);
             scene.objects[idx].flat_shading = true;
             let data = place_new_object(scene, idx, args);
+            crate::parametric::remember(scene, idx, "extrude", args);
             IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
         }
 
@@ -1033,6 +1120,7 @@ pub fn dispatch(
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Loft");
             let idx = scene.add_mesh_object(name, mesh, color);
             let data = place_new_object(scene, idx, args);
+            crate::parametric::remember(scene, idx, "loft", args);
             IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
         }
 
@@ -1041,81 +1129,8 @@ pub fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return Some(IpcResponse::error("No matching or active object found"));
             };
-            let axis = tri!(axis_arg(args, "axis", 1));
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-            let kind = match mode.as_str() {
-                "bend" => ops::Deform::Bend {
-                    angle_deg: f32_arg(args, "angle_deg", 45.0),
-                    toward: tri!(axis_arg(args, "toward", (axis + 1) % 3)),
-                },
-                "twist" => ops::Deform::Twist { angle_deg: f32_arg(args, "angle_deg", 45.0) },
-                "taper" => ops::Deform::Taper { factor: f32_arg(args, "factor", 0.5) },
-                "displace" | "noise" => ops::Deform::Displace {
-                    amplitude: f32_arg(args, "amplitude", 0.1),
-                    frequency: f32_arg(args, "frequency", 2.0),
-                    octaves: usize_arg(args, "octaves", 3),
-                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(1),
-                },
-                "lattice" | "ffd" => {
-                    let res_arr = args
-                        .get("resolution")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_u64())
-                                .map(|x| x as usize)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_else(|| vec![2, 2, 2]);
-                    if res_arr.len() != 3 {
-                        return Some(IpcResponse::error("lattice resolution must be [nx, ny, nz] (each 2..5)"));
-                    }
-                    let res = [res_arr[0], res_arr[1], res_arr[2]];
-                    if res.iter().any(|&r| !(2..=5).contains(&r)) {
-                        return Some(IpcResponse::error("lattice resolution entries must be between 2 and 5"));
-                    }
-                    let total = res[0] * res[1] * res[2];
-                    let mut deltas = if let Some(arr) = args.get("offsets").and_then(|v| v.as_array()) {
-                        let v: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, Vec3::ZERO)).collect();
-                        if v.len() != total {
-                            return Some(IpcResponse::error(format!(
-                                "lattice offsets needs {total} [dx,dy,dz] entries for {}x{}x{}, got {}",
-                                res[0], res[1], res[2], v.len()
-                            )));
-                        }
-                        v
-                    } else {
-                        vec![Vec3::ZERO; total]
-                    };
-                    if let Some(pts) = args.get("points").and_then(|v| v.as_array()) {
-                        for item in pts {
-                            let Some(ijk) = item.get("ijk").and_then(|v| v.as_array()) else {
-                                return Some(IpcResponse::error("each lattice point needs 'ijk': [i, j, k] and 'delta': [dx, dy, dz]"));
-                            };
-                            let (Some(i), Some(j), Some(k)) = (
-                                ijk.first().and_then(|v| v.as_u64()).map(|v| v as usize),
-                                ijk.get(1).and_then(|v| v.as_u64()).map(|v| v as usize),
-                                ijk.get(2).and_then(|v| v.as_u64()).map(|v| v as usize),
-                            ) else {
-                                return Some(IpcResponse::error("lattice point 'ijk' must be 3 non-negative integers"));
-                            };
-                            if i >= res[0] || j >= res[1] || k >= res[2] {
-                                return Some(IpcResponse::error(format!(
-                                    "lattice point ijk=[{i},{j},{k}] is out of range for resolution {:?}",
-                                    res
-                                )));
-                            }
-                            deltas[i + res[0] * (j + res[1] * k)] = parse_vec3(&item["delta"], Vec3::ZERO);
-                        }
-                    }
-                    ops::Deform::Lattice { res, deltas }
-                }
-                other => {
-                    return Some(IpcResponse::error(format!(
-                        "Unknown mode '{other}'. Use bend, twist, taper, displace or lattice."
-                    )));
-                }
-            };
+            let (axis, kind) = tri!(deform_args(&mode, args));
             if scene.objects[idx].voxel_grid.is_some() {
                 return Some(IpcResponse::error("Deformers work on mesh parts; run voxel_remesh first"));
             }
@@ -1141,6 +1156,12 @@ pub fn dispatch(
         "join_objects" | "separate_object" => {
             let act = if req.tool == "join_objects" { crate::pieces::join } else { crate::pieces::separate };
             let answer = tri!(act(scene, history, args));
+            ui_state.status_message = answer.message.clone();
+            answer
+        }
+
+        "update_part_recipe" | "set_modifiers" | "add_modifier" | "remove_modifier" | "apply_modifiers" => {
+            let answer = tri!(crate::parametric::run(&req.tool, scene, history, args));
             ui_state.status_message = answer.message.clone();
             answer
         }
@@ -1278,6 +1299,8 @@ pub fn dispatch(
                 obj.id = scene.alloc_id();
                 obj.name = name.clone();
                 obj.mesh = merged;
+                obj.recipe = None;
+                obj.modifiers.clear();
                 obj.voxel_grid = None;
                 obj.transform = Default::default();
                 if !obj.textures.is_empty() {

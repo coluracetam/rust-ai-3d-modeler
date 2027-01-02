@@ -1,4 +1,4 @@
-//! Turns the arguments of `add_extrude`, `add_lathe`, `add_sweep` and `add_loft` into a mesh.
+//! Turns the arguments of `add_primitive`, `add_extrude`, `add_lathe`, `add_sweep` and `add_loft` into a mesh.
 use crate::curves::{self, CurveMode};
 use crate::mesh::Mesh;
 use crate::modeling;
@@ -56,6 +56,24 @@ fn outline(args: &Value, key: &str, curve: CurveMode, steps: usize) -> Result<Ve
         "profile_commands" => curves::sample_path_commands_2d(&args[key], steps),
         _ => curves::sample_curve_2d(&points2(key, &args[key])?, curve, steps, true),
     }
+}
+
+pub fn primitive(args: &Value) -> Result<Mesh, String> {
+    let size = number(args, "size", 1.8);
+    let radius = number(args, "radius", size * 0.55);
+    let steps = count(args, "subdivisions", 16);
+    Ok(match args["shape"].as_str().unwrap_or("cube").to_lowercase().as_str() {
+        "cube" | "box" => Mesh::cube(size),
+        "sphere" | "uv_sphere" => Mesh::sphere(radius, steps.max(8), (steps * 2).max(12)),
+        "cylinder" => Mesh::cylinder(radius, number(args, "height", 2.0), steps.max(8)),
+        "plane" | "grid" => Mesh::plane(size, steps.max(1)),
+        "torus" => Mesh::torus(radius, number(args, "minor_radius", radius * 0.35), steps.max(12), (steps / 2).max(8)),
+        other => {
+            return Err(format!(
+                "Unknown primitive shape '{other}'. Supported: cube, sphere, cylinder, plane, torus, voxel_sphere"
+            ));
+        }
+    })
 }
 
 pub fn extrude(args: &Value) -> Result<Mesh, String> {

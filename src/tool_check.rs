@@ -136,7 +136,7 @@ fn check_value(spec: &Value, value: &Value) -> Result<(), (String, String)> {
                     if let Some(prop_spec) = properties.get(key) {
                         check_value(prop_spec, val)
                             .map_err(|(place, problem)| (format!(".{key}{place}"), problem))?;
-                    } else {
+                    } else if spec["additionalProperties"] != true {
                         let names = || properties.keys().map(String::as_str);
                         return Err((
                             format!(".{key}"),

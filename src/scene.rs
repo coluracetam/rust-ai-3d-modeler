@@ -203,6 +203,13 @@ pub struct SceneObject {
     pub textures: Vec<crate::texture::TextureLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<AssetLink>,
+    /// How the mesh is made, for parts whose sizes can still be changed (see `parametric`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<crate::parametric::PartRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<crate::parametric::Modifier>,
+    #[serde(default, skip_serializing_if = "crate::parametric::Made::is_empty")]
+    pub made: crate::parametric::Made,
 }
 
 /// Smallest scale a part can have on an axis; below it the part cannot be placed or picked.
@@ -275,6 +282,9 @@ impl SceneObject {
             emission_strength: 0.0,
             textures: Vec::new(),
             library: None,
+            recipe: None,
+            modifiers: Vec::new(),
+            made: Default::default(),
         }
     }
 
@@ -300,6 +310,9 @@ impl SceneObject {
             emission_strength: 0.0,
             textures: Vec::new(),
             library: None,
+            recipe: None,
+            modifiers: Vec::new(),
+            made: Default::default(),
         }
     }
 
@@ -831,18 +844,18 @@ impl Scene {
                 if !ids.insert(o.id) {
                     return Err("Duplicate object IDs in project".into());
                 }
-                if o.mesh.positions.iter().any(|p| !p.is_finite())
-                    || o.mesh
-                        .faces
-                        .iter()
-                        .any(|f| f.len() < 3 || f.iter().any(|&v| v >= o.mesh.positions.len()))
-                {
-                    return Err(format!("Invalid mesh in '{}'", o.name));
-                }
-                if o.mesh.colors.iter().any(|c| c.iter().any(|v| !v.is_finite()))
-                    || (!o.mesh.colors.is_empty() && o.mesh.colors.len() != o.mesh.positions.len())
-                {
-                    return Err(format!("Invalid vertex colors in '{}'", o.name));
+                let base = o.recipe.as_ref().and_then(|recipe| recipe.base_mesh());
+                for mesh in std::iter::once(&o.mesh).chain(base) {
+                    if mesh.positions.iter().any(|p| !p.is_finite())
+                        || mesh.faces.iter().any(|f| f.len() < 3 || f.iter().any(|&v| v >= mesh.positions.len()))
+                    {
+                        return Err(format!("Invalid mesh in '{}'", o.name));
+                    }
+                    if mesh.colors.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+                        || (!mesh.colors.is_empty() && mesh.colors.len() != mesh.positions.len())
+                    {
+                        return Err(format!("Invalid vertex colors in '{}'", o.name));
+                    }
                 }
                 if let Some(grid) = &o.voxel_grid {
                     let count = grid.dims.iter().try_fold(1usize, |n, &d| {

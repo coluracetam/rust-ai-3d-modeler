@@ -1471,7 +1471,7 @@ pub fn boolean(
     Ok(mesh)
 }
 
-const NOTHING_TO_CUT: &str =
+pub(crate) const NOTHING_TO_CUT: &str =
     "The tool part does not reach into the target, so there is nothing to cut. measure tells how far apart they are";
 
 /// The volume inside the polygons and the area they cover. A cut changes at least one of them.

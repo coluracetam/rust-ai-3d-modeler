@@ -155,6 +155,8 @@ pub fn separate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> R
         piece.voxel_grid = None;
         // Only the part it was split from is still the asset from the library.
         piece.library = None;
+        piece.recipe = None;
+        piece.modifiers.clear();
         scene.objects.push(piece);
         let new = scene.objects.len() - 1;
         scene.make_name_free(new);

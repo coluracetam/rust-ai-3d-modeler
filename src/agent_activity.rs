@@ -415,6 +415,9 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
         "transform_object" | "align_object" => (Building, format!("Placing {}", part())),
         "duplicate_object" | "array_object" | "scatter_object" => (Building, format!("Making copies of {}", part())),
         "mirror_object" => (Building, format!("Mirroring {}", part())),
+        "update_part_recipe" | "set_modifiers" | "add_modifier" | "remove_modifier" | "apply_modifiers" => {
+            (Building, format!("Shaping {}", part()))
+        }
         "join_objects" => (Building, "Joining parts into one".into()),
         "separate_object" => (Building, format!("Taking {} apart", part())),
         "delete_object" => (Building, format!("Removing {}", part())),

@@ -33,6 +33,7 @@ pub mod mesh;
 pub mod modeling;
 mod modeling_ops;
 mod navigation;
+mod parametric;
 mod pieces;
 pub mod project;
 pub mod renderer;
@@ -478,6 +479,26 @@ impl ModelerApp {
             self.cursor_pos - Vec2::new(rect.left() * scale, rect.top() * scale)
         } else {
             self.cursor_pos
+        }
+    }
+
+    /// Brings parts with a recipe up to date after an edit in the window, once the mouse is let go.
+    fn refresh_parts(&mut self) {
+        let pressed = self.gpu.as_ref().is_some_and(|gpu| gpu.egui_ctx.input(|i| i.pointer.any_down()));
+        if pressed || self.gizmo.dragging || self.background.is_some() {
+            return;
+        }
+        let shapes = |scene: &Scene| scene.objects.iter().map(|o| o.mesh.geometry_stamp()).collect::<Vec<_>>();
+        let before = shapes(&self.scene);
+        let notes = parametric::refresh(&mut self.scene);
+        if let Some(note) = notes.last() {
+            self.ui_state.status_message = note.clone();
+        }
+        if !notes.is_empty() || shapes(&self.scene) != before {
+            self.ui_state.scene_dirty_for_disk = true;
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
         }
     }
 
@@ -1477,6 +1498,7 @@ impl ApplicationHandler<IpcEvent> for ModelerApp {
             self.ui_state.fly_toggle_requested = false;
             self.set_fly(!self.ui_state.fly_active);
         }
+        self.refresh_parts();
         if self.ui_state.scene_dirty_for_disk {
             self.persist();
         }
@@ -2043,6 +2065,46 @@ mod tests {
         assert_eq!(super::next_repaint(Duration::MAX, now), None);
         assert_eq!(super::next_repaint(Duration::from_secs(8), now), Some(now + Duration::from_secs(8)));
         assert_eq!(super::next_repaint(Duration::ZERO, now), Some(now + Duration::from_millis(16)));
+    }
+
+    /// The window moves and sculpts parts without calling a tool.
+    #[test]
+    fn a_live_hole_follows_its_cutter_when_that_is_dragged() {
+        let mut app = ModelerApp::with_scene(Scene::empty());
+        app.saver = autosave::SceneSaver::new(|_, _| Ok(()));
+        let commands = serde_json::json!({"commands": [
+            {"tool": "add_primitive", "args": {"shape": "cube", "size": 2}},
+            {"tool": "add_primitive", "args": {"shape": "cube", "size": 1, "scale": [1, 1, 6]}},
+            {"tool": "add_modifier", "args": {"object_id": 1, "modifier": {"type": "boolean", "cutter_object_id": 2}}}
+        ]});
+        let request = crate::ipc::IpcRequest { tool: "batch".into(), args: commands };
+        let (mut shading, mut wire, mut grid) = (ViewportShading::StudioLit, false, true);
+        let answer = crate::ipc::execute_ipc_command(
+            &request, &mut app.scene, &mut app.camera, &mut app.history, &mut app.ui_state, &mut shading, &mut wire, &mut grid,
+        );
+        assert!(answer.ok, "{}", answer.message);
+        let volume = |app: &ModelerApp| (modeling::signed_volume(&app.scene.objects[0].mesh) * 100.0).round();
+        app.ui_state.scene_dirty_for_disk = false;
+        app.refresh_parts();
+        assert!(!app.ui_state.scene_dirty_for_disk && volume(&app) == 600.0);
+
+        app.scene.objects[1].transform.translation.x = 1.0;
+        app.gizmo.dragging = true;
+        app.refresh_parts();
+        assert_eq!(volume(&app), 600.0);
+        app.gizmo.dragging = false;
+        app.refresh_parts();
+        assert!(app.ui_state.scene_dirty_for_disk && volume(&app) == 700.0);
+
+        // A part that was sculpted stays as it was sculpted.
+        app.scene.objects[0].mesh.positions[0].y += 0.25;
+        app.scene.objects[0].mesh.bump_version();
+        let sculpted = app.scene.objects[0].mesh.positions.clone();
+        app.refresh_parts();
+        app.scene.objects[1].transform.translation.x = 0.0;
+        app.refresh_parts();
+        assert_eq!(app.scene.objects[0].mesh.positions, sculpted);
+        assert!(app.ui_state.status_message.contains("its mesh was changed after them"), "{}", app.ui_state.status_message);
     }
 
     #[test]

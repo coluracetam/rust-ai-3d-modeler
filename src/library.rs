@@ -776,20 +776,31 @@ pub fn save_asset(root: &Path, scene: &Scene, indices: &[usize], options: SaveOp
     write_asset(root, indices.iter().filter_map(|&i| scene.objects.get(i)).cloned().collect(), options)
 }
 
+/// The ids of the parts in an asset: 1, 2, 3 and so on.
+fn count_up() -> impl FnMut() -> u64 {
+    let mut last = 0;
+    move || {
+        last += 1;
+        last
+    }
+}
+
 /// Makes these parts what an asset has: standing in the middle of the floor, with nothing of the scene
 /// they are from. Returns their size, or `None` when there is no geometry.
 fn stand_alone(objects: &mut Vec<SceneObject>) -> Option<Vec3> {
     objects.retain(|o| !o.mesh.faces.is_empty());
     let (min, max) = bounds_of(objects)?;
     let base = Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5);
-    for (i, object) in objects.iter_mut().enumerate() {
-        object.id = i as u64 + 1;
-        object.visible = true;
+    let cutters = crate::parametric::cutters(objects);
+    for object in objects.iter_mut() {
+        // What holes are cut with stays hidden.
+        object.visible |= !cutters.contains(&object.id);
         object.locked = false;
         object.library = None;
         object.mesh.clear_selection();
         object.transform.translation -= base;
     }
+    crate::parametric::renumber(objects, count_up());
     Some(max - min)
 }
 
@@ -978,9 +989,7 @@ pub fn load_asset(info: &AssetInfo) -> Result<Asset, String> {
     asset.id.clone_from(&info.id);
     // Reuse the project checks (finite positions, face indices, voxel grids, transforms).
     let mut check = Scene::empty();
-    for (i, object) in asset.objects.iter_mut().enumerate() {
-        object.id = i as u64 + 1;
-    }
+    crate::parametric::renumber(&mut asset.objects, count_up());
     check.objects = std::mem::take(&mut asset.objects);
     check.validate().map_err(|e| format!("Invalid asset file {}: {e}", info.path))?;
     asset.objects = check.objects;
@@ -1236,13 +1245,13 @@ pub fn unique_group(scene: &Scene, base: &str) -> String {
 
 /// Adds the parts of one model to the scene and returns their indices. A single part is called
 /// `name`; several become a new group `name/Part`, with each part's own name in it.
-pub fn add_parts(scene: &mut Scene, name: &str, parts: Vec<SceneObject>) -> Vec<usize> {
+pub fn add_parts(scene: &mut Scene, name: &str, mut parts: Vec<SceneObject>) -> Vec<usize> {
+    crate::parametric::renumber(&mut parts, || scene.alloc_id());
     let group = unique_group(scene, name);
     let single = parts.len() == 1;
     let mut used = std::collections::HashSet::new();
     let mut indices = Vec::new();
     for mut object in parts {
-        object.id = scene.alloc_id();
         object.name = if single {
             group.clone()
         } else {

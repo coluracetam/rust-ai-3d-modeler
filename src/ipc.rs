@@ -227,7 +227,7 @@ fn every_detail(scene: &Scene, idx: usize) -> Value {
         min_p = Vec3::ZERO;
         max_p = Vec3::ZERO;
     }
-    json!({
+    let mut facts = json!({
         "index": idx,
         "id": obj.id,
         "name": obj.name,
@@ -258,7 +258,9 @@ fn every_detail(scene: &Scene, idx: usize) -> Value {
         "emission_strength": obj.emission_strength,
         "local_bounds_min": min_p.to_array(),
         "local_bounds_max": max_p.to_array(),
-    })
+    });
+    crate::parametric::describe(obj, &mut facts);
+    facts
 }
 
 /// A part of a scene with many: what it is called, where it is and how heavy.
@@ -679,6 +681,15 @@ pub fn execute_ipc_command(
     if let Some((mut scene_before, history_before)) = before {
         // A command that set the anchor itself has put it in the right place already.
         let kept = scene.pending_anchor == scene_before.pending_anchor;
+        let notes = if response.ok { crate::parametric::refresh(scene) } else { Vec::new() };
+        if !notes.is_empty() {
+            if response.data.is_null() {
+                response.data = json!({});
+            }
+            let mut warnings = response.data["warnings"].as_array().cloned().unwrap_or_default();
+            warnings.extend(notes.into_iter().map(Value::from));
+            response.data["warnings"] = warnings.into();
+        }
         scene.carry_anchor(if kept { &scene_before.objects } else { &[] });
         if response.ok
             && undone_on_error
@@ -1317,84 +1328,35 @@ fn dispatch(
                 .and_then(|v| v.as_str())
                 .unwrap_or("cube")
                 .to_lowercase();
-            let size = args.get("size").and_then(|v| v.as_f64()).unwrap_or(1.8) as f32;
-            let radius = args
-                .get("radius")
-                .and_then(|v| v.as_f64())
-                .unwrap_or((size * 0.55) as f64) as f32;
-            let height = args.get("height").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
-            let subdivisions = args
-                .get("subdivisions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(16) as usize;
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
             let pos = parse_vec3(&args["position"], Vec3::ZERO);
             let rot = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
             let scale = parse_vec3(&args["scale"], Vec3::ONE);
-
+            let voxels = matches!(shape.as_str(), "voxel_sphere" | "voxel");
+            let mesh = match crate::generators::primitive(args) {
+                Ok(mesh) => mesh,
+                Err(_) if voxels => Mesh::default(),
+                Err(e) => return IpcResponse::error(e),
+            };
             history.record(format!("MCP: Add {shape}"), scene);
 
-            let idx = match shape.as_str() {
-                "cube" | "box" => {
-                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Cube");
-                    scene.add_mesh_object(name, Mesh::cube(size), color)
-                }
-                "sphere" | "uv_sphere" => {
-                    let name = args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Sphere");
-                    let rings = subdivisions.max(8);
-                    let sectors = (subdivisions * 2).max(12);
-                    scene.add_mesh_object(name, Mesh::sphere(radius, rings, sectors), color)
-                }
-                "cylinder" => {
-                    let name = args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Cylinder");
-                    scene.add_mesh_object(
-                        name,
-                        Mesh::cylinder(radius, height, subdivisions.max(8)),
-                        color,
-                    )
-                }
-                "plane" | "grid" => {
-                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Plane");
-                    scene.add_mesh_object(name, Mesh::plane(size, subdivisions.max(1)), color)
-                }
-                "torus" => {
-                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Torus");
-                    let minor_r = args
-                        .get("minor_radius")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or((radius * 0.35) as f64) as f32;
-                    scene.add_mesh_object(
-                        name,
-                        Mesh::torus(
-                            radius,
-                            minor_r,
-                            subdivisions.max(12),
-                            (subdivisions / 2).max(8),
-                        ),
-                        color,
-                    )
-                }
-                "voxel_sphere" | "voxel" => {
-                    let name = args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Voxel Clay");
-                    let res = subdivisions.clamp(12, 64);
-                    // Room around the ball, whatever its size.
-                    let grid = VoxelGrid::new_sphere(res, radius * 2.525, radius);
-                    scene.add_voxel_object(name, grid, color)
-                }
-                other => {
-                    return IpcResponse::error(format!(
-                        "Unknown primitive shape '{other}'. Supported: cube, sphere, cylinder, plane, torus, voxel_sphere"
-                    ));
-                }
+            let named = args["name"].as_str();
+            let idx = if voxels {
+                let number = |key: &str, default: f32| args[key].as_f64().map_or(default, |v| v as f32);
+                let radius = number("radius", number("size", 1.8) * 0.55);
+                let res = args["subdivisions"].as_u64().unwrap_or(16).clamp(12, 64) as usize;
+                // Room around the ball, whatever its size.
+                let grid = VoxelGrid::new_sphere(res, radius * 2.525, radius);
+                scene.add_voxel_object(named.unwrap_or("Voxel Clay"), grid, color)
+            } else {
+                let name = match shape.as_str() {
+                    "sphere" | "uv_sphere" => "Sphere",
+                    "cylinder" => "Cylinder",
+                    "plane" | "grid" => "Plane",
+                    "torus" => "Torus",
+                    _ => "Cube",
+                };
+                scene.add_mesh_object(named.unwrap_or(name), mesh, color)
             };
 
             if args["name"].is_null() {
@@ -1406,6 +1368,9 @@ fn dispatch(
                 obj.transform.scale = scale;
                 let id = obj.id;
                 let name = obj.name.clone();
+                if !voxels {
+                    crate::parametric::remember(scene, idx, "primitive", args);
+                }
                 ui_state.status_message = format!("Added '{name}'");
                 IpcResponse::success(
                     format!("Added {shape} '{name}' with object_id={id}"),
@@ -1479,36 +1444,20 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No matching or active object found");
             };
-            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(3).clamp(2, 128) as usize;
-            let offset = parse_vec3(&args["offset"], Vec3::new(1.0, 0.0, 0.0));
-            let rot = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
-            let step_scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let (count, step) = match crate::agent_tools::array_args(args) {
+                Ok(array) => array,
+                Err(e) => return IpcResponse::error(e),
+            };
             let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !offset.is_finite() || !rot.is_finite() || !(step_scale.is_finite() && step_scale > 0.0) {
-                return IpcResponse::error("Array offset, rotation and scale must be finite");
-            }
-            if merge && scene.objects[idx].mesh.faces.len() * count > 3_000_000 {
-                return IpcResponse::error("That array would have more than 3,000,000 faces; lower count or decimate the part");
-            }
             history.record("MCP: Array", scene);
-            // The step applies to the part at its real size: turning the unstretched mesh and
-            // stretching it afterwards would skew the copies.
-            let step = crate::modeling::array_step(offset, rot, step_scale);
             let mut ids = vec![scene.objects[idx].id];
             let mut inner_walls = 0;
             if merge {
-                let base = scene.objects[idx].mesh.clone();
-                let stretch = glam::Mat4::from_scale(scene.objects[idx].transform.scale);
-                let unstretch = stretch.inverse();
-                let mut transforms = Vec::with_capacity(count);
-                transforms.push(glam::Mat4::IDENTITY);
-                let mut m = glam::Mat4::IDENTITY;
-                for _ in 1..count {
-                    m = step * m;
-                    transforms.push(unstretch * m * stretch);
-                }
                 let obj = &mut scene.objects[idx];
-                (obj.mesh, inner_walls) = crate::modeling::join_touching_copies(&base, &transforms);
+                (obj.mesh, inner_walls) = match crate::agent_tools::merged_array(&obj.mesh, obj.transform.scale, count, step) {
+                    Ok(array) => array,
+                    Err(e) => return IpcResponse::error(e),
+                };
                 obj.voxel_grid = None;
             } else {
                 // Copies follow the step along the source object's own axes.
@@ -1565,6 +1514,8 @@ fn dispatch(
             let obj = &mut scene.objects[idx];
             obj.transform.translation = parse_vec3(&args["position"], Vec3::ZERO);
             obj.transform.rotation_deg = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
+            crate::parametric::remember(scene, idx, if req.tool == "add_lathe" { "lathe" } else { "sweep" }, args);
+            let obj = &scene.objects[idx];
             ui_state.status_message = format!("Added '{}'", obj.name);
             IpcResponse::success(
                 format!("Added '{}' (object_id={})", obj.name, obj.id),

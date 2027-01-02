@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 pub(crate) struct Editor {
     pub scene: Scene,
     pub ui: UiState,
-    camera: OrbitCamera,
+    pub camera: OrbitCamera,
     pub history: UndoHistory,
 }
 
