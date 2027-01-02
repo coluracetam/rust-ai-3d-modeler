@@ -372,6 +372,7 @@ mod tests {
             "align_object" => json!({"target_object_id": other}),
             "deform_object" => json!({"mode": "bend"}),
             "add_extrude" | "add_lathe" | "add_sweep" => json!({"profile": [[0, 0], [1, 0], [1, 1]]}),
+            "add_sdf_mesh" => json!({"sdf": {"op": "sphere"}}),
             "run_geometry_script" => json!({"code": "return cube(1)"}),
             "select_faces" => json!({"mode": "all"}),
             "set_texture" => json!({"text": "A", "side": "front"}),

@@ -399,7 +399,7 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
             let shape = args["shape"].as_str().unwrap_or("part").replace('_', " ");
             (Building, format!("Adding {}", new(&format!("a {shape}"))))
         }
-        "add_mesh" | "add_extrude" | "add_loft" | "add_lathe" | "add_sweep" => (Building, format!("Adding {}", new("a part"))),
+        "add_mesh" | "add_extrude" | "add_loft" | "add_sdf_mesh" | "add_lathe" | "add_sweep" => (Building, format!("Adding {}", new("a part"))),
         "library_insert_asset" => (Building, "Adding a part from the library".into()),
         "edit_mesh" => (Building, format!("Shaping {}", part())),
         "deform_object" => (Building, format!("Bending {} into shape", part())),

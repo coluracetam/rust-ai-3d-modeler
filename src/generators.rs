@@ -1,4 +1,4 @@
-//! Turns the arguments of `add_primitive`, `add_mesh`, `add_extrude`, `add_lathe`, `add_sweep` and `add_loft` into a mesh.
+//! Turns the arguments of `add_primitive`, `add_mesh`, `add_extrude`, `add_lathe`, `add_sweep`, `add_loft` and `add_sdf_mesh` into a mesh.
 use crate::curves::{self, CurveMode};
 use crate::ipc::parse_color;
 use crate::mesh::Mesh;
@@ -209,6 +209,10 @@ pub fn sweep(args: &Value) -> Result<Mesh, String> {
         &scales,
         [1.0; 3],
     )
+}
+
+pub fn sdf(args: &Value) -> Result<Mesh, String> {
+    crate::sdf::build(args).map(|built| built.mesh)
 }
 
 pub fn loft(args: &Value) -> Result<Mesh, String> {

@@ -46,6 +46,7 @@ mod comment_loop_tests;
 mod stretched_tests;
 pub mod scene;
 mod script;
+pub mod sdf;
 mod solids;
 pub mod texture;
 mod tool_check;

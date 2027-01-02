@@ -10,6 +10,7 @@ use crate::modeling_ops::{Rng, fbm_noise_3d};
 use crate::parametric::{Modifier, PartRecipe};
 use crate::scene::Transform;
 use crate::tool_check::{check_args, closest};
+use crate::voxel::VoxelGrid;
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -42,12 +43,13 @@ const USAGE: &[(&str, &[&str])] = &[
         "plane(size = 2, segments = 1)",
         "torus(radius = 0.6, tube = 0.2, segments = 20, sides = 12)",
     ]),
-    ("Meshes with the options of add_extrude, add_lathe, add_sweep, add_loft and add_mesh, as in {twist_deg: 90}", &[
+    ("Meshes with the options of add_extrude, add_lathe, add_sweep, add_loft, add_mesh and add_sdf_mesh, as in {twist_deg: 90}", &[
         "extrude(profile, height = 1, options?)",
         "lathe(profile, segments = 24, angle_deg = 360, cap = true, options?)",
         "sweep(path, radius_or_profile = 0.1, options?)",
         "loft(sections, cap = true, closed = false, options?)",
         "mesh_from(vertices, faces)",
+        "sdf(tree, resolution = 48, options?)",
     ]),
     ("The script", &["param(name, default?)", "emit(name, mesh, options?)", "log(...)"]),
 ];
@@ -384,6 +386,13 @@ impl Vm {
                 let options = self.options(&mut args)?;
                 self.shape("loft", json!({"sections": self.json(&args, 0)?, "cap": args.flag(1), "closed": args.flag(2)}), options)
             }
+            "sdf" => {
+                // The tree is a map too, so a map on its own is not the options.
+                let options = if args.given.len() > 1 { self.options(&mut args)? } else { Map::new() };
+                let Some(tree @ Val::Map(_)) = args.get(0) else { return args.wrong(0, "a map such as {op: \"sphere\"}") };
+                self.budget.spend(100_000)?;
+                self.shape("sdf", json!({"sdf": tree.to_json()?, "resolution": args.count(1, 12, VoxelGrid::MAX_RESOLUTION)?}), options)
+            }
             "mesh_from" => {
                 let given = json!({"vertices": self.json(&args, 0)?, "faces": self.json(&args, 1)?});
                 check_args("add_mesh", &given).map_err(|e| plain("add_mesh", e))?;
@@ -445,9 +454,10 @@ impl Vm {
         self.budget.walk(&Val::from_json(&given), 0)?;
         let Value::Object(mut params) = given else { return Err("no options".into()) };
         params.extend(options);
+        let tool = format!("add_{kind}");
         let recipe = PartRecipe::Generator { kind: kind.into(), params: params.into() };
         let mesh = recipe.check().and_then(|()| recipe.mesh());
-        self.made(mesh.map_err(|e| plain(&format!("add_{kind}"), e))?)
+        self.made(mesh.map_err(|e| plain(if kind == "sdf" { "add_sdf_mesh" } else { &tool }, e))?)
     }
 
     pub(super) fn method(&mut self, of: Val, name: &str, mut given: Vec<Val>) -> Res<Val> {
@@ -581,7 +591,11 @@ fn points2(points: &[Vec2]) -> Val {
 
 /// An error of a tool in the words of a script.
 fn plain(tool: &str, error: String) -> String {
-    let function = if tool == "add_mesh" { "mesh_from" } else { tool.trim_start_matches("add_") };
+    let function = match tool {
+        "add_mesh" => "mesh_from",
+        "add_sdf_mesh" => "sdf",
+        _ => tool.trim_start_matches("add_"),
+    };
     error.replace(&format!("{tool} has no argument"), &format!("{function} has no option")).replace(tool, function)
 }
 
@@ -595,6 +609,7 @@ pub(super) fn samples() -> Vec<(&'static str, String)> {
         "vertices" => "[[0, 0, 0], [1, 0, 0], [0, 1, 0]]",
         "faces" => "[[0, 1, 2]]",
         "mesh" => "cube(0.9)",
+        "tree" => "{op: \"sphere\"}",
         "plane_point" => "[0, 0, 0]",
         "plane_normal" | "v" => "[0, 1, 0]",
         "name" => "\"a\"",

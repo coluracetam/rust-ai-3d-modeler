@@ -37,6 +37,7 @@ const GENERATORS: &[(&str, &str)] = &[
     ("lathe", "add_lathe"),
     ("sweep", "add_sweep"),
     ("loft", "add_loft"),
+    ("sdf", "add_sdf_mesh"),
 ];
 
 /// Arguments of those tools that belong to the part and not to its shape.
@@ -91,6 +92,7 @@ impl PartRecipe {
                 "lathe" => generators::lathe(params),
                 "sweep" => generators::sweep(params),
                 "loft" => generators::loft(params),
+                "sdf" => generators::sdf(params),
                 other => Err(format!("No recipe kind '{other}'")),
             },
         }

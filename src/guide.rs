@@ -23,7 +23,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "get_scene_info", "capture_views", "capture_viewport", "capture_studio", "set_camera_and_viewport",
         "query_geometry", "measure", "check_mesh",
     ]),
-    ("Make parts", "", &["add_primitive", "add_extrude", "add_lathe", "add_sweep", "add_loft", "add_mesh"]),
+    ("Make parts", "", &["add_primitive", "add_extrude", "add_lathe", "add_sweep", "add_loft", "add_sdf_mesh", "add_mesh"]),
     ("Place and copy parts", "", &[
         "transform_object", "align_object", "duplicate_object", "mirror_object", "array_object",
         "scatter_object", "delete_object", "clear_scene",
@@ -122,7 +122,7 @@ fn meaning(tool: &str, argument: &str) -> &'static str {
         ("add_extrude", "top_scale") => "Size of the top compared with the bottom, 1 by default.",
         ("add_extrude", "twist_deg") => "How far the top is turned against the bottom.",
         ("add_extrude" | "add_sweep" | "add_loft", "cap") => "Close the ends. On by default.",
-        ("add_extrude" | "add_loft" | "add_mesh", "scale") => "Stretch along X, Y and Z, 1 by default.",
+        ("add_extrude" | "add_loft" | "add_mesh" | "add_sdf_mesh", "scale") => "Stretch along X, Y and Z, 1 by default.",
         ("add_lathe", "segments") => "Steps around the axis, 32 by default. More is rounder.",
         ("add_sweep", "closed") => "Join the end to the start, for a ring.",
         ("add_sweep", "end_scale") => "Size at the end compared with the start, 1 by default.",

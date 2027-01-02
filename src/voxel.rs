@@ -940,11 +940,47 @@ impl VoxelGrid {
     /// Dual Surface Nets iso-surface extraction (`sdf == 0.0`):
     /// Produces a clean, smooth quad mesh with adaptive vertex placement inside active dual cells.
     pub fn extract_surface_nets_mesh(&self) -> Mesh {
+        self.surface_nets().0
+    }
+
+    /// Fills voxels until no two inside voxels touch only along an edge. The surface of a shape like that
+    /// would have edges with four faces, which is not closed.
+    pub fn join_diagonals(&mut self) {
+        let [nx, ny, nz] = self.dims;
+        let steps = [1, nx, nx * ny];
+        let sdf = &mut *self.sdf;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (z, y, x) in (0..nz).flat_map(|z| (0..ny).flat_map(move |y| (0..nx).map(move |x| (z, y, x)))) {
+                let first = (z * ny + y) * nx + x;
+                for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                    let room = |axis: usize| [x, y, z][axis] + 1 < [nx, ny, nz][axis];
+                    if !room(a) || !room(b) {
+                        continue;
+                    }
+                    let ids = [first, first + steps[a], first + steps[b], first + steps[a] + steps[b]];
+                    let inside = ids.map(|i| sdf[i] < 0.0);
+                    if inside[0] == inside[3] && inside[1] == inside[2] && inside[0] != inside[1] {
+                        let (p, q) = if inside[0] { (ids[1], ids[2]) } else { (ids[0], ids[3]) };
+                        let nearer = if sdf[p] <= sdf[q] { p } else { q };
+                        sdf[nearer] = -1e-3 * self.voxel_size;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The mesh of `extract_surface_nets_mesh` and the cell of every vertex: it lies between the middles of the
+    /// voxels `[x, y, z]` and `[x + 1, y + 1, z + 1]`.
+    pub fn surface_nets(&self) -> (Mesh, Vec<[usize; 3]>) {
         let [nx, ny, nz] = self.dims;
         if nx < 2 || ny < 2 || nz < 2 {
-            return Mesh::default();
+            return Default::default();
         }
 
+        let mut cells = Vec::new();
         let mut positions = Vec::new();
         let mut colors = Vec::new();
         let mut cell_to_vert: HashMap<(usize, usize, usize), usize> = HashMap::new();
@@ -1018,7 +1054,8 @@ impl VoxelGrid {
 
                     let v_idx = positions.len();
                     positions.push(dual_pt);
-                    colors.push(self.colors[self.idx(x, y, z)]);
+                    cells.push([x, y, z]);
+                    colors.push(self.colors.get(self.idx(x, y, z)).copied().unwrap_or([1.0; 3]));
                     cell_to_vert.insert((x, y, z), v_idx);
                 }
             }
@@ -1090,7 +1127,7 @@ impl VoxelGrid {
         let mut mesh = Mesh::new(positions, faces);
         mesh.colors = colors.into();
         mesh.recalculate_normals();
-        mesh
+        (mesh, cells)
     }
 
     /// Blocky cubic voxel mesh generator with hidden-face culling.

@@ -813,9 +813,9 @@ fn value_noise_3d(p: Vec3, seed: u32) -> f32 {
     let u = f * f * (Vec3::splat(3.0) - f * 2.0);
     let corner = |dx: i32, dy: i32, dz: i32| -> f32 {
         let h = hash_u32(
-            ((i.x as i32 + dx) as u32).wrapping_mul(374_761_393)
-                ^ ((i.y as i32 + dy) as u32).wrapping_mul(668_265_263)
-                ^ ((i.z as i32 + dz) as u32).wrapping_mul(2_147_483_647)
+            ((i.x as i32).wrapping_add(dx) as u32).wrapping_mul(374_761_393)
+                ^ ((i.y as i32).wrapping_add(dy) as u32).wrapping_mul(668_265_263)
+                ^ ((i.z as i32).wrapping_add(dz) as u32).wrapping_mul(2_147_483_647)
                 ^ seed.wrapping_mul(1_597_334_677),
         );
         (h as f32 / u32::MAX as f32) * 2.0 - 1.0

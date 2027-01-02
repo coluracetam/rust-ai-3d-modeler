@@ -20,6 +20,7 @@ pub const GEOMETRY: &[&str] = &[
     "add_mesh",
     "add_extrude",
     "add_loft",
+    "add_sdf_mesh",
     "deform_object",
     "align_object",
     "scatter_object",
@@ -56,6 +57,7 @@ pub const HEAVY: &[&str] = &[
     "add_mesh",
     "add_extrude",
     "add_loft",
+    "add_sdf_mesh",
     "deform_object",
     "scatter_object",
     "paint_faces",
@@ -1077,6 +1079,28 @@ pub fn dispatch(
             let idx = scene.add_mesh_object(name, mesh, color);
             let data = place_new_object(scene, idx, args);
             crate::parametric::remember(scene, idx, "loft", args);
+            IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
+        }
+
+        "add_sdf_mesh" => {
+            let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
+            // With colours in the tree, the one of the part is for the solids that have none.
+            let painted = crate::sdf::painted(&args["sdf"], &json!(color));
+            let (color, tree) = painted.map_or((color, args["sdf"].clone()), |tree| ([1.0; 3], tree));
+            let mut args = args.clone();
+            args["sdf"] = tree;
+            let args = &args;
+            let built = tri!(crate::sdf::build(args));
+            history.record("MCP: add_sdf_mesh", scene);
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("SDF Shape");
+            let idx = scene.add_mesh_object(name, built.mesh, color);
+            scene.objects[idx].flat_shading = false;
+            let mut data = place_new_object(scene, idx, args);
+            data["triangles"] = json!(triangle_count(&scene.objects[idx].mesh));
+            if let Some(warning) = built.warning {
+                data["warning"] = json!(warning);
+            }
+            crate::parametric::remember(scene, idx, "sdf", args);
             IpcResponse::success(format!("Added '{}' (object_id={})", scene.objects[idx].name, data["object_id"]), data)
         }
 
