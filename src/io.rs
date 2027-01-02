@@ -744,7 +744,8 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
     let read_size = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
     let base_image = |m: &Value| {
         let texture = textures.get(read_size(&m["pbrMetallicRoughness"]["baseColorTexture"]["index"])?)?;
-        read_size(&texture["source"])
+        read_size(&texture["extensions"]["EXT_texture_webp"]["source"])
+            .or_else(|| read_size(&texture["source"]))
     };
     // Only these: the others (bumps, roughness) can be large and are not used.
     let color_images: HashSet<usize> = materials_json.iter().filter_map(base_image).collect();
@@ -765,20 +766,31 @@ fn import_glb(data: &[u8]) -> Result<Import, String> {
                 let len = read_size(&view["byteLength"])?;
                 bin.get(offset..offset.checked_add(len)?)?
             } else if let Some(uri) = img["uri"].as_str() {
-                let encoded = uri.strip_prefix("data:image/png;base64,")?;
+                let encoded = [
+                    "data:image/png;base64,",
+                    "data:image/jpeg;base64,",
+                    "data:image/jpg;base64,",
+                    "data:image/webp;base64,",
+                ]
+                .into_iter()
+                .find_map(|prefix| uri.strip_prefix(prefix))?;
                 owned_bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
                 &owned_bytes
             } else {
                 return None;
             };
             const MAX_GLB_TEX_SIDE: u32 = 8192;
-            let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
                 .into_dimensions()
                 .ok()?;
             if w == 0 || h == 0 || w > MAX_GLB_TEX_SIDE || h > MAX_GLB_TEX_SIDE {
                 return None;
             }
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?;
             let mut limits = image::Limits::default();
             limits.max_image_width = Some(MAX_GLB_TEX_SIDE);
             limits.max_image_height = Some(MAX_GLB_TEX_SIDE);
@@ -1661,5 +1673,92 @@ mod tests {
         assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
         let [r, g, b] = imported.parts[0].color;
         assert!(b > 0.5 && r < 0.1 && g < 0.2, "{:?}", [r, g, b]);
+    }
+
+    #[test]
+    fn import_glb_reads_jpeg_and_webp_base_color_textures() {
+        use base64::Engine;
+        let floats = |f: &[f32]| f.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let pack_glb = |json_val: serde_json::Value, mut bin: Vec<u8>| {
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            let mut json = serde_json::to_vec(&json_val).unwrap();
+            json.resize(json.len().next_multiple_of(4), b' ');
+            let mut glb = [b"glTF".to_vec(), 2u32.to_le_bytes().to_vec()].concat();
+            glb.extend((28 + json.len() as u32 + bin.len() as u32).to_le_bytes());
+            for (kind, chunk) in [(b"JSON", &json), (b"BIN\0", &bin)] {
+                glb.extend((chunk.len() as u32).to_le_bytes());
+                glb.extend(kind);
+                glb.extend(chunk);
+            }
+            glb
+        };
+        let geom_chunks = [
+            floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]),
+            floats(&[0.0, 0.0, 1.0].repeat(4)),
+            floats(&[0.5, 0.5].repeat(4)),
+        ];
+        let accessor = |view: usize, kind: &str| {
+            serde_json::json!({ "bufferView": view, "componentType": 5126, "count": 4, "type": kind })
+        };
+
+        // 1. Embedded JPEG bufferView.
+        let mut jpeg_bytes = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([220, 40, 40]))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let (mut bin, mut views) = (Vec::new(), Vec::new());
+        for chunk in geom_chunks.iter().chain(std::iter::once(&jpeg_bytes)) {
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": chunk.len() }));
+            bin.extend(chunk);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let jpg_glb = pack_glb(serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": views,
+            "accessors": [accessor(0, "VEC3"), accessor(1, "VEC3"), accessor(2, "VEC2")],
+            "images": [{ "bufferView": 3, "mimeType": "image/jpeg" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "meshes": [{ "primitives": [{
+                "mode": 5, "material": 0, "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }
+            }] }],
+        }), bin);
+        let jpg_import = import_glb(&jpg_glb).unwrap();
+        let [r, g, b] = jpg_import.parts[0].color;
+        assert!(r > 0.5 && g < 0.08 && b < 0.08, "JPEG texture color unexpected: {:?}", [r, g, b]);
+
+        // 2. Embedded WebP data URI via EXT_texture_webp.
+        let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]));
+        let mut webp_bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp_bytes)
+            .encode(&rgba, 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let data_uri = format!(
+            "data:image/webp;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&webp_bytes)
+        );
+        let (mut bin, mut views) = (Vec::new(), Vec::new());
+        for chunk in &geom_chunks {
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": chunk.len() }));
+            bin.extend(chunk);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let webp_glb = pack_glb(serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["EXT_texture_webp"],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": views,
+            "accessors": [accessor(0, "VEC3"), accessor(1, "VEC3"), accessor(2, "VEC2")],
+            "images": [{ "uri": data_uri, "mimeType": "image/webp" }],
+            "textures": [{ "extensions": { "EXT_texture_webp": { "source": 0 } } }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }],
+            "meshes": [{ "primitives": [{
+                "mode": 5, "material": 0, "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }
+            }] }],
+        }), bin);
+        let webp_import = import_glb(&webp_glb).unwrap();
+        let [r, g, b] = webp_import.parts[0].color;
+        assert!(r < 0.01 && g > 0.99 && b < 0.01, "WebP texture color unexpected: {:?}", [r, g, b]);
     }
 }
