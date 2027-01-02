@@ -1,9 +1,14 @@
 //! Cross-platform IPC between the live GUI window and `--mcp` / `--cmd` clients.
 //!
-//! On Unix this uses a Unix domain socket at `/tmp/rust_modeler_ipc.sock`.
-//! On Windows it uses a loopback TCP listener (`127.0.0.1:0`) with a per-session secret token
-//! stored in the user's temp folder, so unrelated processes on the machine cannot send commands
-//! and a stale port reused after a crash is rejected cleanly during the handshake.
+//! Set `RUST_MODELER_IPC` to pick a custom socket (Unix) or endpoint file (Windows) so multiple
+//! studio instances can run side by side.
+//!
+//! Without an override:
+//! - On Unix this uses `$XDG_RUNTIME_DIR/rust_modeler_ipc.sock` when `XDG_RUNTIME_DIR` points to
+//!   an existing directory, falling back to a per-user socket in `std::env::temp_dir()`.
+//! - On Windows this uses a loopback TCP listener (`127.0.0.1:0`) with a per-session secret token
+//!   stored in `%TEMP%\rust_modeler_ipc.addr`, so unrelated processes on the machine cannot send
+//!   commands and a stale port reused after a crash is rejected cleanly during the handshake.
 use crate::ipc::{IpcRequest, IpcResponse};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -17,12 +22,78 @@ const MAX_IPC_LINE_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(any(windows, test))]
 const MAX_HANDSHAKE_BYTES: usize = 256;
 
+/// Environment variable overriding the default IPC socket (Unix) or endpoint file (Windows).
+pub const IPC_ENV_VAR: &str = "RUST_MODELER_IPC";
+
+const DEFAULT_UNIX_SOCKET_NAME: &str = "rust_modeler_ipc.sock";
+#[cfg(any(windows, test))]
+const DEFAULT_WINDOWS_ENDPOINT_NAME: &str = "rust_modeler_ipc.addr";
+
 #[cfg(unix)]
-pub const IPC_SOCKET_PATH: &str = "/tmp/rust_modeler_ipc.sock";
+fn sanitize_user_tag(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect()
+}
+
+#[cfg(unix)]
+fn current_user_tag() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Some(meta.uid().to_string());
+    }
+    ["UID", "USER"].into_iter().find_map(|var| {
+        let value = std::env::var(var).ok()?;
+        let tag = sanitize_user_tag(&value);
+        (!tag.is_empty()).then_some(tag)
+    })
+}
+
+#[cfg(unix)]
+fn resolve_unix_socket_path(
+    override_path: Option<&str>,
+    runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    user_tag: Option<&str>,
+) -> PathBuf {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    if let Some(dir) = runtime_dir.filter(|d| !d.as_os_str().is_empty() && d.is_dir()) {
+        return dir.join(DEFAULT_UNIX_SOCKET_NAME);
+    }
+    if let Some(tag) = user_tag.map(sanitize_user_tag).filter(|s| !s.is_empty()) {
+        return temp_dir.join(format!("rust_modeler_ipc-{tag}.sock"));
+    }
+    temp_dir.join(DEFAULT_UNIX_SOCKET_NAME)
+}
+
+#[cfg(unix)]
+pub fn unix_socket_path() -> PathBuf {
+    let override_path = std::env::var(IPC_ENV_VAR).ok();
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let user_tag = current_user_tag();
+    resolve_unix_socket_path(
+        override_path.as_deref(),
+        runtime_dir.as_deref(),
+        &std::env::temp_dir(),
+        user_tag.as_deref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_endpoint_path(override_path: Option<&str>, temp_dir: &Path) -> PathBuf {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    temp_dir.join(DEFAULT_WINDOWS_ENDPOINT_NAME)
+}
 
 #[cfg(windows)]
 fn default_endpoint_path() -> PathBuf {
-    std::env::temp_dir().join("rust_modeler_ipc.addr")
+    let override_path = std::env::var(IPC_ENV_VAR).ok();
+    resolve_windows_endpoint_path(override_path.as_deref(), &std::env::temp_dir())
 }
 
 /// How to tell whether the endpoint file is still the one this editor made.
@@ -77,7 +148,7 @@ where
 {
     #[cfg(unix)]
     {
-        unix::bind_and_spawn(Path::new(IPC_SOCKET_PATH), Arc::new(dispatch))
+        unix::bind_and_spawn(&unix_socket_path(), Arc::new(dispatch))
     }
     #[cfg(windows)]
     {
@@ -89,7 +160,7 @@ where
 pub fn send_request(req: &IpcRequest) -> Option<IpcResponse> {
     #[cfg(unix)]
     {
-        unix::send_request(Path::new(IPC_SOCKET_PATH), req)
+        unix::send_request(&unix_socket_path(), req)
     }
     #[cfg(windows)]
     {
@@ -169,6 +240,9 @@ mod unix {
         path: &Path,
         dispatch: Arc<dyn Fn(IpcRequest) -> Option<IpcResponse> + Send + Sync>,
     ) -> Option<Cleanup> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
         let _ = fs::remove_file(path);
         let listener = match UnixListener::bind(path) {
             Ok(l) => l,
@@ -522,5 +596,85 @@ mod tests {
         let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "socket permissions were {:o}", mode);
         drop(cleanup);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_path_prefers_override_then_runtime_dir_then_per_user_temp() {
+        let base = std::env::temp_dir().join(format!("rust_modeler_ipc_paths_{}", std::process::id()));
+        let runtime = base.join("runtime");
+        let temp = base.join("tmp");
+        let missing = base.join("missing");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&runtime).unwrap();
+
+        // Explicit override wins even when runtime_dir exists.
+        assert_eq!(
+            resolve_unix_socket_path(Some(" /custom/studio.sock "), Some(&runtime), &temp, Some("1000")),
+            PathBuf::from("/custom/studio.sock")
+        );
+        // Blank override is ignored.
+        assert_eq!(
+            resolve_unix_socket_path(Some("   "), Some(&runtime), &temp, Some("1000")),
+            runtime.join("rust_modeler_ipc.sock")
+        );
+        // Nonexistent runtime dir falls back to per-user temp socket with sanitized tag.
+        assert_eq!(
+            resolve_unix_socket_path(None, Some(&missing), &temp, Some("alice/bob:1000")),
+            temp.join("rust_modeler_ipc-alicebob1000.sock")
+        );
+        // Empty or missing user tag falls back to plain temp socket.
+        assert_eq!(
+            resolve_unix_socket_path(None, None, &temp, Some("///")),
+            temp.join("rust_modeler_ipc.sock")
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, None, &temp, None),
+            temp.join("rust_modeler_ipc.sock")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_endpoint_path_respects_override_and_defaults_to_temp() {
+        let temp = Path::new("/tmp/fake_win_temp");
+        assert_eq!(
+            resolve_windows_endpoint_path(Some("  /custom/editor.addr  "), temp),
+            PathBuf::from("/custom/editor.addr")
+        );
+        assert_eq!(
+            resolve_windows_endpoint_path(Some("   "), temp),
+            temp.join("rust_modeler_ipc.addr")
+        );
+        assert_eq!(
+            resolve_windows_endpoint_path(None, temp),
+            temp.join("rust_modeler_ipc.addr")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_creates_missing_parent_dir_for_custom_socket() {
+        let base = std::env::temp_dir().join(format!(
+            "rust_modeler_unix_ipc_nested_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let socket = base.join("nested/instance.sock");
+        let cleanup = unix::bind_and_spawn(
+            &socket,
+            Arc::new(|req| Some(IpcResponse::success(format!("nested {}", req.tool), json!({})))),
+        )
+        .expect("Unix IPC listener should create parent directory and bind");
+        let req = IpcRequest {
+            tool: "ping".into(),
+            args: json!({}),
+        };
+        let resp = unix::send_request(&socket, &req).expect("should reach nested Unix listener");
+        assert!(resp.ok && resp.message == "nested ping");
+        drop(cleanup);
+        assert!(!socket.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
