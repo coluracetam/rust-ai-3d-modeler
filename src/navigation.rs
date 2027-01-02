@@ -21,12 +21,17 @@ impl FlyController {
     }
 
     pub fn key(&mut self, code: KeyCode, pressed: bool) {
+        let was_moving = self.moving();
         if pressed {
             self.held.insert(code);
         } else {
             self.held.remove(&code);
         }
-        self.last_tick.get_or_insert_with(Instant::now);
+        if !self.moving() {
+            self.last_tick = None;
+        } else if !was_moving {
+            self.last_tick = Some(Instant::now());
+        }
     }
 
     /// Movement direction as (right, up, forward), each in -1..=1.
@@ -55,13 +60,17 @@ impl FlyController {
 
     /// Advance the camera by the time since the last tick. Returns true when it moved.
     pub fn tick(&mut self, camera: &mut OrbitCamera, speed: f32, fast: bool, slow: bool) -> bool {
+        let dir = self.direction();
+        if dir == Vec3::ZERO {
+            self.last_tick = None;
+            return false;
+        }
         let now = Instant::now();
         let dt = self
             .last_tick
             .replace(now)
-            .map_or(0.0, |t| (now - t).as_secs_f32().min(0.1));
-        let dir = self.direction();
-        if dir == Vec3::ZERO || dt <= 0.0 {
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+        if dt <= 0.0 {
             return false;
         }
         let multiplier = if fast {
@@ -163,5 +172,25 @@ mod tests {
         assert!(adjust_speed(1.0, -1.0) < 1.0);
         assert_eq!(adjust_speed(MAX_FLY_SPEED, 10.0), MAX_FLY_SPEED);
         assert_eq!(adjust_speed(MIN_FLY_SPEED, -10.0), MIN_FLY_SPEED);
+    }
+
+    #[test]
+    fn pausing_movement_resets_last_tick_without_teleport_jump() {
+        let mut fly = FlyController::default();
+        let mut camera = OrbitCamera::default();
+        fly.key(KeyCode::KeyW, true);
+        fly.key(KeyCode::KeyW, false);
+        assert!(fly.last_tick.is_none());
+        // Simulate a stale timestamp if held keys cancelled out (W + S).
+        fly.key(KeyCode::KeyW, true);
+        fly.last_tick = Some(Instant::now() - std::time::Duration::from_secs(1));
+        fly.key(KeyCode::KeyS, true);
+        assert!(fly.last_tick.is_none(), "cancelling keys must clear last_tick");
+        // Resuming movement resets last_tick to now so the first tick does not jump by 100ms.
+        fly.key(KeyCode::KeyS, false);
+        let start = camera.target;
+        fly.tick(&mut camera, 40.0, true, false);
+        let moved = camera.target.distance(start);
+        assert!(moved < 4.0, "first tick jumped by {moved}m after pause");
     }
 }

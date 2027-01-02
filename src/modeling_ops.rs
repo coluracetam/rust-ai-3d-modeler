@@ -35,7 +35,7 @@ fn ensure_colors(mesh: &mut Mesh) {
 // Polygon triangulation (ear clipping)
 // ---------------------------------------------------------------------------
 
-fn polygon_area(points: &[Vec2]) -> f32 {
+pub fn polygon_area(points: &[Vec2]) -> f32 {
     let n = points.len();
     (0..n)
         .map(|i| points[i].perp_dot(points[(i + 1) % n]))
@@ -101,181 +101,137 @@ pub fn triangulate_polygon(points: &[Vec2]) -> Vec<[usize; 3]> {
     tris
 }
 
-/// Bridge holes into an outer polygon (all vertices indexed into `all_pts` = outer followed by each hole)
-/// and ear-clip the resulting simple polygon. Outer must be CCW, holes CW.
-pub fn triangulate_polygon_with_holes(
-    outer: &[Vec2],
-    holes: &[Vec<Vec2>],
-) -> Result<(Vec<Vec2>, Vec<[usize; 3]>), String> {
-    if outer.len() < 3 {
-        return Err("outer polygon needs at least 3 points".into());
-    }
-    if holes.is_empty() {
-        let tris = triangulate_polygon(outer);
-        return Ok((outer.to_vec(), tris));
-    }
-
-    // Build flat vertex list: outer (normalized CCW), then each hole (normalized CW).
-    let mut pts: Vec<Vec2> = if polygon_area(outer) >= 0.0 {
-        outer.to_vec()
-    } else {
-        outer.iter().rev().copied().collect()
+/// Whether `p` is inside a closed ring.
+pub fn inside_ring(p: Vec2, ring: &[Vec2]) -> bool {
+    let crosses = |i: usize| {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
     };
-    let mut poly: Vec<usize> = (0..pts.len()).collect();
-
-    let mut hole_rings: Vec<Vec<usize>> = Vec::with_capacity(holes.len());
-    for hole in holes {
-        let mut h = hole.clone();
-        if h.len() >= 2 && h[0].distance(*h.last().unwrap()) < 1e-6 {
-            h.pop();
-        }
-        if h.len() < 3 {
-            return Err("each hole needs at least 3 points".into());
-        }
-        if polygon_area(&h) > 0.0 {
-            h.reverse();
-        }
-        let base = pts.len();
-        pts.extend_from_slice(&h);
-        hole_rings.push((base..pts.len()).collect());
-    }
-
-    // Process holes from rightmost maximum-X vertex to leftmost so earlier bridges never block later holes.
-    let mut order: Vec<(usize, usize, f32)> = hole_rings
-        .iter()
-        .enumerate()
-        .map(|(hi, ring)| {
-            let (best_pos, best_x) = ring
-                .iter()
-                .enumerate()
-                .map(|(pos, &vi)| (pos, pts[vi].x))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap();
-            (hi, best_pos, best_x)
-        })
-        .collect();
-    order.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-    let point_in_tri = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| -> bool {
-        let d1 = (b - a).perp_dot(p - a);
-        let d2 = (c - b).perp_dot(p - b);
-        let d3 = (a - c).perp_dot(p - c);
-        let has_neg = d1 < -1e-9 || d2 < -1e-9 || d3 < -1e-9;
-        let has_pos = d1 > 1e-9 || d2 > 1e-9 || d3 > 1e-9;
-        !(has_neg && has_pos)
-    };
-
-    for (hi, m_pos, _) in order {
-        let hole = &hole_rings[hi];
-        let m_idx = hole[m_pos];
-        let m = pts[m_idx];
-
-        // Cast +X ray from m to find closest intersection with the current outer polygon.
-        let n = poly.len();
-        let mut best_x = f32::INFINITY;
-        let mut best_edge: Option<(usize, usize)> = None;
-        for i in 0..n {
-            let j = (i + 1) % n;
-            let a = pts[poly[i]];
-            let b = pts[poly[j]];
-            if (a.y <= m.y && b.y > m.y) || (b.y <= m.y && a.y > m.y) {
-                let t = (m.y - a.y) / (b.y - a.y);
-                let ix = a.x + t * (b.x - a.x);
-                if ix >= m.x - 1e-6 && ix < best_x {
-                    best_x = ix;
-                    best_edge = Some((i, j));
-                }
-            }
-        }
-        let Some((ei, ej)) = best_edge else {
-            return Err("hole is not strictly inside the outer profile".into());
-        };
-        let inter = Vec2::new(best_x, m.y);
-        let (ai, bi) = (poly[ei], poly[ej]);
-        let mut p_pos = if pts[ai].x >= pts[bi].x { ei } else { ej };
-        let p_cand = pts[poly[p_pos]];
-
-        // Check if any reflex vertex of `poly` lies inside triangle (m, inter, p_cand).
-        if (p_cand - inter).length_squared() > 1e-10 {
-            let mut best_angle = f32::INFINITY;
-            let mut best_dist = f32::INFINITY;
-            let mut found_reflex: Option<usize> = None;
-            for i in 0..n {
-                let vi = poly[i];
-                if vi == poly[p_pos] || vi == m_idx {
-                    continue;
-                }
-                let r = pts[vi];
-                if !point_in_tri(r, m, inter, p_cand) {
-                    continue;
-                }
-                let prev = pts[poly[(i + n - 1) % n]];
-                let next = pts[poly[(i + 1) % n]];
-                if (r - prev).perp_dot(next - r) < 1e-9 {
-                    let d = r - m;
-                    let ang = d.y.abs().atan2(d.x.max(1e-9));
-                    let dist = d.length_squared();
-                    if ang < best_angle - 1e-6 || ((ang - best_angle).abs() <= 1e-6 && dist < best_dist) {
-                        best_angle = ang;
-                        best_dist = dist;
-                        found_reflex = Some(i);
-                    }
-                }
-            }
-            if let Some(ri) = found_reflex {
-                p_pos = ri;
-            }
-        }
-
-        // Splice hole ring into `poly` at `p_pos`: ..., P, M, hole[m_pos+1..], M, P, ...
-        let mut new_poly = Vec::with_capacity(poly.len() + hole.len() + 2);
-        new_poly.extend_from_slice(&poly[..=p_pos]);
-        for k in 0..hole.len() {
-            new_poly.push(hole[(m_pos + k) % hole.len()]);
-        }
-        new_poly.push(m_idx);
-        new_poly.push(poly[p_pos]);
-        new_poly.extend_from_slice(&poly[p_pos + 1..]);
-        poly = new_poly;
-    }
-
-    // Ear-clip `poly` while remapping back to original indices in `pts`.
-    let ring_pts: Vec<Vec2> = poly.iter().map(|&vi| pts[vi]).collect();
-    let local_tris = triangulate_polygon(&ring_pts);
-    let mut tris = Vec::with_capacity(local_tris.len());
-    for t in local_tris {
-        let [a, b, c] = [poly[t[0]], poly[t[1]], poly[t[2]]];
-        if a != b && b != c && c != a {
-            tris.push([a, b, c]);
-        }
-    }
-    Ok((pts, tris))
+    (0..ring.len()).filter(|&i| crosses(i)).count() % 2 == 1
 }
 
-/// Offset a 2D closed ring inward (positive `dist` for CCW outer, negative for CW hole)
-/// using mitered edge normals clamped against acute spikes.
-fn offset_ring_2d(ring: &[Vec2], dist: f32) -> Vec<Vec2> {
-    let n = ring.len();
-    if n < 3 || dist.abs() < 1e-7 {
-        return ring.to_vec();
+/// Whether sides of these rings cross each other or themselves.
+pub fn rings_cross(rings: &[Vec<Vec2>]) -> bool {
+    let side = |ring: usize, i: usize| (rings[ring][i], rings[ring][(i + 1) % rings[ring].len()]);
+    let all: Vec<(Vec2, Vec2)> = (0..rings.len()).flat_map(|r| (0..rings[r].len()).map(move |i| (r, i))).map(|(r, i)| side(r, i)).collect();
+    let cross = |&(a, b): &(Vec2, Vec2), &(c, d): &(Vec2, Vec2)| {
+        let apart = a.max(b).cmplt(c.min(d)).any() || c.max(d).cmplt(a.min(b)).any();
+        !apart
+            && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) < 0.0
+            && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) < 0.0
+    };
+    all.iter().enumerate().any(|(i, one)| all[i + 1..].iter().any(|other| cross(one, other)))
+}
+
+/// Refuses holes that are not inside `outer`, or that touch it or each other.
+fn check_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Result<(), String> {
+    let (low, high) = outer.iter().fold((outer[0], outer[0]), |(low, high), &p| (low.min(p), high.max(p)));
+    let touching = (high - low).max_element() * 1e-5;
+    let near = |p: Vec2, ring: &[Vec2]| {
+        (0..ring.len()).any(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let t = ((p - a).dot(b - a) / (b - a).length_squared().max(1e-20)).clamp(0.0, 1.0);
+            p.distance(a.lerp(b, t)) < touching
+        })
+    };
+    let meet = |a: &[Vec2], b: &[Vec2]| {
+        a.iter().any(|&p| near(p, b)) || b.iter().any(|&p| near(p, a)) || rings_cross(&[a.to_vec(), b.to_vec()])
+    };
+    for (i, hole) in holes.iter().enumerate() {
+        if meet(hole, outer) {
+            return Err(format!("Hole {} touches the edge of the outline; draw an opening at the edge as part of the outline", i + 1));
+        }
+        if !inside_ring(hole[0], outer) {
+            return Err(format!("Hole {} is outside the outline", i + 1));
+        }
+        for (k, other) in holes[..i].iter().enumerate() {
+            if meet(hole, other) || inside_ring(hole[0], other) || inside_ring(other[0], hole) {
+                return Err(format!("Holes {} and {} overlap", k + 1, i + 1));
+            }
+        }
     }
-    let ccw = polygon_area(ring) >= 0.0;
-    let sign = if ccw { 1.0 } else { -1.0 };
-    let mut out = Vec::with_capacity(n);
+    Ok(())
+}
+
+/// Triangulates a polygon with holes, in any winding. The numbers in the triangles count through
+/// the outer ring and then through each hole; the triangles run counter-clockwise.
+pub fn triangulate_polygon_with_holes(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Result<Vec<[usize; 3]>, String> {
+    let points: Vec<Vec2> = outer.iter().chain(holes.iter().flatten()).copied().collect();
+    // The outer ring counter-clockwise, holes clockwise.
+    let ring = |first: usize, points: &[Vec2], ccw: bool| -> Vec<usize> {
+        let ring = first..first + points.len();
+        if (polygon_area(points) >= 0.0) == ccw { ring.collect() } else { ring.rev().collect() }
+    };
+    let mut around = ring(0, outer, true);
+    let mut first = outer.len();
+    let mut cuts: Vec<Vec<usize>> = Vec::new();
+    for hole in holes {
+        let mut hole_ring = ring(first, hole, false);
+        // Starts at its rightmost point.
+        let right = (0..hole_ring.len()).max_by(|&a, &b| points[hole_ring[a]].x.total_cmp(&points[hole_ring[b]].x));
+        hole_ring.rotate_left(right.ok_or("A hole has no points")?);
+        cuts.push(hole_ring);
+        first += hole.len();
+    }
+    // From right to left, so that the way to the outer ring only crosses holes already joined to it.
+    cuts.sort_by(|a, b| points[b[0]].x.total_cmp(&points[a[0]].x));
+    for hole in cuts {
+        let at = bridge_to(&points, &around, points[hole[0]]).ok_or("A hole is not inside the outline")?;
+        let back = [hole[0], around[at]];
+        around.splice(at + 1..at + 1, hole.iter().copied().chain(back));
+    }
+    let outline: Vec<Vec2> = around.iter().map(|&v| points[v]).collect();
+    Ok(triangulate_polygon(&outline).into_iter().map(|t| t.map(|i| around[i])).filter(|[a, b, c]| a != b && b != c && c != a).collect())
+}
+
+/// Where in the ring `around` (counter-clockwise) a straight line from `m`, a point inside it, can go
+/// without crossing it.
+fn bridge_to(points: &[Vec2], around: &[usize], m: Vec2) -> Option<usize> {
+    let n = around.len();
+    let at = |i: usize| points[around[i % n]];
+    // The first side to the right of the point.
+    let mut hit: Option<(f32, usize)> = None;
     for i in 0..n {
-        let prev = ring[(i + n - 1) % n];
-        let cur = ring[i];
-        let next = ring[(i + 1) % n];
-        let e0 = (cur - prev).normalize_or_zero();
-        let e1 = (next - cur).normalize_or_zero();
-        let n0 = Vec2::new(-e0.y, e0.x) * sign;
-        let n1 = Vec2::new(-e1.y, e1.x) * sign;
-        let bis = (n0 + n1).normalize_or(n0);
-        let denom = bis.dot(n0).max(0.35);
-        let step = (dist / denom).clamp(-dist.abs() * 2.5, dist.abs() * 2.5);
-        out.push(cur + bis * step);
+        let (a, b) = (at(i), at(i + 1));
+        // The inside is on the left, so the side goes up.
+        if a.y <= m.y && b.y > m.y {
+            let x = a.x + (m.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if x >= m.x && hit.is_none_or(|(nearest, _)| x < nearest) {
+                hit = Some((x, i));
+            }
+        }
     }
-    out
+    let (x, side) = hit?;
+    let seen = Vec2::new(x, m.y);
+    // The corner belongs to the ring more than once after a bridge; only one of them looks at `m`.
+    let looks_at = |i: usize| {
+        let (before, here, next) = (at(i + n - 1), at(i), at(i + 1));
+        let (left_of_in, left_of_out) = ((here - before).perp_dot(m - here) >= 0.0, (next - here).perp_dot(m - here) >= 0.0);
+        if (here - before).perp_dot(next - here) >= 0.0 { left_of_in && left_of_out } else { left_of_in || left_of_out }
+    };
+    let end = if at(side).x > at(side + 1).x { side } else { (side + 1) % n };
+    let corner = at(end);
+    // A corner of the ring inside this triangle is in the way; the one at the flattest angle is free.
+    let (a, b, c) = if corner.y < m.y { (m, corner, seen) } else { (m, seen, corner) };
+    let between = |p: Vec2| (b - a).perp_dot(p - a) >= 0.0 && (c - b).perp_dot(p - b) >= 0.0 && (a - c).perp_dot(p - c) >= 0.0;
+    let slope = |i: usize| (at(i).y - m.y).abs() / (at(i).x - m.x).max(1e-12);
+    let in_the_way = (0..n).filter(|&i| at(i) != corner && at(i).x > m.x && between(at(i)) && looks_at(i));
+    let nearest = |&i: &usize, &k: &usize| {
+        slope(i).total_cmp(&slope(k)).then(at(i).distance_squared(m).total_cmp(&at(k).distance_squared(m)))
+    };
+    in_the_way.min_by(nearest).or_else(|| (0..n).find(|&i| at(i) == corner && looks_at(i))).or(Some(end))
+}
+
+/// A closed ring moved inwards by `dist`, or outwards where it runs clockwise (the edge of a hole).
+fn inset_ring(ring: &[Vec2], dist: f32) -> Vec<Vec2> {
+    let n = ring.len();
+    let side = |i: usize| (ring[(i + 1) % n] - ring[i % n]).normalize_or_zero().perp();
+    let corner = |i: usize| {
+        let (a, b) = (side(i + n - 1), side(i));
+        // Mitred; the point of a spike is cut short.
+        ring[i] + (a + b) / (1.0 + a.dot(b)).max(0.25) * dist
+    };
+    (0..n).map(corner).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +240,7 @@ fn offset_ring_2d(ring: &[Vec2], dist: f32) -> Vec<Vec2> {
 
 /// Extrude a 2D outline (`[x, z]` points on the ground plane) upward along Y by `height`.
 /// `top_scale` tapers the top about the outline's centroid; `twist_deg` rotates it.
+#[cfg(test)]
 pub fn extrude_profile(
     profile: &[Vec2],
     height: f32,
@@ -293,23 +250,13 @@ pub fn extrude_profile(
     cap: bool,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
-    extrude_profile_ex(
-        profile,
-        &[],
-        height,
-        top_scale,
-        twist_deg,
-        segments,
-        cap,
-        0.0,
-        1,
-        color,
-    )
+    extrude_with_holes(profile, &[], height, top_scale, twist_deg, segments, cap, 0.0, 1, color)
 }
 
-/// Extended 2D extrusion supporting inner `holes` and top/bottom cap bevels (`bevel_size`, `bevel_segments`).
+/// `extrude_profile` with `holes` cut through, and the edges at the top and bottom bevelled by
+/// `bevel`, flat with one of `bevel_segments` and round with more.
 #[allow(clippy::too_many_arguments)]
-pub fn extrude_profile_ex(
+pub fn extrude_with_holes(
     profile: &[Vec2],
     holes: &[Vec<Vec2>],
     height: f32,
@@ -317,161 +264,117 @@ pub fn extrude_profile_ex(
     twist_deg: f32,
     segments: usize,
     cap: bool,
-    bevel_size: f32,
+    bevel: f32,
     bevel_segments: usize,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
-    let clean_ring = |pts: &[Vec2]| -> Vec<Vec2> {
-        let mut out = pts.to_vec();
-        if out.len() >= 2 && out[0].distance(*out.last().unwrap()) < 1e-6 {
-            out.pop();
+    if !height.is_finite() || height.abs() < 1e-6 {
+        return Err("height must be finite and not zero".into());
+    }
+    // The outline runs counter-clockwise and holes clockwise, so that the solid is on the left.
+    let ring = |points: &[Vec2], what: &str, ccw: bool| {
+        let mut ring = points.to_vec();
+        if ring.len() >= 2 && ring[0].distance(ring[ring.len() - 1]) < 1e-6 {
+            ring.pop();
         }
-        out
+        if ring.len() < 3 {
+            return Err(format!("{what} needs at least 3 [x, z] points"));
+        }
+        if ring.iter().any(|p| !p.is_finite()) {
+            return Err(format!("The points of {what} must be finite"));
+        }
+        let area = polygon_area(&ring);
+        if area.abs() < 1e-9 {
+            return Err(format!("{what} has no area"));
+        }
+        if (area > 0.0) != ccw {
+            ring.reverse();
+        }
+        Ok(ring)
     };
-    let mut outer = clean_ring(profile);
-    if outer.len() < 3 {
-        return Err("profile needs at least 3 [x, z] points".into());
+    let mut rings = vec![ring(profile, "profile", true)?];
+    for (i, hole) in holes.iter().enumerate() {
+        rings.push(ring(hole, &format!("Hole {}", i + 1), false)?);
     }
-    if outer.iter().any(|p| !p.is_finite()) || !height.is_finite() || height.abs() < 1e-6 {
-        return Err("profile points and height must be finite, and height non-zero".into());
+    check_holes(&rings[0], &rings[1..])?;
+    if !(bevel.is_finite() && bevel >= 0.0) {
+        return Err("bevel_size must be 0 or more".into());
     }
-    if polygon_area(&outer).abs() < 1e-9 {
-        return Err("profile has no area".into());
+    if bevel > 0.0 && !cap {
+        return Err("bevel_size rounds the edges of the caps, so it needs cap: true".into());
     }
-    if polygon_area(&outer) < 0.0 {
-        outer.reverse();
-    }
-
-    let mut clean_holes: Vec<Vec<Vec2>> = Vec::with_capacity(holes.len());
-    for h in holes {
-        let mut hr = clean_ring(h);
-        if hr.len() < 3 || hr.iter().any(|p| !p.is_finite()) {
-            return Err("each hole needs at least 3 finite [x, z] points".into());
-        }
-        if polygon_area(&hr).abs() < 1e-9 {
-            return Err("hole has no area".into());
-        }
-        if polygon_area(&hr) > 0.0 {
-            hr.reverse();
-        }
-        clean_holes.push(hr);
-    }
-
-    // Build slice specs along Y: (y_height, t_0_1, inset_amount).
-    let abs_h = height.abs();
-    let bev = if cap && bevel_size.is_finite() && bevel_size > 1e-5 {
-        bevel_size.min(abs_h * 0.42)
-    } else {
-        0.0
+    let fits = |bevel: f32| {
+        let inset: Vec<Vec<Vec2>> = rings.iter().map(|ring| inset_ring(ring, bevel)).collect();
+        let side = |ring: &[Vec2], i: usize| ring[(i + 1) % ring.len()] - ring[i];
+        let turned = |(was, now): (&Vec<Vec2>, &Vec<Vec2>)| (0..was.len()).any(|i| side(was, i).dot(side(now, i)) <= 0.0);
+        // Some of the height is left for the walls.
+        bevel * 2.0 < height.abs() * 0.999 && !rings.iter().zip(&inset).any(turned)
+            && !rings_cross(&inset[..1])
+            && check_holes(&inset[0], &inset[1..]).is_ok()
     };
-    let bev_segs = bevel_segments.clamp(1, 8);
-    let mid_segs = if twist_deg.abs() > 1e-3 {
-        segments.clamp(2, 256)
-    } else {
-        segments.clamp(1, 256)
-    };
+    if bevel > 0.0 && !fits(bevel) {
+        if rings_cross(&rings[..1]) {
+            return Err("The profile crosses itself, so its edges cannot be bevelled".into());
+        }
+        let most = crate::modeling::widest_that_fits(bevel, fits);
+        return Err(format!("A bevel_size of {bevel} is too large for this profile and height; up to {most} fits here"));
+    }
 
-    let mut slices: Vec<(f32, f32)> = Vec::new(); // (t_height_frac, inset)
-    if bev > 0.0 {
-        let bev_frac = bev / abs_h;
-        // Bottom bevel: from inset=bev at t=0 to inset=0 at t=bev_frac.
-        for s in 0..bev_segs {
-            let a = std::f32::consts::FRAC_PI_2 * s as f32 / bev_segs as f32;
-            let (dy, ins) = if bev_segs == 1 {
-                (0.0, bev)
-            } else {
-                (bev * (1.0 - a.cos()), bev * (1.0 - a.sin()))
-            };
-            slices.push((dy / abs_h, ins));
-        }
-        // Middle body spans from t=bev_frac to t=1-bev_frac.
-        for s in 0..=mid_segs {
-            let frac = s as f32 / mid_segs as f32;
-            let t = bev_frac + (1.0 - 2.0 * bev_frac) * frac;
-            slices.push((t, 0.0));
-        }
-        // Top bevel: from t=1-bev_frac (already pushed) to t=1.0 with inset=bev.
-        for s in 1..=bev_segs {
-            let a = std::f32::consts::FRAC_PI_2 * s as f32 / bev_segs as f32;
-            let (dy, ins) = if bev_segs == 1 {
-                (bev, bev)
-            } else {
-                (bev * a.sin(), bev * (1.0 - a.cos()))
-            };
-            slices.push((1.0 - bev_frac + dy / abs_h, ins));
-        }
-    } else {
-        for s in 0..=mid_segs {
-            slices.push((s as f32 / mid_segs as f32, 0.0));
+    // The cross-sections from bottom to top: how far up they are (0 to 1) and how far inwards.
+    let segments = segments.clamp(if twist_deg.abs() > 1e-3 { 2 } else { 1 }, 256);
+    let share = bevel / height.abs();
+    let mut slices: Vec<(f32, f32)> =
+        (0..=segments).map(|s| (share + (1.0 - 2.0 * share) * s as f32 / segments as f32, 0.0)).collect();
+    if bevel > 0.0 {
+        let steps = bevel_segments.clamp(1, 8);
+        let curve = (1..=steps).map(|s| (std::f32::consts::FRAC_PI_2 * s as f32 / steps as f32).sin_cos());
+        for (sin, cos) in curve {
+            slices.push((1.0 - share + share * sin, bevel * (1.0 - cos)));
+            slices.insert(0, (share - share * sin, bevel * (1.0 - cos)));
         }
     }
 
-    // All rings in consistent order: ring 0 = outer (CCW), rings 1.. = holes (CW).
-    let mut base_rings: Vec<Vec<Vec2>> = Vec::with_capacity(1 + clean_holes.len());
-    base_rings.push(outer.clone());
-    base_rings.extend(clean_holes.iter().cloned());
-    let ring_lens: Vec<usize> = base_rings.iter().map(|r| r.len()).collect();
-    let per_slice: usize = ring_lens.iter().sum();
-
-    let centroid = outer.iter().copied().sum::<Vec2>() / outer.len() as f32;
+    let centroid = rings[0].iter().copied().sum::<Vec2>() / rings[0].len() as f32;
+    let per_slice: usize = rings.iter().map(Vec::len).sum();
     let mut positions = Vec::with_capacity(per_slice * slices.len());
-    for &(t, inset) in &slices {
+    for &(t, inwards) in &slices {
         let scale = 1.0 + (top_scale - 1.0) * t;
         let (sin, cos) = (twist_deg.to_radians() * t).sin_cos();
-        for (ri, ring) in base_rings.iter().enumerate() {
-            // Outer ring insets inward (+inset); hole rings offset outward (-inset) so holes widen slightly at the bevel.
-            let adj = if inset > 0.0 {
-                offset_ring_2d(ring, if ri == 0 { inset } else { -inset })
-            } else {
-                ring.clone()
-            };
-            for p in adj {
-                let d = (p - centroid) * scale;
-                let r = Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + centroid;
-                positions.push(Vec3::new(r.x, height * t, r.y));
-            }
+        for p in rings.iter().flat_map(|ring| if inwards > 0.0 { inset_ring(ring, inwards) } else { ring.clone() }) {
+            let d = (p - centroid) * scale;
+            let r = Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + centroid;
+            positions.push(Vec3::new(r.x, height * t, r.y));
         }
     }
-
     let mut faces = Vec::new();
-    let num_slices = slices.len();
-    for s in 0..num_slices - 1 {
-        let mut ring_off = 0;
-        for &len in &ring_lens {
-            for i in 0..len {
-                let j = (i + 1) % len;
-                let a = s * per_slice + ring_off + i;
-                let b = s * per_slice + ring_off + j;
-                let c = (s + 1) * per_slice + ring_off + j;
-                let d = (s + 1) * per_slice + ring_off + i;
-                faces.push(vec![a, b, c, d]);
+    for s in 0..slices.len() - 1 {
+        let mut first = s * per_slice;
+        for n in rings.iter().map(Vec::len) {
+            for i in 0..n {
+                let (a, b) = (first + i, first + (i + 1) % n);
+                faces.push(vec![a, b, b + per_slice, a + per_slice]);
             }
-            ring_off += len;
+            first += n;
         }
     }
-
     if cap {
-        // Triangulate using the inset cap profile when beveled so concavity/holes stay consistent.
-        let cap_outer = if bev > 0.0 {
-            offset_ring_2d(&outer, bev)
-        } else {
-            outer.clone()
-        };
-        let cap_holes: Vec<Vec<Vec2>> = clean_holes
-            .iter()
-            .map(|h| if bev > 0.0 { offset_ring_2d(h, -bev) } else { h.clone() })
-            .collect();
-        let (_, cap_tris) = triangulate_polygon_with_holes(&cap_outer, &cap_holes)?;
-        let top_base = (num_slices - 1) * per_slice;
-        for t in cap_tris {
+        let inset: Vec<Vec<Vec2>> = rings.iter().map(|ring| inset_ring(ring, bevel)).collect();
+        let top = (slices.len() - 1) * per_slice;
+        for t in triangulate_polygon_with_holes(&inset[0], &inset[1..])? {
+            // Opposite to the side walls along every shared edge.
             faces.push(vec![t[0], t[2], t[1]]);
-            faces.push(vec![top_base + t[0], top_base + t[1], top_base + t[2]]);
+            faces.push(t.map(|v| top + v).to_vec());
         }
     }
-
     let mut mesh = Mesh::new(positions, faces);
     if cap {
         orient_outward(&mut mesh);
+    } else if height > 0.0 {
+        flip_faces(&mut mesh);
+    }
+    if top_scale.abs() < 1e-6 {
+        // It ends in a point, where the cap and one side of every face are empty.
+        weld(&mut mesh, 1e-6);
     }
     Ok(finish(mesh, color))
 }
@@ -547,15 +450,24 @@ pub fn weld(mesh: &mut Mesh, tolerance: f32) -> usize {
     let mut map: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut remap = vec![0usize; before];
     let mut positions = Vec::new();
-    let mut colors = Vec::new();
+    let mut color_sums: Vec<Vec3> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
     for (i, &p) in mesh.positions.iter().enumerate() {
         let id = *map.entry(key(p)).or_insert_with(|| {
             positions.push(p);
-            colors.push(mesh.colors[i]);
+            color_sums.push(Vec3::ZERO);
+            counts.push(0);
             positions.len() - 1
         });
+        color_sums[id] += Vec3::from_array(mesh.colors[i]);
+        counts[id] += 1;
         remap[i] = id;
     }
+    let colors: Vec<[f32; 3]> = color_sums
+        .into_iter()
+        .zip(counts)
+        .map(|(sum, n)| (sum / n as f32).to_array())
+        .collect();
     let mut selected = HashSet::new();
     let mut faces = Vec::with_capacity(mesh.faces.len());
     for (fi, face) in mesh.faces.iter().enumerate() {
@@ -589,6 +501,20 @@ pub fn weld(mesh: &mut Mesh, tolerance: f32) -> usize {
 
 /// Close open boundaries with new faces. Returns how many holes were filled.
 pub fn fill_holes(mesh: &mut Mesh) -> usize {
+    // Skip welding (which merges painted split corners) when the mesh already has no open edges.
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let mut pos_edges: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
+    for face in &mesh.faces {
+        for i in 0..face.len() {
+            let (a, b) = (grid.place(mesh.positions[face[i]]), grid.place(mesh.positions[face[(i + 1) % face.len()]]));
+            if a != b {
+                *pos_edges.entry(if a <= b { (a, b) } else { (b, a) }).or_default() += 1;
+            }
+        }
+    }
+    if !pos_edges.values().any(|&c| c == 1) {
+        return 0;
+    }
     weld(mesh, 1e-5);
     let mut directed: HashSet<(usize, usize)> = HashSet::new();
     for face in &mesh.faces {
@@ -659,14 +585,25 @@ pub fn bridge_selected(mesh: &mut Mesh) -> Result<usize, String> {
             sel.len()
         ));
     }
+    if sel[0] >= mesh.faces.len() || sel[1] >= mesh.faces.len() {
+        return Err("selected face index is out of range".into());
+    }
     let a = mesh.faces[sel[0]].clone();
     let b = mesh.faces[sel[1]].clone();
+    if a.len() < 3 || b.len() < 3 {
+        return Err("bridge needs two faces with at least 3 corners".into());
+    }
     if a.len() != b.len() {
         return Err(format!(
             "bridge needs two faces with the same number of corners ({} vs {})",
             a.len(),
             b.len()
         ));
+    }
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let a_pts: HashSet<_> = a.iter().map(|&vi| grid.place(mesh.positions[vi])).collect();
+    if b.iter().any(|&vi| a_pts.contains(&grid.place(mesh.positions[vi]))) {
+        return Err("cannot bridge faces that share a corner; select two separate faces".into());
     }
     let n = a.len();
     let b_rev: Vec<usize> = b.iter().rev().copied().collect();
@@ -694,11 +631,11 @@ pub fn bridge_selected(mesh: &mut Mesh) -> Result<usize, String> {
 
 /// One or more rounds of Catmull-Clark subdivision: quads everywhere, rounded form.
 pub fn subdivide_smooth(mesh: &mut Mesh, levels: usize) -> Result<(), String> {
+    weld(mesh, 1e-5);
     for _ in 0..levels.clamp(1, 4) {
         if mesh.faces.len() > 400_000 {
             return Err("mesh is too dense to subdivide again".into());
         }
-        weld(mesh, 1e-5);
         catmull_clark_once(mesh);
     }
     mesh.selected_faces.clear();
@@ -797,100 +734,41 @@ fn catmull_clark_once(mesh: &mut Mesh) {
     mesh.faces = faces.into();
 }
 
-/// Reduce detail by merging vertices that fall in the same grid cell.
-/// `ratio` is the fraction of vertices to keep (0.05..1.0). Returns (faces before, faces after).
-pub fn decimate(mesh: &mut Mesh, ratio: f32) -> (usize, usize) {
-    let before = mesh.faces.len();
-    weld(mesh, 1e-5);
-    let target = ((mesh.positions.len() as f32) * ratio.clamp(0.02, 1.0)).max(4.0);
-    let area: f32 = (0..mesh.faces.len()).map(|i| mesh.face_area(i)).sum();
-    if area <= 0.0 || ratio >= 0.999 {
-        return (before, mesh.faces.len());
+/// Reduce a part to about `target` triangles while keeping its shape and paint. A part that has no
+/// more than that is left alone.
+pub fn decimate(mesh: &mut Mesh, target: usize) -> crate::bake::Simplified {
+    let triangles = mesh.faces.iter().map(|f| f.len().saturating_sub(2)).sum::<usize>();
+    let target = target.max(4);
+    if triangles <= target {
+        return crate::bake::Simplified { mesh: mesh.clone(), triangles_before: triangles, triangles, faithful: 0 };
     }
-    let mut cell = (area / target).sqrt();
-    // Clustering removes more than the estimate on curved parts; tighten until close.
-    for _ in 0..6 {
-        let mut probe = mesh.clone();
-        cluster(&mut probe, cell);
-        if (probe.positions.len() as f32) >= target * 0.8 {
-            *mesh = probe;
-            mesh.recalculate_normals();
-            mesh.bump_version();
-            return (before, mesh.faces.len());
-        }
-        cell *= 0.75;
-    }
-    cluster(mesh, cell);
-    mesh.recalculate_normals();
-    mesh.bump_version();
-    (before, mesh.faces.len())
-}
-
-fn cluster(mesh: &mut Mesh, cell: f32) {
-    ensure_colors(mesh);
-    let key = |p: Vec3| {
-        (
-            (p.x / cell).floor() as i64,
-            (p.y / cell).floor() as i64,
-            (p.z / cell).floor() as i64,
-        )
-    };
-    let mut cells: HashMap<(i64, i64, i64), usize> = HashMap::new();
-    let mut sums: Vec<(Vec3, Vec3, f32)> = Vec::new();
-    let mut remap = vec![0usize; mesh.positions.len()];
-    for (i, &p) in mesh.positions.iter().enumerate() {
-        let id = *cells.entry(key(p)).or_insert_with(|| {
-            sums.push((Vec3::ZERO, Vec3::ZERO, 0.0));
-            sums.len() - 1
-        });
-        sums[id].0 += p;
-        sums[id].1 += Vec3::from_array(mesh.colors[i]);
-        sums[id].2 += 1.0;
-        remap[i] = id;
-    }
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
-    let mut faces = Vec::new();
-    for face in &mesh.faces {
-        let mut f: Vec<usize> = Vec::new();
-        for &vi in face {
-            let v = remap[vi];
-            if !f.contains(&v) {
-                f.push(v);
-            }
-        }
-        if f.len() < 3 {
-            continue;
-        }
-        let mut sorted = f.clone();
-        sorted.sort_unstable();
-        if seen.insert(sorted) {
-            faces.push(f);
-        }
-    }
-    mesh.positions = sums.iter().map(|s| s.0 / s.2).collect();
-    mesh.colors = sums.iter().map(|s| (s.1 / s.2).to_array()).collect();
-    mesh.faces = faces.into();
-    mesh.selected_faces.clear();
-    mesh.selected_vertices.clear();
-    mesh.selected_edges.clear();
+    let result = crate::bake::simplify(mesh, target);
+    *mesh = result.mesh.clone();
+    result
 }
 
 /// Relax the selected faces' vertices toward their neighbours (whole mesh when nothing is selected).
 pub fn smooth_vertices(mesh: &mut Mesh, strength: f32, iterations: usize) {
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let key = |p: Vec3| grid.place(p);
     let targets: HashSet<usize> = if mesh.selected_faces.is_empty() {
         (0..mesh.positions.len()).collect()
     } else {
-        mesh.selected_faces
+        // Move split vertices that share a corner with the selection so hard/painted edges stay closed.
+        let selected_keys: HashSet<(i32, i32, i32)> = mesh
+            .selected_faces
             .iter()
             .filter_map(|&f| mesh.faces.get(f))
             .flatten()
-            .copied()
+            .map(|&v| key(mesh.positions[v]))
+            .collect();
+        (0..mesh.positions.len())
+            .filter(|&v| selected_keys.contains(&key(mesh.positions[v])))
             .collect()
     };
-    let key = |p: Vec3| ((p.x * 2000.0).round() as i64, (p.y * 2000.0).round() as i64, (p.z * 2000.0).round() as i64);
     for _ in 0..iterations.clamp(1, 50) {
         // Neighbours by welded position, so split vertices move together.
-        let mut neighbours: HashMap<(i64, i64, i64), (Vec3, f32)> = HashMap::new();
+        let mut neighbours: HashMap<(i32, i32, i32), (Vec3, f32)> = HashMap::new();
         for face in &mesh.faces {
             let n = face.len();
             for i in 0..n {
@@ -914,705 +792,6 @@ pub fn smooth_vertices(mesh: &mut Mesh, strength: f32, iterations: usize) {
     }
     mesh.recalculate_normals();
     mesh.bump_version();
-}
-
-// ---------------------------------------------------------------------------
-// Multi-segment edge bevel, solidify, and bisect
-// ---------------------------------------------------------------------------
-
-/// Bevel sharp edges (dihedral angle >= `angle_deg`) or edges of selected faces with
-/// `segments` (1 = flat chamfer, 2..=6 = rounded fillet). Uses sector partitioning around
-/// every vertex so closed manifold solids stay watertight.
-pub fn bevel_edges(
-    mesh: &mut Mesh,
-    width: f32,
-    segments: usize,
-    angle_deg: f32,
-    selected_only: bool,
-) -> Result<usize, String> {
-    if !(width.is_finite() && width > 0.0) {
-        return Err("bevel width must be positive".into());
-    }
-    let segments = segments.clamp(1, 6);
-    weld(mesh, 1e-5);
-    ensure_colors(mesh);
-
-    // Map directed half-edge (u, v) -> face index, and undirected edge -> incident faces.
-    let mut half_edge: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut edge_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); mesh.positions.len()];
-    for (fi, face) in mesh.faces.iter().enumerate() {
-        let n = face.len();
-        if n < 3 {
-            continue;
-        }
-        for i in 0..n {
-            let (u, v) = (face[i], face[(i + 1) % n]);
-            half_edge.insert((u, v), fi);
-            edge_faces.entry(Mesh::canonical_edge(u, v)).or_default().push(fi);
-            vert_faces[u].push(fi);
-        }
-    }
-
-    let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
-    let cos_thresh = angle_deg.clamp(0.0, 180.0).to_radians().cos();
-    let use_sel = selected_only && !mesh.selected_faces.is_empty();
-
-    let mut beveled: HashSet<(usize, usize)> = HashSet::new();
-    for (&edge, adj) in &edge_faces {
-        if adj.len() != 2 {
-            continue;
-        }
-        let (f0, f1) = (adj[0], adj[1]);
-        if use_sel
-            && !mesh.selected_faces.contains(&f0)
-            && !mesh.selected_faces.contains(&f1)
-        {
-            continue;
-        }
-        let dot = face_normals[f0].dot(face_normals[f1]).clamp(-1.0, 1.0);
-        if dot <= cos_thresh + 1e-5 {
-            beveled.insert(edge);
-        }
-    }
-    if beveled.is_empty() {
-        return Ok(0);
-    }
-
-    // For every vertex v, partition its incident faces into sectors separated by beveled edges.
-    // Two incident faces sharing a non-beveled edge belong to the same sector and therefore share
-    // the exact same corner vertex at v (preventing cracks on smooth edges!).
-    let vcount = mesh.positions.len();
-    let mut new_positions: Vec<Vec3> = Vec::new();
-    let mut new_colors: Vec<[f32; 3]> = Vec::new();
-    let mut face_corner: HashMap<(usize, usize), usize> = HashMap::new(); // (fi, orig_v) -> new_vi
-    let mut vert_bevel_degree = vec![0usize; vcount];
-
-    for &(u, v) in &beveled {
-        vert_bevel_degree[u] += 1;
-        vert_bevel_degree[v] += 1;
-    }
-
-    // Helper: compute offset for a face `fi` at vertex `v` given which of its two edges at `v` are beveled.
-    let face_inset_pos = |fi: usize, v: usize| -> Vec3 {
-        let face = &mesh.faces[fi];
-        let n = face.len();
-        let pos = face.iter().position(|&x| x == v).unwrap();
-        let prev = face[(pos + n - 1) % n];
-        let next = face[(pos + 1) % n];
-        let pv = mesh.positions[v];
-        let ep = mesh.positions[prev] - pv;
-        let en = mesh.positions[next] - pv;
-        let lp = ep.length();
-        let ln = en.length();
-        let dp = ep.normalize_or_zero();
-        let dn = en.normalize_or_zero();
-        let bp = beveled.contains(&Mesh::canonical_edge(prev, v));
-        let bn = beveled.contains(&Mesh::canonical_edge(v, next));
-        let fnrm = face_normals[fi];
-        let sin_a = dp.cross(dn).length().max(0.25);
-        match (bp, bn) {
-            (true, true) => {
-                // Inward edge normals inside the face plane.
-                let in_p = fnrm.cross(-dp).normalize_or_zero();
-                let in_n = fnrm.cross(dn).normalize_or_zero();
-                let bis = (in_p + in_n).normalize_or_zero();
-                let denom = bis.dot(in_p).max(0.35);
-                let max_d = lp.min(ln) * 0.42;
-                let step = (width / denom).min(max_d);
-                pv + bis * step
-            }
-            (true, false) => {
-                let step = (width / sin_a).min(ln * 0.42);
-                pv + dn * step
-            }
-            (false, true) => {
-                let step = (width / sin_a).min(lp * 0.42);
-                pv + dp * step
-            }
-            (false, false) => pv,
-        }
-    };
-
-    for v in 0..vcount {
-        let deg = vert_bevel_degree[v];
-        if deg <= 1 {
-            // Untouched vertex (or single beveled edge tapering cleanly to v).
-            let ni = new_positions.len();
-            new_positions.push(mesh.positions[v]);
-            new_colors.push(mesh.colors[v]);
-            for &fi in &vert_faces[v] {
-                face_corner.insert((fi, v), ni);
-            }
-            continue;
-        }
-        // Build connected components (sectors) of vert_faces[v] across non-beveled edges incident to v.
-        let incident = &vert_faces[v];
-        let mut visited: HashSet<usize> = HashSet::new();
-        for &seed in incident {
-            if !visited.insert(seed) {
-                continue;
-            }
-            let mut sector = vec![seed];
-            let mut queue = vec![seed];
-            while let Some(fi) = queue.pop() {
-                let face = &mesh.faces[fi];
-                let n = face.len();
-                let idx = face.iter().position(|&x| x == v).unwrap();
-                let prev = face[(idx + n - 1) % n];
-                let next = face[(idx + 1) % n];
-                for other_v in [prev, next] {
-                    let e = Mesh::canonical_edge(v, other_v);
-                    if beveled.contains(&e) {
-                        continue;
-                    }
-                    if let Some(adj) = edge_faces.get(&e) {
-                        for &nf in adj {
-                            if visited.insert(nf) {
-                                sector.push(nf);
-                                queue.push(nf);
-                            }
-                        }
-                    }
-                }
-            }
-            // Average the inset positions of faces in this sector that actually touch a beveled edge at v.
-            let mut sum = Vec3::ZERO;
-            let mut count = 0.0_f32;
-            for &fi in &sector {
-                let face = &mesh.faces[fi];
-                let n = face.len();
-                let idx = face.iter().position(|&x| x == v).unwrap();
-                let bp = beveled.contains(&Mesh::canonical_edge(face[(idx + n - 1) % n], v));
-                let bn = beveled.contains(&Mesh::canonical_edge(v, face[(idx + 1) % n]));
-                if bp || bn {
-                    sum += face_inset_pos(fi, v);
-                    count += 1.0;
-                }
-            }
-            let pos = if count > 0.0 {
-                sum / count
-            } else {
-                mesh.positions[v]
-            };
-            let ni = new_positions.len();
-            new_positions.push(pos);
-            new_colors.push(mesh.colors[v]);
-            for &fi in &sector {
-                face_corner.insert((fi, v), ni);
-            }
-        }
-    }
-
-    // 1) Rebuild all original faces with their inset corners.
-    let mut new_faces: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len() + beveled.len() * segments);
-    for (fi, face) in mesh.faces.iter().enumerate() {
-        let mut nf: Vec<usize> = face.iter().map(|&v| face_corner[&(fi, v)]).collect();
-        nf.dedup();
-        if nf.len() > 1 && nf.first() == nf.last() {
-            nf.pop();
-        }
-        if nf.len() >= 3 {
-            new_faces.push(nf);
-        }
-    }
-
-    // 2) Build bevel strips for every beveled edge, and record exact directed corner-ring edges at each endpoint.
-    let mut corner_next: HashMap<usize, HashMap<usize, usize>> = HashMap::new(); // orig_v -> (from_vi -> to_vi)
-    let mut beveled_sorted: Vec<(usize, usize)> = beveled.iter().copied().collect();
-    beveled_sorted.sort_unstable();
-
-    for &(u, v) in &beveled_sorted {
-        let (Some(&f_left), Some(&f_right)) = (half_edge.get(&(u, v)), half_edge.get(&(v, u))) else {
-            continue;
-        };
-        let a0 = face_corner[&(f_left, u)];
-        let a1 = face_corner[&(f_left, v)];
-        let b0 = face_corner[&(f_right, u)];
-        let b1 = face_corner[&(f_right, v)];
-
-        let pu_orig = mesh.positions[u];
-        let pv_orig = mesh.positions[v];
-        let pa0 = new_positions[a0];
-        let pb0 = new_positions[b0];
-        let pa1 = new_positions[a1];
-        let pb1 = new_positions[b1];
-
-        let mut row_u = Vec::with_capacity(segments + 1);
-        let mut row_v = Vec::with_capacity(segments + 1);
-        row_u.push(a0);
-        row_v.push(a1);
-        for s in 1..segments {
-            let t = s as f32 / segments as f32;
-            let om = 1.0 - t;
-            // Quadratic Bezier fillet through the original sharp edge vertex.
-            if a0 == b0 {
-                row_u.push(a0);
-            } else {
-                let p = pa0 * (om * om) + pu_orig * (2.0 * om * t) + pb0 * (t * t);
-                let c = (Vec3::from_array(new_colors[a0]).lerp(Vec3::from_array(new_colors[b0]), t)).to_array();
-                row_u.push(new_positions.len());
-                new_positions.push(p);
-                new_colors.push(c);
-            }
-            if a1 == b1 {
-                row_v.push(a1);
-            } else {
-                let p = pa1 * (om * om) + pv_orig * (2.0 * om * t) + pb1 * (t * t);
-                let c = (Vec3::from_array(new_colors[a1]).lerp(Vec3::from_array(new_colors[b1]), t)).to_array();
-                row_v.push(new_positions.len());
-                new_positions.push(p);
-                new_colors.push(c);
-            }
-        }
-        row_u.push(b0);
-        row_v.push(b1);
-
-        for s in 0..segments {
-            let mut q = vec![row_v[s], row_u[s], row_u[s + 1], row_v[s + 1]];
-            q.dedup();
-            if q.len() > 1 && q.first() == q.last() {
-                q.pop();
-            }
-            if q.len() >= 3 {
-                new_faces.push(q);
-            }
-            // Strip edge at u goes row_u[s] -> row_u[s+1], so corner ring at u goes row_u[s+1] -> row_u[s].
-            if row_u[s] != row_u[s + 1] {
-                corner_next.entry(u).or_default().insert(row_u[s + 1], row_u[s]);
-            }
-            // Strip edge at v goes row_v[s+1] -> row_v[s], so corner ring at v goes row_v[s] -> row_v[s+1].
-            if row_v[s] != row_v[s + 1] {
-                corner_next.entry(v).or_default().insert(row_v[s], row_v[s + 1]);
-            }
-        }
-    }
-
-    // 3) Cap every vertex with >= 3 beveled edges by chaining its exact directed corner boundary.
-    let mut corner_verts: Vec<usize> = corner_next.keys().copied().collect();
-    corner_verts.sort_unstable();
-    for v in corner_verts {
-        if vert_bevel_degree[v] < 3 {
-            continue;
-        }
-        let map = &corner_next[&v];
-        let mut visited: HashSet<usize> = HashSet::new();
-        let mut starts: Vec<usize> = map.keys().copied().collect();
-        starts.sort_unstable();
-        for start in starts {
-            if visited.contains(&start) {
-                continue;
-            }
-            let mut ring = vec![start];
-            visited.insert(start);
-            let mut cur = start;
-            let mut closed = false;
-            while let Some(&nxt) = map.get(&cur) {
-                if nxt == start {
-                    closed = true;
-                    break;
-                }
-                if !visited.insert(nxt) {
-                    break;
-                }
-                ring.push(nxt);
-                cur = nxt;
-            }
-            if !closed || ring.len() < 3 {
-                continue;
-            }
-            if segments == 1 && ring.len() <= 4 {
-                new_faces.push(ring);
-            } else {
-                let avg = ring.iter().map(|&i| new_positions[i]).sum::<Vec3>() / ring.len() as f32;
-                let apex_pos = if segments == 1 {
-                    avg
-                } else {
-                    avg.lerp(mesh.positions[v], 0.38)
-                };
-                let apex = new_positions.len();
-                new_positions.push(apex_pos);
-                new_colors.push(mesh.colors[v]);
-                for i in 0..ring.len() {
-                    new_faces.push(vec![apex, ring[i], ring[(i + 1) % ring.len()]]);
-                }
-            }
-        }
-    }
-
-    mesh.positions = new_positions.into();
-    mesh.colors = new_colors.into();
-    mesh.faces = new_faces.into();
-    mesh.selected_faces.clear();
-    mesh.selected_vertices.clear();
-    mesh.selected_edges.clear();
-    mesh.recalculate_normals();
-    mesh.bump_version();
-    Ok(beveled.len())
-}
-
-/// Give an open surface (or selected faces) wall `thickness`.
-/// `offset` in `-1..=1`: -1 pushes inward only, 0 centers on the surface, +1 pushes outward only.
-pub fn solidify(mesh: &mut Mesh, thickness: f32, offset: f32, selected_only: bool) -> Result<usize, String> {
-    if !(thickness.is_finite() && thickness > 1e-6) {
-        return Err("solidify thickness must be positive".into());
-    }
-    weld(mesh, 1e-5);
-    ensure_colors(mesh);
-
-    let targets: HashSet<usize> = if selected_only && !mesh.selected_faces.is_empty() {
-        mesh.selected_faces
-            .iter()
-            .copied()
-            .filter(|&f| f < mesh.faces.len())
-            .collect()
-    } else {
-        (0..mesh.faces.len()).collect()
-    };
-    if targets.is_empty() {
-        return Err("mesh has no faces to solidify".into());
-    }
-
-    // Area-weighted vertex normals across targeted faces.
-    let mut vnorm = vec![Vec3::ZERO; mesh.positions.len()];
-    for &fi in &targets {
-        let face = &mesh.faces[fi];
-        let n = mesh.face_normal(fi) * mesh.face_area(fi).max(1e-6);
-        for &vi in face {
-            vnorm[vi] += n;
-        }
-    }
-    for n in &mut vnorm {
-        *n = n.normalize_or(Vec3::Y);
-    }
-
-    let off = offset.clamp(-1.0, 1.0);
-    let outer_shift = thickness * (off + 1.0) * 0.5;
-    let inner_shift = thickness * (off - 1.0) * 0.5;
-
-    // Collect directed edges of targeted faces to detect open rims.
-    let mut directed: HashSet<(usize, usize)> = HashSet::new();
-    let mut used_verts: HashSet<usize> = HashSet::new();
-    for &fi in &targets {
-        let f = &mesh.faces[fi];
-        for i in 0..f.len() {
-            used_verts.insert(f[i]);
-            directed.insert((f[i], f[(i + 1) % f.len()]));
-        }
-    }
-
-    // Build outer & inner vertex tables for targeted vertices.
-    let mut outer_map: HashMap<usize, usize> = HashMap::new();
-    let mut inner_map: HashMap<usize, usize> = HashMap::new();
-    let mut positions = mesh.positions.to_vec();
-    let mut colors = mesh.colors.to_vec();
-
-    let mut used_sorted: Vec<usize> = used_verts.into_iter().collect();
-    used_sorted.sort_unstable();
-    let full_mesh = targets.len() == mesh.faces.len();
-    for vi in used_sorted {
-        let p = mesh.positions[vi];
-        let n = vnorm[vi];
-        let c = mesh.colors[vi];
-        let oi = if full_mesh {
-            positions[vi] = p + n * outer_shift;
-            vi
-        } else {
-            let idx = positions.len();
-            positions.push(p + n * outer_shift);
-            colors.push(c);
-            idx
-        };
-        let ii = positions.len();
-        positions.push(p + n * inner_shift);
-        colors.push(c);
-        outer_map.insert(vi, oi);
-        inner_map.insert(vi, ii);
-    }
-
-    let mut faces: Vec<Vec<usize>> = if full_mesh {
-        Vec::with_capacity(mesh.faces.len() * 2)
-    } else {
-        mesh.faces
-            .iter()
-            .enumerate()
-            .filter(|(fi, _)| !targets.contains(fi))
-            .map(|(_, f)| f.clone())
-            .collect()
-    };
-
-    let mut target_list: Vec<usize> = targets.iter().copied().collect();
-    target_list.sort_unstable();
-    for fi in target_list {
-        let f = &mesh.faces[fi];
-        // Outer shell preserves winding; inner shell reverses winding.
-        faces.push(f.iter().map(|&v| outer_map[&v]).collect());
-        faces.push(f.iter().rev().map(|&v| inner_map[&v]).collect());
-    }
-
-    // Stitch every open boundary edge (u -> v) where (v -> u) is absent.
-    let mut boundary: Vec<(usize, usize)> = directed
-        .iter()
-        .copied()
-        .filter(|&(u, v)| !directed.contains(&(v, u)))
-        .collect();
-    boundary.sort_unstable();
-    let rim_count = boundary.len();
-    for (u, v) in boundary {
-        // Outer face has u -> v, inner face has v -> u; rim quad opposes both:
-        // outer(v) -> outer(u) -> inner(u) -> inner(v).
-        faces.push(vec![outer_map[&v], outer_map[&u], inner_map[&u], inner_map[&v]]);
-    }
-
-    mesh.positions = positions.into();
-    mesh.colors = colors.into();
-    mesh.faces = faces.into();
-    mesh.selected_faces.clear();
-    mesh.selected_vertices.clear();
-    mesh.selected_edges.clear();
-    if full_mesh && check_mesh(mesh).inside_out {
-        flip_faces(mesh);
-    }
-    mesh.recalculate_normals();
-    mesh.bump_version();
-    Ok(rim_count)
-}
-
-/// Slice a mesh along a plane `(plane_point, plane_normal)` in local space.
-/// Optionally removes the positive side (`clear_outer`) or negative side (`clear_inner`),
-/// and caps the cut cross-section when `fill` is true and one side is removed.
-/// Returns `(faces_before, faces_after, cut_edges)`.
-pub fn bisect_mesh(
-    mesh: &mut Mesh,
-    plane_point: Vec3,
-    plane_normal: Vec3,
-    clear_inner: bool,
-    clear_outer: bool,
-    fill: bool,
-) -> Result<(usize, usize, usize), String> {
-    let n = plane_normal.normalize_or_zero();
-    if !plane_point.is_finite() || n.length_squared() < 0.5 {
-        return Err("bisect needs a finite plane_point and non-zero plane_normal".into());
-    }
-    if clear_inner && clear_outer {
-        return Err("cannot set both clear_inner and clear_outer".into());
-    }
-    weld(mesh, 1e-5);
-    ensure_colors(mesh);
-    let before = mesh.faces.len();
-    const PLANE_EPS: f32 = 1e-5;
-
-    let mut positions = mesh.positions.to_vec();
-    let mut colors = mesh.colors.to_vec();
-    let dist = |p: Vec3| (p - plane_point).dot(n);
-    let mut edge_cut: HashMap<(usize, usize), usize> = HashMap::new();
-
-    let mut cut_vertex = |a: usize, b: usize, da: f32, db: f32, positions: &mut Vec<Vec3>, colors: &mut Vec<[f32; 3]>| -> usize {
-        let key = Mesh::canonical_edge(a, b);
-        if let Some(&idx) = edge_cut.get(&key) {
-            return idx;
-        }
-        let t = (da / (da - db)).clamp(0.0, 1.0);
-        let p = positions[a].lerp(positions[b], t);
-        let c = Vec3::from_array(colors[a]).lerp(Vec3::from_array(colors[b]), t).to_array();
-        let idx = positions.len();
-        positions.push(p);
-        colors.push(c);
-        edge_cut.insert(key, idx);
-        idx
-    };
-
-    let mut new_faces: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
-
-    for face in &mesh.faces {
-        if face.len() < 3 {
-            continue;
-        }
-        let ds: Vec<f32> = face.iter().map(|&vi| dist(positions[vi])).collect();
-        let any_pos = ds.iter().any(|&d| d > PLANE_EPS);
-        let any_neg = ds.iter().any(|&d| d < -PLANE_EPS);
-        if !any_pos && !any_neg {
-            // Coplanar face: keep unless both sides are cleared (already rejected).
-            if !clear_outer || !clear_inner {
-                new_faces.push(face.clone());
-            }
-            continue;
-        }
-        if !any_neg {
-            if !clear_outer {
-                new_faces.push(face.clone());
-            }
-            continue;
-        }
-        if !any_pos {
-            if !clear_inner {
-                new_faces.push(face.clone());
-            }
-            continue;
-        }
-
-        // Straddling face: clip into positive side (d >= 0) and negative side (d <= 0).
-        let mut pos_poly = Vec::new();
-        let mut neg_poly = Vec::new();
-        let m = face.len();
-        for i in 0..m {
-            let (a, b) = (face[i], face[(i + 1) % m]);
-            let (da, db) = (ds[i], ds[(i + 1) % m]);
-            if da >= -PLANE_EPS {
-                pos_poly.push(a);
-            }
-            if da <= PLANE_EPS {
-                neg_poly.push(a);
-            }
-            if (da > PLANE_EPS && db < -PLANE_EPS) || (da < -PLANE_EPS && db > PLANE_EPS) {
-                let c = cut_vertex(a, b, da, db, &mut positions, &mut colors);
-                pos_poly.push(c);
-                neg_poly.push(c);
-            }
-        }
-        let dedup_ring = |mut r: Vec<usize>| -> Vec<usize> {
-            r.dedup();
-            while r.len() > 1 && r.first() == r.last() {
-                r.pop();
-            }
-            r
-        };
-        let pos_poly = dedup_ring(pos_poly);
-        let neg_poly = dedup_ring(neg_poly);
-
-        if !clear_outer && pos_poly.len() >= 3 {
-            new_faces.push(pos_poly);
-        }
-        if !clear_inner && neg_poly.len() >= 3 {
-            new_faces.push(neg_poly);
-        }
-    }
-
-    // Collect every open boundary edge lying on the cut plane (handles both clipped straddling
-    // faces and unclipped faces that happened to touch the cut plane along an original edge).
-    let mut directed: HashSet<(usize, usize)> = HashSet::new();
-    for f in &new_faces {
-        for i in 0..f.len() {
-            directed.insert((f[i], f[(i + 1) % f.len()]));
-        }
-    }
-    let mut cut_segments: Vec<(usize, usize)> = directed
-        .iter()
-        .copied()
-        .filter(|&(u, v)| {
-            !directed.contains(&(v, u))
-                && dist(positions[u]).abs() <= 1e-4
-                && dist(positions[v]).abs() <= 1e-4
-        })
-        .collect();
-    cut_segments.sort_unstable();
-    let cut_count = cut_segments.len();
-    if fill && (clear_inner ^ clear_outer) && !cut_segments.is_empty() {
-        // Chain directed boundary edges (reversed, so cap opposes the kept faces' cut edges).
-        let mut next_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &(u, v) in &cut_segments {
-            next_map.entry(v).or_default().push(u);
-        }
-        let mut loops: Vec<Vec<usize>> = Vec::new();
-        let mut used: HashSet<(usize, usize)> = HashSet::new();
-        let mut keys: Vec<usize> = next_map.keys().copied().collect();
-        keys.sort_unstable();
-        for start in keys {
-            let Some(nbrs) = next_map.get(&start) else { continue };
-            for &first_next in nbrs {
-                if used.contains(&(start, first_next)) {
-                    continue;
-                }
-                let mut ring = vec![start];
-                used.insert((start, first_next));
-                let mut cur = first_next;
-                let mut closed = false;
-                while ring.len() <= cut_segments.len() + 1 {
-                    if cur == start {
-                        closed = true;
-                        break;
-                    }
-                    ring.push(cur);
-                    let nxt = next_map
-                        .get(&cur)
-                        .and_then(|v| v.iter().copied().find(|&cand| !used.contains(&(cur, cand))));
-                    let Some(nxt) = nxt else { break };
-                    used.insert((cur, nxt));
-                    cur = nxt;
-                }
-                if closed && ring.len() >= 3 {
-                    loops.push(ring);
-                }
-            }
-        }
-
-        // Project loops onto an orthonormal basis (u, v) in the cut plane such that u × v = cap_normal.
-        let cap_normal = if clear_outer { n } else { -n };
-        let helper = if cap_normal.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-        let basis_u = helper.cross(cap_normal).normalize();
-        let basis_v = cap_normal.cross(basis_u).normalize();
-        let project = |vi: usize| -> Vec2 {
-            let d = positions[vi] - plane_point;
-            Vec2::new(d.dot(basis_u), d.dot(basis_v))
-        };
-
-        // Group outer loops (positive 2D area) with any enclosed hole loops (negative 2D area).
-        let loop_2d: Vec<Vec<Vec2>> = loops.iter().map(|r| r.iter().map(|&vi| project(vi)).collect()).collect();
-        let areas: Vec<f32> = loop_2d.iter().map(|p| polygon_area(p)).collect();
-        let mut assigned_hole = vec![false; loops.len()];
-        let point_in_poly = |pt: Vec2, poly: &[Vec2]| -> bool {
-            let mut inside = false;
-            let n = poly.len();
-            for i in 0..n {
-                let (a, b) = (poly[i], poly[(i + 1) % n]);
-                if ((a.y > pt.y) != (b.y > pt.y))
-                    && (pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x)
-                {
-                    inside = !inside;
-                }
-            }
-            inside
-        };
-
-        for (oi, outer_ring) in loops.iter().enumerate() {
-            if areas[oi] <= 1e-9 {
-                continue;
-            }
-            let mut hole_2d: Vec<Vec<Vec2>> = Vec::new();
-            let mut flat_indices: Vec<usize> = outer_ring.clone();
-            for (hi, hole_ring) in loops.iter().enumerate() {
-                if hi == oi || assigned_hole[hi] || areas[hi] >= -1e-9 {
-                    continue;
-                }
-                if point_in_poly(loop_2d[hi][0], &loop_2d[oi]) {
-                    assigned_hole[hi] = true;
-                    hole_2d.push(loop_2d[hi].clone());
-                    flat_indices.extend_from_slice(hole_ring);
-                }
-            }
-            if let Ok((_, tris)) = triangulate_polygon_with_holes(&loop_2d[oi], &hole_2d) {
-                for t in tris {
-                    let tri = vec![flat_indices[t[0]], flat_indices[t[1]], flat_indices[t[2]]];
-                    let a = positions[tri[0]];
-                    let tri_n = (positions[tri[1]] - a).cross(positions[tri[2]] - a);
-                    if tri_n.dot(cap_normal) < 0.0 {
-                        new_faces.push(vec![tri[0], tri[2], tri[1]]);
-                    } else {
-                        new_faces.push(tri);
-                    }
-                }
-            }
-        }
-    }
-
-    mesh.positions = positions.into();
-    mesh.colors = colors.into();
-    mesh.faces = new_faces.into();
-    mesh.selected_faces.clear();
-    mesh.selected_vertices.clear();
-    mesh.selected_edges.clear();
-    weld(mesh, 1e-5);
-    Ok((before, mesh.faces.len(), cut_count))
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,16 +892,18 @@ pub fn deform(mesh: &mut Mesh, axis: usize, kind: Deform) -> Result<usize, Strin
     let targets: Vec<usize> = if mesh.selected_faces.is_empty() {
         (0..mesh.positions.len()).collect()
     } else {
-        let set: HashSet<usize> = mesh
+        // Include coincident split corners so deforming part of a cube or painted mesh stays watertight.
+        let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+        let selected_keys: HashSet<(i32, i32, i32)> = mesh
             .selected_faces
             .iter()
             .filter_map(|&f| mesh.faces.get(f))
             .flatten()
-            .copied()
+            .map(|&v| grid.place(mesh.positions[v]))
             .collect();
-        let mut v: Vec<usize> = set.into_iter().collect();
-        v.sort_unstable();
-        v
+        (0..mesh.positions.len())
+            .filter(|&v| selected_keys.contains(&grid.place(mesh.positions[v])))
+            .collect()
     };
     if targets.is_empty() {
         return Err("nothing to deform".into());
@@ -1789,26 +970,20 @@ pub fn deform(mesh: &mut Mesh, axis: usize, kind: Deform) -> Result<usize, Strin
             octaves,
             seed,
         } => {
-            // Compute welded vertex normals so split vertices never tear apart under displacement.
-            let key = |p: Vec3| {
-                (
-                    (p.x * 2000.0).round() as i64,
-                    (p.y * 2000.0).round() as i64,
-                    (p.z * 2000.0).round() as i64,
-                )
-            };
-            let mut norm_map: HashMap<(i64, i64, i64), Vec3> = HashMap::new();
+            // Vertices in the same place move together, so that nothing tears.
+            let grid = mesh.weld_grid(1e-5);
+            let mut norm_map: HashMap<(i32, i32, i32), Vec3> = HashMap::new();
             for (fi, face) in mesh.faces.iter().enumerate() {
-                let fnrm = mesh.face_normal(fi) * mesh.face_area(fi).max(1e-6);
+                let area = mesh.face_area_vector(fi);
                 for &vi in face {
-                    *norm_map.entry(key(mesh.positions[vi])).or_default() += fnrm;
+                    *norm_map.entry(grid.place(mesh.positions[vi])).or_default() += area;
                 }
             }
             let old = mesh.positions.clone();
             for &i in &targets {
                 let p = old[i];
                 let dir = norm_map
-                    .get(&key(p))
+                    .get(&grid.place(p))
                     .copied()
                     .unwrap_or(Vec3::Y)
                     .normalize_or(Vec3::Y);
@@ -1902,18 +1077,22 @@ pub fn scatter_transforms(
         if face.len() < 3 || (!faces.is_empty() && !faces.contains(&fi)) {
             continue;
         }
-        let n = normal_mat
+        let face_n = normal_mat
             .transform_vector3(surface.face_normal(fi))
             .normalize_or_zero();
-        if opts.min_normal_y.is_some_and(|m| n.y < m) {
-            continue;
-        }
-        let p0 = model.transform_point3(surface.positions[face[0]]);
-        for i in 1..face.len() - 1 {
-            let p1 = model.transform_point3(surface.positions[face[i]]);
-            let p2 = model.transform_point3(surface.positions[face[i + 1]]);
-            let area = (p1 - p0).cross(p2 - p0).length() * 0.5;
+        for corners in surface.face_triangles(face) {
+            let [p0, p1, p2] = corners.map(|c| model.transform_point3(surface.positions[face[c]]));
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area = cross.length() * 0.5;
             if area > 1e-10 {
+                let n = if face_n.length_squared() > 0.5 {
+                    face_n
+                } else {
+                    cross.normalize_or(Vec3::Y)
+                };
+                if opts.min_normal_y.is_some_and(|m| n.y < m) {
+                    continue;
+                }
                 total += area;
                 cumulative.push(total);
                 tris.push(([p0, p1, p2], n));
@@ -1935,7 +1114,7 @@ pub fn scatter_transforms(
             v = 1.0 - v;
         }
         let point = a + (b - a) * u + (c - a) * v + n * opts.offset;
-        let align = if opts.align_to_normal {
+        let align = if opts.align_to_normal && n.length_squared() > 0.5 {
             Quat::from_rotation_arc(Vec3::Y, n)
         } else {
             Quat::IDENTITY
@@ -2024,24 +1203,40 @@ pub struct MeshReport {
 }
 
 pub fn check_mesh(mesh: &Mesh) -> MeshReport {
-    let key = |p: Vec3| ((p.x * 2000.0).round() as i64, (p.y * 2000.0).round() as i64, (p.z * 2000.0).round() as i64);
-    let mut edges: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
-    let mut directed: HashMap<((i64, i64, i64), (i64, i64, i64)), usize> = HashMap::new();
+    let grid = mesh.weld_grid(crate::mesh::CHECK_WELD);
+    let key = |p: Vec3| grid.place(p);
+    let mut edges: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
+    let mut directed: HashMap<((i32, i32, i32), (i32, i32, i32)), usize> = HashMap::new();
     let mut degenerate = 0;
+    let (min, max) = mesh.bounds();
+    let empty = 1e-10 * (max - min).max_element().min(1.0).powi(2);
     for (fi, face) in mesh.faces.iter().enumerate() {
-        if face.len() < 3 || mesh.face_area(fi) < 1e-10 {
+        if face.len() < 3 || mesh.face_area(fi) <= empty {
             degenerate += 1;
+        }
+        // A face too thin to have an area still joins its neighbours, unless welding turns it
+        // into a line.
+        let mut ring: Vec<_> = face.iter().map(|&v| key(mesh.positions[v])).collect();
+        ring.dedup();
+        while ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 {
             continue;
         }
-        for i in 0..face.len() {
-            let (a, b) = (key(mesh.positions[face[i]]), key(mesh.positions[face[(i + 1) % face.len()]]));
-            if a == b {
-                continue;
-            }
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
             *edges.entry(if a <= b { (a, b) } else { (b, a) }).or_default() += 1;
             *directed.entry((a, b)).or_default() += 1;
         }
     }
+    // Neighbours that face the same way run along their edge in opposite directions. Where solid
+    // pieces touch, more than two faces share it, and as many run one way as the other.
+    let flipped = |a, b| {
+        let along = |a, b| directed.get(&(a, b)).copied().unwrap_or(0);
+        let (there, back) = (along(a, b), along(b, a));
+        there.abs_diff(back) > (there + back) % 2
+    };
     let boundary = edges.values().filter(|&&c| c == 1).count();
     let non_manifold = edges.values().filter(|&&c| c > 2).count();
     let mut probe = mesh.clone();
@@ -2057,7 +1252,7 @@ pub fn check_mesh(mesh: &Mesh) -> MeshReport {
         signed_volume: volume,
         watertight,
         inside_out: watertight && volume < 0.0,
-        inconsistent_edges: directed.values().filter(|&&c| c > 1).count(),
+        inconsistent_edges: edges.keys().filter(|&&(a, b)| flipped(a, b)).count(),
     }
 }
 
@@ -2099,6 +1294,23 @@ mod tests {
     }
 
     #[test]
+    fn solids_that_touch_are_not_called_flipped() {
+        // Two boxes against each other, then four around one edge.
+        for spots in [&[[0.0, 0.0], [1.0, 0.0]][..], &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]] {
+            let moves: Vec<_> = spots.iter().map(|&[x, z]| glam::Mat4::from_translation(Vec3::new(x, 0.0, z))).collect();
+            let mut mesh = crate::modeling::join_copies(&Mesh::cube(1.0), &moves);
+            let report = check_mesh(&mesh);
+            assert!(report.non_manifold_edges > 0 && report.inconsistent_edges == 0, "{report:?}");
+            // One flipped side is still found, also on the edges where the boxes meet.
+            for face in 0..mesh.faces.len() {
+                mesh.faces[face].reverse();
+                assert_eq!(check_mesh(&mesh).inconsistent_edges, 4, "side {face}");
+                mesh.faces[face].reverse();
+            }
+        }
+    }
+
+    #[test]
     fn extruded_concave_profile_is_a_closed_outward_solid() {
         // An L shape: concave, so the caps need real triangulation.
         let l = [
@@ -2134,6 +1346,45 @@ mod tests {
         let mesh = loft(&[ring(0.0, 1.0), ring(1.0, 0.6), ring(2.0, 0.9)], true, false, [0.8; 3]).unwrap();
         assert!(closed(&mesh));
         assert!(loft(&[ring(0.0, 1.0), ring(1.0, 1.0)[..5].to_vec()], true, false, [0.8; 3]).is_err());
+    }
+
+    /// Corners closer than 0.5 mm counted as one when checking and closer than 2 mm when
+    /// selecting, whatever the size of the part, so small parts looked broken or grown together.
+    #[test]
+    fn small_parts_behave_like_large_ones() {
+        // Two rings that almost touch, a ball with a missing face, and a block with fine detail.
+        let mut rings = Mesh::torus(1.0, 0.3, 24, 12);
+        let other = crate::modeling::transformed(&rings, glam::Mat4::from_translation(Vec3::Y * 0.61));
+        crate::modeling::append(&mut rings, &other);
+        let mut ball = Mesh::sphere(1.0, 32, 64);
+        ball.selected_faces.insert(300);
+        ball.delete_selected(crate::mesh::EditElementMode::Face);
+        let mut block = Mesh::cube(1.0);
+        (0..4).for_each(|_| { block.subdivide_or_loop_cut(); });
+        for large in [rings, ball, block] {
+            let facts = |scale: f32| {
+                let mut mesh = large.clone();
+                mesh.positions.iter_mut().for_each(|p| *p *= scale);
+                let report = check_mesh(&mesh);
+                let piece = mesh.compute_connected_component(5).len();
+                let surface = mesh.compute_smart_surface(5, 30.0).len();
+                mesh.selected_faces = [5].into();
+                mesh.grow_selection();
+                let grown = mesh.selected_faces.len();
+                crate::modeling::bevel_selected(&mut mesh, 0.004 * scale).unwrap();
+                let bevelled = check_mesh(&mesh);
+                let volume = (bevelled.signed_volume / scale.powi(3) * 1000.0).round();
+                (
+                    (report.boundary_edges, report.non_manifold_edges, report.degenerate_faces, report.components),
+                    (piece, surface, grown),
+                    (bevelled.boundary_edges, bevelled.non_manifold_edges, volume),
+                )
+            };
+            let expected = facts(1.0);
+            for scale in [0.1, 0.01, 0.001] {
+                assert_eq!(facts(scale), expected, "at {scale}");
+            }
+        }
     }
 
     #[test]
@@ -2173,8 +1424,8 @@ mod tests {
         assert!(v > 2.4 && v < 4.5, "{v}");
 
         let mut sphere = Mesh::sphere(1.0, 24, 32);
-        let (before, after) = decimate(&mut sphere, 0.3);
-        assert!(after < before && after > 20, "{before} -> {after}");
+        let result = decimate(&mut sphere, 400);
+        assert!(result.triangles <= 400 && result.triangles > 380, "{}", result.triangles);
 
         let mut bar = extrude_profile(
             &[Vec2::new(-0.2, -0.2), Vec2::new(0.2, -0.2), Vec2::new(0.2, 0.2), Vec2::new(-0.2, 0.2)],
@@ -2249,76 +1500,69 @@ mod tests {
             Vec2::new(0.3, 0.5),
         ];
         // Square 4x4 = 16 minus two 0.9x1.0 holes = 14.2, times height 1.0.
-        let m = extrude_profile_ex(&outer, &[hole_a.clone(), hole_b.clone()], 1.0, 1.0, 0.0, 1, true, 0.0, 1, [0.8; 3]).unwrap();
+        let m = extrude_with_holes(&outer, &[hole_a.clone(), hole_b.clone()], 1.0, 1.0, 0.0, 1, true, 0.0, 1, [0.8; 3]).unwrap();
         let r = check_mesh(&m);
         assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "{r:?}");
         assert!((r.signed_volume - 14.2).abs() < 1e-2, "vol={}", r.signed_volume);
 
         // With smooth 2-segment cap bevel and holes.
-        let mb = extrude_profile_ex(&outer, &[hole_a, hole_b], 1.0, 1.0, 0.0, 1, true, 0.1, 2, [0.8; 3]).unwrap();
+        let mb = extrude_with_holes(&outer, &[hole_a, hole_b], 1.0, 1.0, 0.0, 1, true, 0.1, 2, [0.8; 3]).unwrap();
         let rb = check_mesh(&mb);
         assert!(rb.watertight && !rb.inside_out && rb.inconsistent_edges == 0, "{rb:?}");
         assert!(rb.signed_volume > 12.0 && rb.signed_volume < 14.2, "vol={}", rb.signed_volume);
     }
 
     #[test]
-    fn bevel_edges_keeps_solids_watertight_across_segments() {
-        for segs in [1usize, 2, 3] {
-            let mut cube = Mesh::cube(2.0);
-            let n = bevel_edges(&mut cube, 0.15, segs, 30.0, false).unwrap();
-            assert_eq!(n, 12);
-            let r = check_mesh(&cube);
-            assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "cube segs={segs}: {r:?}");
-            assert!(r.signed_volume > 6.5 && r.signed_volume < 8.0, "vol={}", r.signed_volume);
+    fn extrude_refuses_what_it_cannot_make() {
+        let square = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(Vec2::from);
+        let hole = |x: f32, y: f32, size: f32| square.map(|p| p * size * 0.5 + Vec2::new(x, y)).to_vec();
+        let make = |holes: &[Vec<Vec2>], bevel: f32| {
+            extrude_with_holes(&square, holes, 0.5, 1.0, 0.0, 1, true, bevel, 2, [1.0; 3]).map(|_| ())
+        };
+        for (holes, bevel, wanted) in [
+            (vec![hole(1.0, 0.0, 0.5)], 0.0, "Hole 1 touches the edge"),
+            // A door drawn as a hole that reaches the floor.
+            (vec![hole(0.0, -0.75, 0.5)], 0.0, "Hole 1 touches the edge"),
+            (vec![hole(3.0, 0.0, 0.5)], 0.0, "Hole 1 is outside"),
+            (vec![hole(0.0, 0.0, 1.0), hole(0.1, 0.1, 0.2)], 0.0, "Holes 1 and 2 overlap"),
+            (vec![hole(-0.4, 0.0, 0.6), hole(0.1, 0.0, 0.6)], 0.0, "Holes 1 and 2 overlap"),
+            (vec![], 0.3, "up to 0.24 fits"),
+            (vec![hole(0.0, 0.0, 1.8)], 0.2, "up to 0.049 fits"),
+        ] {
+            let said = make(&holes, bevel).unwrap_err();
+            assert!(said.contains(wanted), "{said}");
         }
-
-        // Cylinder: only top/bottom rims are sharp (side edges are 22.5 deg < 35 deg).
-        let mut cyl = Mesh::cylinder(1.0, 2.0, 16);
-        let rim = bevel_edges(&mut cyl, 0.08, 2, 35.0, false).unwrap();
-        assert_eq!(rim, 32);
-        let r = check_mesh(&cyl);
-        assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "cyl: {r:?}");
+        assert!(make(&[hole(-0.4, 0.0, 0.6), hole(0.4, 0.0, 0.6)], 0.05).is_ok());
     }
 
     #[test]
-    fn solidify_closes_open_surfaces() {
-        let mut plane = Mesh::plane(2.0, 3);
-        assert!(!check_mesh(&plane).watertight);
-        let rim = solidify(&mut plane, 0.2, 0.0, false).unwrap();
-        assert!(rim > 0);
-        let r = check_mesh(&plane);
-        assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "{r:?}");
-        assert!((r.signed_volume - 2.0 * 2.0 * 0.2).abs() < 1e-2, "vol={}", r.signed_volume);
-    }
-
-    #[test]
-    fn bisect_mesh_slices_and_caps_cleanly() {
-        let mut cube = Mesh::cube(2.0);
-        let (_, _, cuts) = bisect_mesh(&mut cube, Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0), false, true, true).unwrap();
-        assert!(cuts >= 4);
-        let r = check_mesh(&cube);
-        assert!(r.watertight && !r.inside_out && r.inconsistent_edges == 0, "{r:?}");
-        assert!((r.signed_volume - 4.0).abs() < 0.05, "half cube vol={}", r.signed_volume);
-
-        // Slice a hollow prism with a hole: cap must preserve the hole!
-        let outer = [
-            Vec2::new(-2.0, -2.0),
-            Vec2::new(2.0, -2.0),
-            Vec2::new(2.0, 2.0),
-            Vec2::new(-2.0, 2.0),
-        ];
-        let hole = vec![
-            Vec2::new(-1.0, -1.0),
-            Vec2::new(1.0, -1.0),
-            Vec2::new(1.0, 1.0),
-            Vec2::new(-1.0, 1.0),
-        ];
-        let mut hollow = extrude_profile_ex(&outer, &[hole], 2.0, 1.0, 0.0, 1, true, 0.0, 1, [0.8; 3]).unwrap();
-        bisect_mesh(&mut hollow, Vec3::new(0.0, 1.0, 0.0), Vec3::Y, false, true, true).unwrap();
-        let rh = check_mesh(&hollow);
-        assert!(rh.watertight && !rh.inside_out && rh.inconsistent_edges == 0, "{rh:?}");
-        // Cross section area = 16 - 4 = 12, remaining height = 1.0 => vol = 12.0.
-        assert!((rh.signed_volume - 12.0).abs() < 0.05, "hollow vol={}", rh.signed_volume);
+    fn caps_cover_exactly_the_profile_around_any_holes() {
+        let mut rng = Rng::new(7);
+        for round in 0..300 {
+            // A star-shaped outline with a grid of holes, some in every row at the same height.
+            let n = 5 + round % 14;
+            let outer: Vec<Vec2> = (0..n)
+                .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / n as f32) * (2.5 + 2.0 * rng.next_f32()))
+                .collect();
+            let mut holes: Vec<Vec<Vec2>> = Vec::new();
+            for (x, y) in (-2..=2).flat_map(|x| (-2..=2).map(move |y| (x as f32, y as f32))) {
+                let sides = 3 + (rng.next_f32() * 6.0) as usize;
+                let (size, turn) = (0.15 + 0.3 * rng.next_f32(), if round % 2 == 0 { 0.0 } else { rng.next_f32() });
+                let corner = |i: usize| Vec2::from_angle(turn + std::f32::consts::TAU * i as f32 / sides as f32) * size + Vec2::new(x, y);
+                let hole: Vec<Vec2> = (0..sides).map(corner).collect();
+                if rng.next_f32() < 0.7 && check_holes(&outer, std::slice::from_ref(&hole)).is_ok() {
+                    holes.push(hole);
+                }
+            }
+            let made = extrude_with_holes(&outer, &holes, 1.0, 1.0, 0.0, 1, true, 0.0, 1, [1.0; 3]).unwrap();
+            let report = check_mesh(&made);
+            let area = polygon_area(&outer) - holes.iter().map(|h| polygon_area(h)).sum::<f32>();
+            assert!(report.watertight && report.inconsistent_edges == 0, "round {round}: {report:?}");
+            assert!((report.signed_volume - area).abs() < 1e-3, "round {round}: {} {area}", report.signed_volume);
+            // No triangle of the cap may be turned over, which the volume alone would not show.
+            let covered: f32 = (0..made.faces.len()).filter(|&f| made.face_center(f).y > 0.999).map(|f| made.face_area(f)).sum();
+            assert!((covered - area).abs() < 1e-3, "round {round}: {covered} {area}");
+        }
     }
 
     #[test]
@@ -2350,5 +1594,169 @@ mod tests {
         let (_, hi) = cube.bounds();
         assert!(hi.y > 1.2);
         assert!(closed(&cube));
+    }
+}
+
+#[cfg(test)]
+mod decimate_tests {
+    use super::*;
+    use crate::modeling::signed_volume;
+
+    fn triangles(mesh: &Mesh) -> usize {
+        mesh.faces.iter().map(|f| f.len() - 2).sum()
+    }
+
+    fn dense_box() -> Mesh {
+        let mut mesh = Mesh::cube(1.0);
+        for _ in 0..4 {
+            mesh.selected_faces = (0..mesh.faces.len()).collect();
+            mesh.subdivide_or_loop_cut();
+        }
+        mesh
+    }
+
+    #[test]
+    fn decimation_keeps_the_shape_and_stays_closed() {
+        for (name, mesh, tolerance) in [
+            ("box", dense_box(), 1e-4),
+            ("ball", Mesh::sphere(1.0, 48, 64), 0.01),
+            ("torus", Mesh::torus(1.0, 0.3, 64, 32), 0.02),
+        ] {
+            let target = triangles(&mesh) / 10;
+            let mut thin = mesh.clone();
+            let result = decimate(&mut thin, target);
+            assert_eq!(result.triangles, triangles(&thin));
+            assert!(result.triangles <= target && result.triangles > target * 9 / 10, "{name}: {}", result.triangles);
+            assert!(result.faithful < target, "{name}: {}", result.faithful);
+            let report = check_mesh(&thin);
+            assert!(report.watertight && report.inconsistent_edges == 0, "{name}: {report:?}");
+            assert!((signed_volume(&thin) / signed_volume(&mesh) - 1.0).abs() < tolerance, "{name}");
+        }
+        // Nothing to do: the part and its quads are left alone.
+        let mut cube = Mesh::cube(1.0);
+        decimate(&mut cube, 12);
+        assert_eq!(cube.faces.len(), 6);
+    }
+
+    #[test]
+    fn decimation_goes_below_what_the_shape_needs_only_when_asked() {
+        let mut ball = Mesh::sphere(1.0, 48, 64);
+        let result = decimate(&mut ball, 40);
+        assert!(result.triangles <= 40 && result.triangles < result.faithful, "{} {}", result.triangles, result.faithful);
+        assert!(check_mesh(&ball).watertight);
+    }
+
+    #[test]
+    fn decimation_keeps_painted_borders_crisp_and_gradients_close() {
+        let area = |mesh: &Mesh, colour: [f32; 3]| -> f32 {
+            let same = |c: [f32; 3]| Vec3::from_array(c).distance(Vec3::from_array(colour)) < 0.01;
+            (0..mesh.faces.len()).filter(|&f| mesh.faces[f].iter().all(|&v| same(mesh.colors[v]))).map(|f| mesh.face_area(f)).sum()
+        };
+        let red = [1.0, 0.0, 0.0];
+        let mut banded = dense_box();
+        let band: HashSet<usize> = (0..banded.faces.len()).filter(|&f| banded.face_center(f).y.abs() < 0.13).collect();
+        paint_faces(&mut banded, &band, red, 1.0);
+        let before = area(&banded, red);
+        decimate(&mut banded, 100);
+        assert!((area(&banded, red) - before).abs() < 1e-3, "{before} -> {}", area(&banded, red));
+        assert!((area(&banded, red) + area(&banded, [1.0; 3]) - 6.0).abs() < 1e-3, "no blended faces in between");
+
+        let shade = |p: Vec3| p.y * 0.5 + 0.5;
+        let mut ball = Mesh::sphere(1.0, 48, 64);
+        let colors: Vec<[f32; 3]> = ball.positions.iter().map(|&p| [shade(p); 3]).collect();
+        ball.colors = colors.into();
+        decimate(&mut ball, 600);
+        let worst = ball.positions.iter().zip(ball.colors.iter()).map(|(&p, c)| (c[0] - shade(p)).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.06, "{worst}");
+        // One vertex per place: a gradient is not split into facets.
+        assert_eq!(weld(&mut ball.clone(), 1e-5), 0);
+    }
+
+    #[test]
+    fn fill_holes_weld_smooth_and_deform_preserve_paint_and_stay_closed() {
+        let mut cube = Mesh::cube(1.0);
+        let red = [1.0, 0.0, 0.0];
+        let blue = [0.0, 0.0, 1.0];
+        paint_faces(&mut cube, &HashSet::from([0]), red, 1.0);
+        paint_faces(&mut cube, &HashSet::from([1]), blue, 1.0);
+
+        // Already-closed painted mesh: fill_holes does nothing and keeps split vertex colors intact.
+        let colors_before = cube.colors.clone();
+        assert_eq!(fill_holes(&mut cube), 0);
+        assert_eq!(cube.colors, colors_before);
+
+        // Partial-selection smooth and deform keep a split-vertex cube watertight.
+        let mut subdivided = dense_box();
+        let top: HashSet<usize> = (0..subdivided.faces.len())
+            .filter(|&f| subdivided.face_center(f).y > 0.2)
+            .collect();
+        subdivided.selected_faces = top;
+        smooth_vertices(&mut subdivided, 0.5, 2);
+        let r = check_mesh(&subdivided);
+        assert!(r.watertight && r.boundary_edges == 0, "smooth cracked mesh: {r:?}");
+        deform(&mut subdivided, 1, Deform::Taper { factor: 0.6 }).unwrap();
+        let r = check_mesh(&subdivided);
+        assert!(r.watertight && r.boundary_edges == 0, "deform cracked mesh: {r:?}");
+
+        // Weld averages merged colors instead of arbitrarily dropping all but the first.
+        let mut two_colors = Mesh::cube(1.0);
+        paint_faces(&mut two_colors, &HashSet::from([0, 1, 2]), [1.0, 0.0, 0.0], 1.0);
+        paint_faces(&mut two_colors, &HashSet::from([3, 4, 5]), [0.0, 0.0, 1.0], 1.0);
+        weld(&mut two_colors, 1e-4);
+        assert!(two_colors.colors.iter().any(|c| c[0] > 0.1 && c[2] > 0.1), "expected blended corner colors");
+    }
+
+    #[test]
+    fn open_extrude_faces_outward_like_capped_extrude() {
+        let ccw = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)];
+        let cw = [Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 0.0)];
+        for (outline, height) in [(&ccw[..], 1.0), (&ccw[..], -1.0), (&cw[..], 1.0), (&cw[..], -1.0)] {
+            let open = extrude_profile(outline, height, 1.0, 0.0, 1, false, [1.0; 3]).unwrap();
+            let capped = extrude_profile(outline, height, 1.0, 0.0, 1, true, [1.0; 3]).unwrap();
+            let center = Vec3::new(0.5, height * 0.5, 0.5);
+            for fi in 0..open.faces.len() {
+                let outward = (open.face_center(fi) - center).normalize();
+                assert!(
+                    open.face_normal(fi).dot(outward) > 0.99,
+                    "open extrude face {fi} points inward for height={height}: normal={:?}",
+                    open.face_normal(fi)
+                );
+                assert!(
+                    open.face_normal(fi).distance(capped.face_normal(fi)) < 1e-5,
+                    "open and capped extrude normals disagree on face {fi}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_handles_collinear_first_vertices_without_panic() {
+        // Quad whose first three vertices are collinear; area > 0 along -Y.
+        let surface = Mesh::new(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            vec![vec![0, 1, 2, 3]],
+        );
+        assert!((surface.face_normal(0) - Vec3::NEG_Y).length() < 1e-5);
+        let opts = ScatterOptions {
+            count: 8,
+            seed: 42,
+            align_to_normal: true,
+            random_yaw: false,
+            scale_min: 1.0,
+            scale_max: 1.0,
+            offset: 0.0,
+            min_normal_y: None,
+        };
+        let transforms = scatter_transforms(&surface, Mat4::IDENTITY, &HashSet::new(), &opts);
+        assert_eq!(transforms.len(), 8);
+        for m in transforms {
+            let (scale, rot, _) = m.to_scale_rotation_translation();
+            assert!((scale.x - 1.0).abs() < 1e-4 && rot.is_normalized());
+        }
     }
 }
