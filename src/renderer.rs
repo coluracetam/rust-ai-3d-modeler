@@ -149,11 +149,18 @@ struct CachedGpuMesh {
 /// Cache key: object id plus which comparison side it is drawn for.
 type DrawKey = (u64, u8);
 
+struct CachedUniform {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    atlas_key: Vec<(usize, u32, u32)>,
+    last_bytes: [u8; std::mem::size_of::<ObjectUniforms>()],
+}
+
 struct ObjectDraws {
-    solid: Vec<(DrawKey, wgpu::BindGroup)>,
-    ghost: Vec<(DrawKey, wgpu::BindGroup, f32)>,
+    solid: Vec<DrawKey>,
+    ghost: Vec<(DrawKey, f32)>,
     /// `true` draws the full wireframe; the selection outline is drawn either way.
-    wire: Vec<(DrawKey, wgpu::BindGroup, bool)>,
+    wire: Vec<(DrawKey, bool)>,
     min: Vec3,
     max: Vec3,
 }
@@ -168,12 +175,6 @@ impl Default for ObjectDraws {
             max: Vec3::splat(f32::MIN),
         }
     }
-}
-
-pub struct PreparedDrawCall {
-    pub vertex_buffer: wgpu::Buffer,
-    pub vertex_count: u32,
-    pub bind_group: wgpu::BindGroup,
 }
 
 pub struct Renderer3D {
@@ -206,12 +207,24 @@ pub struct Renderer3D {
     pub shading: ViewportShading,
     pub viewport: Option<[f32; 4]>,
     mesh_cache: HashMap<DrawKey, CachedGpuMesh>,
+    /// Cached per-object uniform buffers and bind groups for solid/ghost draws.
+    object_uniforms: HashMap<DrawKey, CachedUniform>,
+    /// Cached per-object uniform buffers and bind groups for wireframe/outline draws.
+    line_uniforms: HashMap<DrawKey, CachedUniform>,
+    /// Reused uniform buffer and bind group for the soft ground contact shadow.
+    shadow_buffer: wgpu::Buffer,
+    shadow_bind_group: wgpu::BindGroup,
+    last_shadow_bytes: Option<[u8; std::mem::size_of::<ObjectUniforms>()]>,
     /// Image-layer atlases of textured parts.
     layer_atlases: HashMap<DrawKey, LayerAtlas>,
     blank_layers: wgpu::TextureView,
     layer_sampler: wgpu::Sampler,
     /// Hover-preview outline, rebuilt only when the hovered face set or its mesh changes.
     hover_lines: Option<(HoverKey, wgpu::Buffer, u32)>,
+    #[cfg(test)]
+    uniform_buffer_allocations: u64,
+    #[cfg(test)]
+    uniform_bind_group_rebuilds: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,6 +259,9 @@ impl Renderer3D {
     pub fn invalidate_cache(&mut self) {
         self.mesh_cache.clear();
         self.layer_atlases.clear();
+        self.object_uniforms.clear();
+        self.line_uniforms.clear();
+        self.last_shadow_bytes = None;
         self.hover_lines = None;
     }
 
@@ -384,6 +400,20 @@ impl Renderer3D {
         let grid_bind_group = line_group("Grid Bind Group", ObjectUniforms {
             params: [0.0, 0.0, 3.0, GRID_HALF_EXTENT as f32],
             ..identity_u
+        });
+        let shadow_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Contact Shadow Uniform Buffer"),
+            contents: bytemuck::cast_slice(&[identity_u]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Contact Shadow Bind Group"),
+            layout: &object_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: shadow_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&blank_layers) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&layer_sampler) },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -755,10 +785,19 @@ impl Renderer3D {
             shading: ViewportShading::StudioLit,
             viewport: None,
             mesh_cache: HashMap::new(),
+            object_uniforms: HashMap::new(),
+            line_uniforms: HashMap::new(),
+            shadow_buffer,
+            shadow_bind_group,
+            last_shadow_bytes: None,
             layer_atlases: HashMap::new(),
             blank_layers,
             layer_sampler,
             hover_lines: None,
+            #[cfg(test)]
+            uniform_buffer_allocations: 0,
+            #[cfg(test)]
+            uniform_bind_group_rebuilds: 0,
         }
     }
 
@@ -860,9 +899,7 @@ impl Renderer3D {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn create_object_bind_group(
-        &self,
-        device: &wgpu::Device,
+    fn build_object_uniforms(
         model: Mat4,
         roughness: f32,
         metallic: f32,
@@ -874,14 +911,11 @@ impl Renderer3D {
         emission_strength: f32,
         opacity: f32,
         glow: f32,
-        layers: Option<(&wgpu::TextureView, [f32; 4], [[f32; 4]; 20])>,
-    ) -> wgpu::BindGroup {
+        layers: Option<([f32; 4], [[f32; 4]; 20])>,
+    ) -> ObjectUniforms {
         let normal_mat = model.inverse().transpose();
-        let (atlas, layer_info, layer_rows) = match layers {
-            Some((view, info, rows)) => (view, info, rows),
-            None => (&self.blank_layers, [0.0; 4], [[0.0; 4]; 20]),
-        };
-        let u = ObjectUniforms {
+        let (layer_info, layer_rows) = layers.unwrap_or(([0.0; 4], [[0.0; 4]; 20]));
+        ObjectUniforms {
             layer_info,
             layers: layer_rows,
             model: model.to_cols_array_2d(),
@@ -900,21 +934,76 @@ impl Renderer3D {
                 emission_color[2],
                 emission_strength,
             ],
-        };
-        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_uniform(
+        cache: &mut HashMap<DrawKey, CachedUniform>,
+        layout: &wgpu::BindGroupLayout,
+        layer_sampler: &wgpu::Sampler,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: DrawKey,
+        uniforms: ObjectUniforms,
+        atlas_view: &wgpu::TextureView,
+        atlas_key: Vec<(usize, u32, u32)>,
+        #[cfg(test)] alloc_counter: &mut u64,
+        #[cfg(test)] rebuild_counter: &mut u64,
+    ) {
+        let bytes = bytemuck::bytes_of(&uniforms);
+        if let Some(entry) = cache.get_mut(&key) {
+            if entry.last_bytes.as_slice() != bytes {
+                queue.write_buffer(&entry.buffer, 0, bytes);
+                entry.last_bytes.copy_from_slice(bytes);
+            }
+            if entry.atlas_key != atlas_key {
+                entry.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Object Bind Group"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: entry.buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(layer_sampler) },
+                    ],
+                });
+                entry.atlas_key = atlas_key;
+                #[cfg(test)]
+                {
+                    *rebuild_counter += 1;
+                }
+            }
+            return;
+        }
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Object Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[u]),
-            usage: wgpu::BufferUsages::UNIFORM,
+            contents: bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Object Bind Group"),
-            layout: &self.object_bind_group_layout,
+            layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.layer_sampler) },
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atlas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(layer_sampler) },
             ],
-        })
+        });
+        let mut last_bytes = [0u8; std::mem::size_of::<ObjectUniforms>()];
+        last_bytes.copy_from_slice(bytes);
+        cache.insert(
+            key,
+            CachedUniform {
+                buffer,
+                bind_group,
+                atlas_key,
+                last_bytes,
+            },
+        );
+        #[cfg(test)]
+        {
+            *alloc_counter += 1;
+        }
     }
 
     /// Makes sure the part's image layers are on the GPU as one atlas (a 2x2 grid of cells
@@ -979,24 +1068,6 @@ impl Renderer3D {
                 rects,
             },
         );
-    }
-
-    fn create_line_bind_group(&self, device: &wgpu::Device, model: Mat4) -> wgpu::BindGroup {
-        self.create_object_bind_group(
-            device,
-            model,
-            0.5,
-            0.0,
-            2.0,
-            0.0,
-            [0.3, 0.3, 0.3],
-            1.0,
-            [0.0, 0.0, 0.0],
-            0.0,
-            1.0,
-            0.0,
-            None,
-        )
     }
 
     /// Rebuild the cached GPU buffers of every visible part whose mesh, selection or look changed.
@@ -1184,12 +1255,19 @@ impl Renderer3D {
                 if !obj.textures.is_empty() {
                     self.refresh_layer_atlas(device, queue, cache_key, &obj.textures);
                 }
-                let layers = self.layer_atlases.get(&cache_key).filter(|_| !obj.textures.is_empty()).map(|atlas| {
-                    let (info, rows) = layer_uniforms(&obj.textures, &atlas.rects);
-                    (&atlas.view, info, rows)
-                });
-                let bg = self.create_object_bind_group(
-                    device,
+                let (atlas_view, atlas_key, layer_params) = match self
+                    .layer_atlases
+                    .get(&cache_key)
+                    .filter(|_| !obj.textures.is_empty())
+                {
+                    Some(atlas) => (
+                        &atlas.view,
+                        atlas.key.clone(),
+                        Some(layer_uniforms(&obj.textures, &atlas.rects)),
+                    ),
+                    None => (&self.blank_layers, Vec::new(), None),
+                };
+                let uniforms = Self::build_object_uniforms(
                     model,
                     obj.roughness,
                     obj.metallic,
@@ -1201,24 +1279,63 @@ impl Renderer3D {
                     obj.emission_strength,
                     if ghost { 0.16 } else { 1.0 },
                     glow,
-                    layers,
+                    layer_params,
+                );
+                Self::upsert_uniform(
+                    &mut self.object_uniforms,
+                    &self.object_bind_group_layout,
+                    &self.layer_sampler,
+                    device,
+                    queue,
+                    cache_key,
+                    uniforms,
+                    atlas_view,
+                    atlas_key,
+                    #[cfg(test)]
+                    &mut self.uniform_buffer_allocations,
+                    #[cfg(test)]
+                    &mut self.uniform_bind_group_rebuilds,
                 );
                 if ghost {
                     draws.ghost.push((
                         cache_key,
-                        bg,
                         (obj.transform.translation - eye).length_squared(),
                     ));
                 } else {
-                    draws.solid.push((cache_key, bg));
+                    draws.solid.push(cache_key);
                 }
             }
             if want_wire || !obj.mesh.selected_faces.is_empty() {
-                draws.wire.push((
+                let line_uniforms = Self::build_object_uniforms(
+                    model,
+                    0.5,
+                    0.0,
+                    2.0,
+                    0.0,
+                    [0.3, 0.3, 0.3],
+                    1.0,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    1.0,
+                    0.0,
+                    None,
+                );
+                Self::upsert_uniform(
+                    &mut self.line_uniforms,
+                    &self.object_bind_group_layout,
+                    &self.layer_sampler,
+                    device,
+                    queue,
                     cache_key,
-                    self.create_line_bind_group(device, model),
-                    want_wire,
-                ));
+                    line_uniforms,
+                    &self.blank_layers,
+                    Vec::new(),
+                    #[cfg(test)]
+                    &mut self.uniform_buffer_allocations,
+                    #[cfg(test)]
+                    &mut self.uniform_bind_group_rebuilds,
+                );
+                draws.wire.push((cache_key, want_wire));
             }
             let (min, max) = obj.mesh.bounds();
             for c in [
@@ -1236,7 +1353,7 @@ impl Renderer3D {
                 draws.max = draws.max.max(p);
             }
         }
-        draws.ghost.sort_by(|a, b| b.2.total_cmp(&a.2));
+        draws.ghost.sort_by(|a, b| b.1.total_cmp(&a.1));
         draws
     }
 
@@ -1244,9 +1361,12 @@ impl Renderer3D {
         if !draws.solid.is_empty() {
             rpass.set_pipeline(&self.triangle_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            for (key, bg) in &draws.solid {
-                if let Some((vb, count)) = self.mesh_cache.get(key).and_then(|m| m.tri_buffer.as_ref()) {
-                    rpass.set_bind_group(1, bg, &[]);
+            for key in &draws.solid {
+                if let (Some((vb, count)), Some(uniform)) = (
+                    self.mesh_cache.get(key).and_then(|m| m.tri_buffer.as_ref()),
+                    self.object_uniforms.get(key),
+                ) {
+                    rpass.set_bind_group(1, &uniform.bind_group, &[]);
                     rpass.set_vertex_buffer(0, vb.slice(..));
                     rpass.draw(0..*count, 0..1);
                 }
@@ -1255,9 +1375,12 @@ impl Renderer3D {
         if !draws.ghost.is_empty() {
             rpass.set_pipeline(&self.ghost_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            for (key, bg, _) in &draws.ghost {
-                if let Some((vb, count)) = self.mesh_cache.get(key).and_then(|m| m.tri_buffer.as_ref()) {
-                    rpass.set_bind_group(1, bg, &[]);
+            for (key, _) in &draws.ghost {
+                if let (Some((vb, count)), Some(uniform)) = (
+                    self.mesh_cache.get(key).and_then(|m| m.tri_buffer.as_ref()),
+                    self.object_uniforms.get(key),
+                ) {
+                    rpass.set_bind_group(1, &uniform.bind_group, &[]);
                     rpass.set_vertex_buffer(0, vb.slice(..));
                     rpass.draw(0..*count, 0..1);
                 }
@@ -1266,11 +1389,13 @@ impl Renderer3D {
         if !draws.wire.is_empty() {
             rpass.set_pipeline(&self.line_depth_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            for (key, bg, full) in &draws.wire {
-                let Some(cached) = self.mesh_cache.get(key) else {
+            for (key, full) in &draws.wire {
+                let (Some(cached), Some(uniform)) =
+                    (self.mesh_cache.get(key), self.line_uniforms.get(key))
+                else {
                     continue;
                 };
-                rpass.set_bind_group(1, bg, &[]);
+                rpass.set_bind_group(1, &uniform.bind_group, &[]);
                 if *full {
                     if let Some((vb, count)) = &cached.wire_buffer {
                         rpass.set_vertex_buffer(0, vb.slice(..));
@@ -1288,11 +1413,12 @@ impl Renderer3D {
                 rpass.set_pipeline(&self.line_xray_pipeline);
                 rpass.set_blend_constant(wgpu::Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 });
                 rpass.set_bind_group(0, &self.global_bind_group, &[]);
-                for (key, bg, _) in &draws.wire {
-                    if let Some((vb, count)) =
-                        self.mesh_cache.get(key).and_then(|c| c.outline_buffer.as_ref())
-                    {
-                        rpass.set_bind_group(1, bg, &[]);
+                for (key, _) in &draws.wire {
+                    if let (Some((vb, count)), Some(uniform)) = (
+                        self.mesh_cache.get(key).and_then(|c| c.outline_buffer.as_ref()),
+                        self.line_uniforms.get(key),
+                    ) {
+                        rpass.set_bind_group(1, &uniform.bind_group, &[]);
                         rpass.set_vertex_buffer(0, vb.slice(..));
                         rpass.draw(0..*count, 0..1);
                     }
@@ -1301,10 +1427,10 @@ impl Renderer3D {
         }
     }
 
-    /// Soft contact shadow under the scene's footprint.
-    fn shadow_bind_group(&self, device: &wgpu::Device, min: Vec3, max: Vec3) -> Option<wgpu::BindGroup> {
+    /// Update the reused uniform buffer for the soft contact shadow under the scene's footprint.
+    fn update_shadow_uniforms(&mut self, queue: &wgpu::Queue, min: Vec3, max: Vec3) -> bool {
         if !(min.x <= max.x) || !min.is_finite() || !max.is_finite() {
-            return None;
+            return false;
         }
         let center = (min + max) * 0.5;
         let half = ((max - min) * 0.5).max(Vec3::splat(0.05));
@@ -1314,8 +1440,7 @@ impl Renderer3D {
             glam::Quat::IDENTITY,
             Vec3::new(center.x, min.y - 0.002, center.z),
         );
-        Some(self.create_object_bind_group(
-            device,
+        let uniforms = Self::build_object_uniforms(
             model,
             0.5,
             0.0,
@@ -1328,7 +1453,15 @@ impl Renderer3D {
             1.0,
             0.0,
             None,
-        ))
+        );
+        let bytes = bytemuck::bytes_of(&uniforms);
+        if self.last_shadow_bytes.as_ref().is_none_or(|prev| prev.as_slice() != bytes) {
+            queue.write_buffer(&self.shadow_buffer, 0, bytes);
+            let mut saved = [0u8; std::mem::size_of::<ObjectUniforms>()];
+            saved.copy_from_slice(bytes);
+            self.last_shadow_bytes = Some(saved);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1432,6 +1565,8 @@ impl Renderer3D {
         };
         prune_cache(&mut self.mesh_cache, &active_mesh_keys);
         prune_cache(&mut self.layer_atlases, &active_atlas_keys);
+        prune_cache(&mut self.object_uniforms, &active_mesh_keys);
+        prune_cache(&mut self.line_uniforms, &active_mesh_keys);
         let scene = display.as_ref();
         let mut bounds_min = Vec3::splat(f32::MAX);
         let mut bounds_max = Vec3::splat(f32::MIN);
@@ -1439,9 +1574,9 @@ impl Renderer3D {
             bounds_min = bounds_min.min(d.min);
             bounds_max = bounds_max.max(d.max);
         }
-        let shadow = self.show_grid.then(|| self.shadow_bind_group(device, bounds_min, bounds_max)).flatten();
+        let draw_shadow = self.show_grid && self.update_shadow_uniforms(queue, bounds_min, bounds_max);
 
-        let mut overlay_line_draws: Vec<PreparedDrawCall> = Vec::new();
+        let mut overlay_line_draws: Vec<(wgpu::Buffer, u32)> = Vec::new();
         let is_edit_mode = matches!(scene.mode, InteractionMode::EditMesh(_));
         for (i, obj) in scene.objects.iter().enumerate() {
             if !obj.visible
@@ -1475,11 +1610,7 @@ impl Renderer3D {
                     contents: bytemuck::cast_slice(&v_lines),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
-                overlay_line_draws.push(PreparedDrawCall {
-                    vertex_buffer: vb,
-                    vertex_count: v_lines.len() as u32,
-                    bind_group: self.create_line_bind_group(device, Mat4::IDENTITY),
-                });
+                overlay_line_draws.push((vb, v_lines.len() as u32));
             }
         }
 
@@ -1546,11 +1677,7 @@ impl Renderer3D {
                 contents: bytemuck::cast_slice(&pin_lines),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            overlay_line_draws.push(PreparedDrawCall {
-                vertex_buffer: vb,
-                vertex_count: pin_lines.len() as u32,
-                bind_group: self.create_line_bind_group(device, Mat4::IDENTITY),
-            });
+            overlay_line_draws.push((vb, pin_lines.len() as u32));
         }
         let _ = gizmo;
 
@@ -1563,11 +1690,7 @@ impl Renderer3D {
                     contents: bytemuck::cast_slice(&ring_lines),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
-                overlay_line_draws.push(PreparedDrawCall {
-                    vertex_buffer: vb,
-                    vertex_count: ring_lines.len() as u32,
-                    bind_group: self.create_line_bind_group(device, Mat4::IDENTITY),
-                });
+                overlay_line_draws.push((vb, ring_lines.len() as u32));
             }
         }
 
@@ -1622,10 +1745,10 @@ impl Renderer3D {
         }
 
         // 2. Contact shadow, grid and hover preview.
-        if let Some(bg) = &shadow {
+        if draw_shadow {
             rpass.set_pipeline(&self.shadow_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            rpass.set_bind_group(1, bg, &[]);
+            rpass.set_bind_group(1, &self.shadow_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.shadow_vertex_buffer.slice(..));
             rpass.draw(0..6, 0..1);
         }
@@ -1650,10 +1773,10 @@ impl Renderer3D {
         if !overlay_line_draws.is_empty() {
             rpass.set_pipeline(&self.line_overlay_pipeline);
             rpass.set_bind_group(0, &self.global_bind_group, &[]);
-            for call in &overlay_line_draws {
-                rpass.set_bind_group(1, &call.bind_group, &[]);
-                rpass.set_vertex_buffer(0, call.vertex_buffer.slice(..));
-                rpass.draw(0..call.vertex_count, 0..1);
+            rpass.set_bind_group(1, &self.identity_line_bind_group, &[]);
+            for (vb, count) in &overlay_line_draws {
+                rpass.set_vertex_buffer(0, vb.slice(..));
+                rpass.draw(0..*count, 0..1);
             }
         }
     }
@@ -2365,5 +2488,158 @@ mod tests {
             submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
         }
         assert!(painter.texture(&id).is_none(), "it is released in the end");
+    }
+
+    #[test]
+    fn cached_uniforms_reuse_buffers_and_update_rendered_pixels() {
+        let Ok((device, queue)) = headless_device() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer3D::new(&device, format, 64, 64);
+        renderer.show_grid = false;
+        renderer.show_wireframe_overlay = true;
+        let tex = create_offscreen_color_texture(&device, format, 64, 64);
+        let gizmo = GizmoState::default();
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 3.0;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Box", crate::mesh::Mesh::cube(1.0), [0.2, 0.2, 0.9]);
+
+        let img1 = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        let allocs_after_first = renderer.uniform_buffer_allocations;
+        let rebuilds_after_first = renderer.uniform_bind_group_rebuilds;
+        assert_eq!(allocs_after_first, 2, "one object uniform buffer and one line uniform buffer");
+        assert_eq!(rebuilds_after_first, 0);
+
+        // Steady second frame allocates nothing and rebuilds no bind groups.
+        let _img2 = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert_eq!(renderer.uniform_buffer_allocations, allocs_after_first);
+        assert_eq!(renderer.uniform_bind_group_rebuilds, rebuilds_after_first);
+
+        // Changing transform and emission updates the cached buffer in place and changes pixels.
+        scene.objects[0].emission_color = [1.0, 0.0, 0.0];
+        scene.objects[0].emission_strength = 2.0;
+        scene.objects[0].transform.translation = Vec3::new(0.25, 0.0, 0.0);
+        let img3 = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert_eq!(renderer.uniform_buffer_allocations, allocs_after_first);
+        assert_eq!(renderer.uniform_bind_group_rebuilds, rebuilds_after_first);
+
+        let before_px = img1.get_pixel(32, 32).0;
+        let after_px = img3.get_pixel(32, 32).0;
+        assert!(
+            after_px[0] > before_px[0].saturating_add(80),
+            "expected emission update to brighten red channel, before={before_px:?}, after={after_px:?}"
+        );
+    }
+
+    #[test]
+    fn cached_uniforms_rebuild_bind_group_on_layer_atlas_and_prune_deleted_parts() {
+        let Ok((device, queue)) = headless_device() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer3D::new(&device, format, 64, 64);
+        renderer.show_grid = false;
+        renderer.show_wireframe_overlay = true;
+        let tex = create_offscreen_color_texture(&device, format, 64, 64);
+        let gizmo = GizmoState::default();
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 2.5;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("Panel", crate::mesh::Mesh::cube(1.0), [0.1, 0.1, 0.1]);
+        let id = scene.objects[0].id;
+
+        let base_img = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        let allocs_before = renderer.uniform_buffer_allocations;
+        let rebuilds_before = renderer.uniform_bind_group_rebuilds;
+
+        // Attaching a texture layer rebuilds only the bind group (no new uniform buffer).
+        let green = crate::texture::TextureImage::new(2, 2, [0, 255, 0, 255].repeat(4)).unwrap();
+        scene.objects[0].textures.push(crate::texture::TextureLayer {
+            name: "GreenPatch".into(),
+            image: std::sync::Arc::new(green),
+            origin: Vec3::new(-0.5, 0.5, 0.5),
+            u_axis: Vec3::new(1.0, 0.0, 0.0),
+            v_axis: Vec3::new(0.0, -1.0, 0.0),
+            depth: 0.05,
+            opacity: 1.0,
+        });
+        let layered_img = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert_eq!(renderer.uniform_buffer_allocations, allocs_before);
+        assert_eq!(renderer.uniform_bind_group_rebuilds, rebuilds_before + 1);
+        assert!(
+            layered_img.get_pixel(32, 32)[1] > base_img.get_pixel(32, 32)[1].saturating_add(80),
+            "expected green texture layer to render on the front face"
+        );
+
+        // Deleting the object prunes all four per-object caches.
+        scene.objects.clear();
+        let _empty = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert!(!renderer.mesh_cache.contains_key(&(id, 0)));
+        assert!(!renderer.layer_atlases.contains_key(&(id, 0)));
+        assert!(!renderer.object_uniforms.contains_key(&(id, 0)));
+        assert!(!renderer.line_uniforms.contains_key(&(id, 0)));
+    }
+
+    #[test]
+    fn cached_uniforms_isolate_split_comparison_variants_and_prune_on_exit() {
+        let Ok((device, queue)) = headless_device() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = Renderer3D::new(&device, format, 64, 64);
+        renderer.show_grid = false;
+        renderer.compare_split = Some(0.5);
+        let tex = create_offscreen_color_texture(&device, format, 64, 64);
+        let gizmo = GizmoState::default();
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 3.0;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        let idx = scene.add_mesh_object("Wall", crate::mesh::Mesh::cube(1.0), [0.8, 0.8, 0.8]);
+        let id = scene.objects[idx].id;
+
+        let rid = scene.begin_revision("Tweak".into(), std::iter::empty()).unwrap();
+        scene.objects[idx].emission_color = [0.0, 0.9, 0.9];
+        scene.objects[idx].emission_strength = 1.5;
+        scene.finish_revision(rid, "Glow".into(), Vec::new()).unwrap();
+
+        scene.preview_revision = Some((rid, false));
+        let _split_img = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert!(renderer.object_uniforms.contains_key(&(id, 0)));
+        assert!(renderer.object_uniforms.contains_key(&(id, 1)));
+
+        scene.preview_revision = None;
+        let _after_img = renderer
+            .render_into_texture_rgba(&device, &queue, &tex, &cam, &scene, &gizmo, None)
+            .unwrap();
+        assert!(renderer.object_uniforms.contains_key(&(id, 0)));
+        assert!(!renderer.object_uniforms.contains_key(&(id, 1)));
     }
 }
