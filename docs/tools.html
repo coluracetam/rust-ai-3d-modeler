@@ -1081,9 +1081,11 @@
 <tbody>
 <tr><td><code>path</code> <b>needed</b></td><td>text</td><td>Destination file path ending in .obj, .stl, or .glb.</td></tr>
 <tr><td><code>all</code></td><td>true or false</td><td>Export every visible part (the default when no parts are chosen).</td></tr>
+<tr><td><code>bake_pbr</code></td><td>true or false</td><td>Also bake tangent-space normal (normalTexture) and ORM (occlusionTexture + metallicRoughnessTexture) maps alongside albedo, merging differing roughness/metallic into one material. Enables bake_texture automatically.</td></tr>
 <tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake paint, procedural patterns, text and image layers into one texture embedded in the .glb. This keeps detail at low triangle budgets. Parts are simplified towards max_triangles, hidden faces are dropped (between parts only with merge) and the result uses UVs and a base colour texture. Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre.</td></tr>
 <tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Add collision nodes that Godot's importer turns into a StaticBody3D: one box, one convex hull, a box per part, or the exact triangles (static geometry only). Default none.</td></tr>
 <tr><td><code>group</code></td><td>text</td><td>Export only the parts named 'Group/…'.</td></tr>
+<tr><td><code>lods</code></td><td>whole number</td><td>Number of additional simplified LOD levels to export (0..=3: LOD1 50%, LOD2 25%, LOD3 12.5%).</td></tr>
 <tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget for the whole model. Dense parts are simplified to fit (the scene itself is not changed). The response reports triangles and source_triangles.</td></tr>
 <tr><td><code>merge</code></td><td>true or false</td><td>Join parts that share a material into one mesh (far fewer draw calls in a game). Default false: every part stays its own node.</td></tr>
 <tr><td><code>names</code></td><td>list of texts</td><td>Export only these parts, by name.</td></tr>
@@ -1146,9 +1148,11 @@
 <tr><td><code>directory</code> <b>needed</b></td><td>text</td><td>Folder to export into (created if missing).</td></tr>
 <tr><td><code>asset</code></td><td>text</td><td>Export only this asset: 'Section/Subsection/Name', or a unique name.</td></tr>
 <tr><td><code>assets</code></td><td>list of texts</td><td>Exact asset references to export in one request. Use instead of asset, section or subsection.</td></tr>
+<tr><td><code>bake_pbr</code></td><td>true or false</td><td>Also bake tangent-space normal and ORM (occlusion/roughness/metallic) maps alongside albedo, merging differing roughness/metallic into one material.</td></tr>
 <tr><td><code>bake_texture</code></td><td>true or false</td><td>Bake each asset's paint, procedural patterns, text and image layers into one texture embedded in its .glb. This keeps detail at low triangle budgets. Hidden faces are dropped.</td></tr>
 <tr><td><code>collection</code></td><td>text</td><td>Export only the assets in this collection, or in a folder of it, into the collection's own folders: castle_game/props/torch.glb.</td></tr>
 <tr><td><code>collision</code></td><td><code>none</code>, <code>box</code>, <code>convex</code>, <code>part_boxes</code>, <code>mesh</code></td><td>Godot only: collision nodes the importer turns into a StaticBody3D. Default none.</td></tr>
+<tr><td><code>lods</code></td><td>whole number</td><td>Number of additional simplified LOD levels to export per asset (0..=3).</td></tr>
 <tr><td><code>max_triangles</code></td><td>whole number</td><td>Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed.</td></tr>
 <tr><td><code>merge</code></td><td>true or false</td><td>Join parts that share a material (default true for godot, false for blender).</td></tr>
 <tr><td><code>scale</code></td><td>number</td><td>Uniform scale (default 1).</td></tr>

@@ -32,6 +32,7 @@ pub struct BakedPart {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
 }
 
@@ -40,8 +41,14 @@ pub struct Bake {
     pub parts: Vec<BakedPart>,
     /// Optional simplified collision geometry, before hidden faces are removed.
     pub collision_parts: Vec<BakedPart>,
-    /// The atlas as an sRGB-encoded RGB PNG.
+    /// Additional LOD levels (`1..=lods`), each aligned with input objects.
+    pub lod_parts: Vec<Vec<BakedPart>>,
+    /// The albedo atlas as an sRGB-encoded RGB PNG.
     pub png: Vec<u8>,
+    /// Optional tangent-space normal atlas (linear RGB PNG, baked when `bake_pbr` is true).
+    pub normal_png: Option<Vec<u8>>,
+    /// Optional ORM atlas (R = occlusion, G = roughness, B = metallic; linear RGB PNG).
+    pub orm_png: Option<Vec<u8>>,
     pub size: u32,
     /// Atlas texels per unit length on the most finely painted surfaces.
     pub texels_per_unit: f32,
@@ -138,6 +145,12 @@ struct Source {
     layers: Vec<TextureLayer>,
     /// Only parts with a pattern or image layers need local shading normals.
     surface_triangles: Vec<SurfaceTriangle>,
+    /// Material properties and source normals used when baking PBR maps.
+    roughness: f32,
+    metallic: f32,
+    has_pattern: bool,
+    diag: f32,
+    source_normals: Vec<[Vec3; 3]>,
 }
 
 struct SurfaceTriangle {
@@ -177,9 +190,11 @@ impl Source {
             .collect();
         let mut tris = Vec::new();
         let mut surface_triangles = Vec::new();
+        let mut source_normals = Vec::new();
         let pattern = pattern::Pattern::of(obj);
-        let textured = obj.pattern != ProceduralPattern::None || !obj.textures.is_empty();
-        let smooth = if textured { obj.smoothing() } else { None };
+        let has_pattern = obj.pattern != ProceduralPattern::None;
+        let textured = has_pattern || !obj.textures.is_empty();
+        let smooth = obj.smoothing();
         let corner_normals = smooth.map(|angle| mesh.corner_normals(angle));
         let mut next_slot = 0;
         for (fi, face) in mesh.faces.iter().enumerate() {
@@ -188,7 +203,7 @@ impl Source {
             if face.len() < 3 || face.iter().any(|&v| v >= positions.len()) {
                 continue;
             }
-            let face_normal = if textured { mesh.face_normal(fi) } else { Vec3::ZERO };
+            let face_normal = mesh.face_normal(fi);
             for corners in mesh.face_triangles(face) {
                 let tri = corners.map(|c| face[c] as u32);
                 let [a, b, c] = tri.map(|v| positions[v as usize]);
@@ -196,9 +211,10 @@ impl Source {
                 let area = normal.length_squared();
                 if area > 0.0 && area.is_finite() {
                     tris.push(tri);
+                    let normals = corners
+                        .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
+                    source_normals.push(normals);
                     if textured {
-                        let normals = corners
-                            .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
                         let points = tri.map(|v| mesh.positions[v as usize]);
                         let density = obj.textures.iter().map(|layer| {
                             layer_density(layer, scale, points, normals)
@@ -208,7 +224,26 @@ impl Source {
                 }
             }
         }
-        Self { positions, colors, tris, scale, pattern, layers: obj.textures.clone(), surface_triangles }
+        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for &p in &positions {
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let diag = if min.is_finite() && max.is_finite() { (max - min).length().max(1e-4) } else { 1.0 };
+        Self {
+            positions,
+            colors,
+            tris,
+            scale,
+            pattern,
+            layers: obj.textures.clone(),
+            surface_triangles,
+            roughness: obj.roughness.clamp(0.0, 1.0),
+            metallic: obj.metallic.clamp(0.0, 1.0),
+            has_pattern,
+            diag,
+            source_normals,
+        }
     }
 }
 
@@ -244,12 +279,16 @@ fn layer_density(layer: &TextureLayer, scale: Vec3, points: [Vec3; 3], normals: 
 }
 
 /// Identical parts (same geometry, colours and size) are baked once.
-fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
+fn source_key(obj: &SceneObject, bake_pbr: bool) -> (u64, usize, usize) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |w: u64| {
         h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
         h ^= h >> 29;
     };
+    if bake_pbr {
+        mix(((obj.roughness.clamp(0.0, 1.0) * 1000.0).round() as u64) << 16
+            | (obj.metallic.clamp(0.0, 1.0) * 1000.0).round() as u64);
+    }
     let mesh = &obj.mesh;
     for p in mesh.positions.iter() {
         mix(p.x.to_bits() as u64 | (p.y.to_bits() as u64) << 32);
@@ -334,6 +373,47 @@ impl Source {
             density = surface.density;
         }
         (color, size, density)
+    }
+
+    /// World/sized-space bumped normal and raytraced ambient occlusion at `p`.
+    fn pbr_at(&self, index: &Bvh, p: Vec3, low_normal: Vec3) -> (Vec3, f32) {
+        let fallback = low_normal.normalize_or_zero();
+        let Some((ti, bary)) = index.closest(&self.positions, p, low_normal) else {
+            return (fallback, 1.0);
+        };
+        let tri = self.tris[ti];
+        let [a, b, c] = tri.map(|v| self.positions[v as usize]);
+        let [la, lb, lc] = [a, b, c].map(|v| v / self.scale);
+        let local_point = la * bary[0] + lb * bary[1] + lc * bary[2];
+        let [na, nb, nc] = self.source_normals.get(ti).copied().unwrap_or([fallback; 3]);
+        let local_n = if na == nb && nb == nc {
+            na.normalize_or_zero()
+        } else {
+            (na * bary[0] + nb * bary[1] + nc * bary[2]).normalize_or_zero()
+        };
+        let bumped_local = if self.has_pattern {
+            self.pattern.bump_normal(local_point, local_n)
+        } else {
+            local_n
+        };
+        // Transform local normal into sized space (inverse scale).
+        let sized_n = (bumped_local / self.scale).try_normalize().unwrap_or(fallback);
+        // 8 deterministic hemisphere rays around `sized_n` for ambient occlusion.
+        let t1 = sized_n.any_orthonormal_vector();
+        let t2 = sized_n.cross(t1).normalize_or_zero();
+        let origin = p + sized_n * (self.diag * 0.004);
+        let mut hits = 0u32;
+        for i in 0..8 {
+            let angle = (i as f32) * (std::f32::consts::TAU / 8.0) + 0.37;
+            let elev = if i % 2 == 0 { 0.45 } else { 0.80 };
+            let r = (1.0f32 - elev * elev).sqrt();
+            let dir = (t1 * (angle.cos() * r) + t2 * (angle.sin() * r) + sized_n * elev).normalize_or_zero();
+            if index.blocked(&self.positions, origin, dir) {
+                hits += 1;
+            }
+        }
+        let ao = (1.0 - (hits as f32 / 8.0) * 0.75).clamp(0.25, 1.0);
+        (sized_n, ao)
     }
 }
 
@@ -981,6 +1061,9 @@ struct Chart {
     /// Corner positions on the chart's plane, in world units from its lower-left corner.
     corners: Vec<[Vec2; 3]>,
     extent: Vec2,
+    /// Unit vectors in sized space along chart U and V axes (used for tangent-space normal maps).
+    u_dir: Vec3,
+    v_dir: Vec3,
 }
 
 fn triangle_normal(low: &LowMesh, tri: u32) -> Vec3 {
@@ -1197,7 +1280,9 @@ fn flatten(low: &LowMesh, tris: Vec<u32>, normal: Vec3, seen: &Seen) -> Chart {
     }
     let side = axis.perp();
     let corners = flat.iter().map(|tri| tri.map(|c| Vec2::new(c.dot(axis), c.dot(side)) - min)).collect();
-    Chart { tris, corners, extent: (max - min).max(Vec2::ZERO) }
+    let u_dir = (tangent * axis.x + bitangent * axis.y).normalize_or_zero();
+    let v_dir = (tangent * side.x + bitangent * side.y).normalize_or_zero();
+    Chart { tris, corners, extent: (max - min).max(Vec2::ZERO), u_dir, v_dir }
 }
 
 /// A chart's texels: colour and how far the texel centre is from the chart (0 inside it,
@@ -1206,6 +1291,8 @@ struct Tile {
     width: u32,
     height: u32,
     colors: Vec<[f32; 3]>,
+    normals: Vec<[u8; 3]>,
+    orm: Vec<[u8; 3]>,
     distance: Vec<f32>,
     /// Size of the source triangles found under the texels inside the chart.
     source_sizes: Vec<f32>,
@@ -1220,6 +1307,7 @@ fn tile_size(extent: Vec2, density: f32, margin: u32) -> (u32, u32) {
 /// Colours a chart at `density` texels per unit. Texels up to one texel outside the chart
 /// take the colour of its nearest edge so filtering at the border reads real surface.
 /// `samples` squared points are averaged per texel.
+#[allow(clippy::too_many_arguments)]
 fn sample_chart(
     low: &LowMesh,
     chart: &Chart,
@@ -1228,6 +1316,7 @@ fn sample_chart(
     density: f32,
     pass: Pass,
     samples: u32,
+    bake_pbr: bool,
 ) -> Tile {
     let margin = if pass == Pass::Probe { 0 } else { MARGIN };
     let (width, height) = tile_size(chart.extent, density, margin);
@@ -1253,9 +1342,18 @@ fn sample_chart(
             }
         }
     }
+    let want_pbr = bake_pbr && pass == Pass::Colour;
     let mut colors = vec![[0.0; 3]; texels];
+    let mut normals = if want_pbr { vec![[128u8, 128, 255]; texels] } else { Vec::new() };
+    let mut orm = if want_pbr {
+        vec![[255u8, (source.roughness * 255.0).round() as u8, (source.metallic * 255.0).round() as u8]; texels]
+    } else {
+        Vec::new()
+    };
     let mut source_sizes = Vec::new();
     let mut texture_density = 0.0_f32;
+    let r_u8 = (source.roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let m_u8 = (source.metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
     for texel in 0..texels {
         let i = owner[texel];
         if i == u32::MAX {
@@ -1268,24 +1366,48 @@ fn sample_chart(
         let (x, y) = ((texel as u32 % width) as f32, (texel as u32 / width) as f32);
         let samples = if distance[texel] > 0.0 { 1 } else { samples.max(1) };
         let mut sum = [0.0; 3];
+        let mut n_sum = Vec3::ZERO;
+        let mut ao_sum = 0.0f32;
         for sy in 0..samples {
             for sx in 0..samples {
                 let offset = |s: u32| (s as f32 + 0.5) / samples as f32;
                 let bary = closest_bary(Vec3::new(x + offset(sx), y + offset(sy), 0.0), a, b, c);
+                let sample_pos = pa * bary[0] + pb * bary[1] + pc * bary[2];
                 let (color, source_size, density_at_point) =
-                    source.color_at(index, pa * bary[0] + pb * bary[1] + pc * bary[2], normal, pass);
+                    source.color_at(index, sample_pos, normal, pass);
                 texture_density = texture_density.max(density_at_point);
                 for k in 0..3 {
                     sum[k] += color[k];
+                }
+                if want_pbr {
+                    let (hn, ao) = source.pbr_at(index, sample_pos, normal);
+                    n_sum += hn;
+                    ao_sum += ao;
                 }
                 if samples == 1 && distance[texel] == 0.0 {
                     source_sizes.push(source_size);
                 }
             }
         }
-        colors[texel] = sum.map(|v| v / (samples * samples) as f32);
+        let inv = 1.0 / (samples * samples) as f32;
+        colors[texel] = sum.map(|v| v * inv);
+        if want_pbr {
+            let low_n = normal.normalize_or_zero();
+            let t_axis = (chart.u_dir - low_n * chart.u_dir.dot(low_n)).normalize_or_zero();
+            let b_axis = (low_n.cross(t_axis)).normalize_or_zero();
+            let sign = if b_axis.dot(chart.v_dir) < 0.0 { -1.0 } else { 1.0 };
+            let high_n = n_sum.try_normalize().unwrap_or(low_n);
+            let ts = Vec3::new(high_n.dot(t_axis), high_n.dot(b_axis) * sign, high_n.dot(low_n).max(0.05))
+                .normalize_or_zero();
+            normals[texel] = [
+                ((ts.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((ts.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((ts.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            orm[texel] = [((ao_sum * inv).clamp(0.0, 1.0) * 255.0).round() as u8, r_u8, m_u8];
+        }
     }
-    Tile { width, height, colors, distance, source_sizes, texture_density }
+    Tile { width, height, colors, normals, orm, distance, source_sizes, texture_density }
 }
 
 /// How much atlas a chart needs.
@@ -1386,9 +1508,21 @@ struct Unwrapped {
 pub fn bake(
     objects: &[&SceneObject],
     max_triangles: Option<usize>,
+    size: u32,
+    merged: bool,
+    keep_collision: bool,
+) -> Result<Bake, String> {
+    bake_with_options(objects, max_triangles, size, merged, keep_collision, false, 0)
+}
+
+pub fn bake_with_options(
+    objects: &[&SceneObject],
+    max_triangles: Option<usize>,
     mut size: u32,
     merged: bool,
     keep_collision: bool,
+    bake_pbr: bool,
+    lods: u32,
 ) -> Result<Bake, String> {
     if !(MIN_SIZE..=MAX_SIZE).contains(&size) {
         return Err(format!("The texture size must be between {MIN_SIZE} and {MAX_SIZE} pixels"));
@@ -1402,7 +1536,7 @@ pub fn bake(
             min = min.min(p);
             max = max.max(p);
         }
-        (source_key(obj), min, max)
+        (source_key(obj, bake_pbr), min, max)
     });
     let mut unique_of: HashMap<(u64, usize, usize), usize> = HashMap::new();
     let mut representatives: Vec<Vec<usize>> = Vec::new();
@@ -1555,8 +1689,15 @@ pub fn bake(
         // Small charts are still looked at closely enough to see whether they are painted.
         let span = chart.extent.max_element().max(1e-9);
         let density = probe.max(8.0 / span).min(probe * 64.0).min(size as f32 / span);
-        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, Pass::Probe, 1);
-        let detail = if tile.texture_density > 0.0 { Detail::Painted } else { chart_detail(&tile) };
+        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, Pass::Probe, 1, false);
+        let force_detail = bake_pbr
+            && (uniques[u].source.has_pattern || uniques[u].source.tris.len() > part.low.tris.len());
+        let detail = if tile.texture_density > 0.0 {
+            Detail::Painted
+        } else {
+            let d = chart_detail(&tile);
+            if force_detail && matches!(d, Detail::Flat(_)) { Detail::Smooth } else { d }
+        };
         let sizes = &mut tile.source_sizes;
         let wanted = if sizes.is_empty() {
             density
@@ -1571,10 +1712,20 @@ pub fn bake(
         (detail, if detail == Detail::Smooth { wanted * 0.5 } else { wanted })
     });
 
-    // Swatches for the flat colours, then the densest layout of the other charts that fits.
-    let mut swatches: Vec<[u8; 3]> = details
+    // Swatches for the flat colours (and ORM when baking PBR maps), then the densest layout.
+    let mut swatches: Vec<([u8; 3], [u8; 3])> = details
         .iter()
-        .filter_map(|(d, _)| if let Detail::Flat(color) = d { Some(*color) } else { None })
+        .zip(&jobs)
+        .filter_map(|((d, _), &(u, _))| {
+            let Detail::Flat(color) = d else { return None };
+            let orm = if bake_pbr {
+                let s = &uniques[u].source;
+                [255u8, (s.roughness * 255.0).round() as u8, (s.metallic * 255.0).round() as u8]
+            } else {
+                [255, 128, 0]
+            };
+            Some((*color, orm))
+        })
         .collect();
     swatches.sort_unstable();
     swatches.dedup();
@@ -1636,12 +1787,22 @@ pub fn bake(
     let side = size as usize;
     let mut pixels = vec![[0u8; 3]; side * side];
     let mut filled = vec![false; side * side];
-    for (swatch, &(x, y)) in swatches.iter().zip(&places) {
+    let mut normal_pixels = if bake_pbr { vec![[128u8, 128, 255]; side * side] } else { Vec::new() };
+    let mut normal_filled = if bake_pbr { vec![false; side * side] } else { Vec::new() };
+    let mut orm_pixels = if bake_pbr { vec![[255u8, 128, 0]; side * side] } else { Vec::new() };
+    let mut orm_filled = if bake_pbr { vec![false; side * side] } else { Vec::new() };
+    for (&(swatch, orm), &(x, y)) in swatches.iter().zip(&places) {
         for row in y..y + SWATCH {
             for column in x..x + SWATCH {
                 let texel = row as usize * side + column as usize;
-                pixels[texel] = *swatch;
+                pixels[texel] = swatch;
                 filled[texel] = true;
+                if bake_pbr {
+                    normal_pixels[texel] = [128, 128, 255];
+                    normal_filled[texel] = true;
+                    orm_pixels[texel] = orm;
+                    orm_filled[texel] = true;
+                }
             }
         }
     }
@@ -1654,7 +1815,13 @@ pub fn bake(
     for (job, (detail, wanted)) in jobs.iter().zip(&details) {
         match detail {
             Detail::Flat(color) => {
-                let (x, y) = places[swatches.binary_search(color).expect("swatch exists")];
+                let orm = if bake_pbr {
+                    let s = &uniques[job.0].source;
+                    [255u8, (s.roughness * 255.0).round() as u8, (s.metallic * 255.0).round() as u8]
+                } else {
+                    [255, 128, 0]
+                };
+                let (x, y) = places[swatches.binary_search(&(*color, orm)).expect("swatch exists")];
                 let centre = Vec2::new(x as f32, y as f32) + SWATCH as f32 * 0.5;
                 chart_places[job.0][job.1] = (centre, 0.0);
             }
@@ -1673,7 +1840,7 @@ pub fn bake(
     let samples = if share < 0.99 { 2 } else { 1 };
     let tiles = parallel_map(&to_sample, |_, &(u, c, chart_density, _)| {
         let part = &unwrapped[u];
-        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, Pass::Colour, samples)
+        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, Pass::Colour, samples, bake_pbr)
     });
     for (tile, &(_, _, _, (x, y))) in tiles.iter().zip(&to_sample) {
         for row in 0..tile.height {
@@ -1683,30 +1850,59 @@ pub fn bake(
                     let texel = (y + row) as usize * side + (x + column) as usize;
                     pixels[texel] = srgb8(tile.colors[from]);
                     filled[texel] = true;
+                    if bake_pbr {
+                        normal_pixels[texel] = tile.normals[from];
+                        normal_filled[texel] = true;
+                        orm_pixels[texel] = tile.orm[from];
+                        orm_filled[texel] = true;
+                    }
                 }
             }
         }
     }
     drop(tiles);
-    dilate(&mut pixels, &mut filled, side);
-
-    let mut png = Vec::new();
-    {
+    dilate(&mut pixels, &mut filled, side, [255; 3]);
+    let encode_rgb = |buf: &[[u8; 3]]| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
         use image::ImageEncoder;
         let encoder = image::codecs::png::PngEncoder::new_with_quality(
-            &mut png,
+            &mut out,
             image::codecs::png::CompressionType::Fast,
             image::codecs::png::FilterType::Adaptive,
         );
         encoder
-            .write_image(bytemuck::cast_slice(&pixels), size, size, image::ExtendedColorType::Rgb8)
+            .write_image(bytemuck::cast_slice(buf), size, size, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("Could not encode the texture: {e}"))?;
-    }
+        Ok(out)
+    };
+    let png = encode_rgb(&pixels)?;
+    let normal_png = if bake_pbr {
+        dilate(&mut normal_pixels, &mut normal_filled, side, [128, 128, 255]);
+        Some(encode_rgb(&normal_pixels)?)
+    } else {
+        None
+    };
+    let orm_png = if bake_pbr {
+        dilate(&mut orm_pixels, &mut orm_filled, side, [255, 128, 0]);
+        Some(encode_rgb(&orm_pixels)?)
+    } else {
+        None
+    };
 
     // Vertices: one per (position, chart, shading normal).
     let built: Vec<BakedPart> = parallel_map(&unwrapped, |u, part| {
-        build_part(part, &chart_places[u], uniques[u].source.scale, uniques[u].smoothing, size as f32)
+        build_part(part, &chart_places[u], uniques[u].source.scale, uniques[u].smoothing, size as f32, bake_pbr)
     });
+    let mut lod_parts = Vec::new();
+    for level in 1..=lods.min(3) {
+        let factor = 0.5_f32.powi(level as i32);
+        let level_built: Vec<BakedPart> = parallel_map(&built, |_, part| {
+            let tris = part.indices.len() / 3;
+            let target = ((tris as f32) * factor).round().max(4.0) as usize;
+            if target < tris { simplify_baked_part(part, target) } else { part.clone() }
+        });
+        lod_parts.push(object_unique.iter().map(|&u| level_built[u].clone()).collect());
+    }
     let collision_parts = if keep_collision {
         object_unique.iter().map(|&u| {
             let low = &unwrapped[u].low;
@@ -1723,7 +1919,10 @@ pub fn bake(
     Ok(Bake {
         collision_parts,
         parts: object_unique.iter().map(|&u| built[u].clone()).collect(),
+        lod_parts,
         png,
+        normal_png,
+        orm_png,
         size,
         texels_per_unit: density,
         painted,
@@ -1732,10 +1931,10 @@ pub fn bake(
 }
 
 /// Spreads colours into every empty texel from its nearest filled one.
-fn dilate(pixels: &mut [[u8; 3]], filled: &mut [bool], side: usize) {
+fn dilate(pixels: &mut [[u8; 3]], filled: &mut [bool], side: usize, fallback: [u8; 3]) {
     let mut frontier: Vec<u32> = (0..filled.len() as u32).filter(|&i| filled[i as usize]).collect();
     if frontier.is_empty() {
-        pixels.fill([255; 3]);
+        pixels.fill(fallback);
         return;
     }
     while !frontier.is_empty() {
@@ -1766,6 +1965,7 @@ fn build_part(
     scale: Vec3,
     smoothing: Option<f32>,
     size: f32,
+    emit_tangents: bool,
 ) -> BakedPart {
     let low = &part.low;
     let normals: Vec<Vec3> = (0..low.tris.len() as u32).map(|t| triangle_normal(low, t)).collect();
@@ -1810,10 +2010,187 @@ fn build_part(
                     out.positions.push((low.positions[v as usize] / scale).to_array());
                     out.normals.push(normal.to_array());
                     out.uvs.push(((origin + chart.corners[i][k] * density) / size).to_array());
+                    if emit_tangents {
+                        let u_local = (chart.u_dir / scale).try_normalize().unwrap_or(normal.any_orthonormal_vector());
+                        let v_local = (chart.v_dir / scale).try_normalize().unwrap_or(normal.cross(u_local));
+                        let t = (u_local - normal * u_local.dot(normal))
+                            .try_normalize()
+                            .unwrap_or_else(|| normal.any_orthonormal_vector());
+                        let w = if normal.cross(t).dot(v_local) < 0.0 { -1.0 } else { 1.0 };
+                        out.tangents.push([t.x, t.y, t.z, w]);
+                    }
                     out.positions.len() as u32 - 1
                 });
                 out.indices.push(index);
             }
+        }
+    }
+    out
+}
+
+/// Simplifies a baked part while keeping UV seams and chart boundaries pinned so UVs never tear.
+pub fn simplify_baked_part(part: &BakedPart, target_tris: usize) -> BakedPart {
+    let mut tris: Vec<[u32; 3]> = part
+        .indices
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect();
+    let mut alive_tris = tris.len();
+    if alive_tris <= target_tris || part.positions.is_empty() {
+        return part.clone();
+    }
+
+    let nverts = part.positions.len();
+    let mut pos: Vec<Vec3> = part.positions.iter().map(|&p| Vec3::from(p)).collect();
+    let mut norm: Vec<Vec3> = part.normals.iter().map(|&n| Vec3::from(n)).collect();
+    let mut uv: Vec<Vec2> = part.uvs.iter().map(|&u| Vec2::from(u)).collect();
+    let mut tan: Vec<[f32; 4]> = part.tangents.clone();
+
+    // Pin boundary edges and vertices sharing a quantized position (UV seams / sharp creases).
+    let mut pinned = vec![false; nverts];
+    let mut pos_buckets: HashMap<[i64; 3], usize> = HashMap::new();
+    for (vi, p) in pos.iter().enumerate() {
+        let key = [(p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64];
+        if let Some(&prev) = pos_buckets.get(&key) {
+            pinned[prev] = true;
+            pinned[vi] = true;
+        } else {
+            pos_buckets.insert(key, vi);
+        }
+    }
+    let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::new();
+    for t in &tris {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    for (&(a, b), &count) in &edge_counts {
+        if count == 1 {
+            pinned[a as usize] = true;
+            pinned[b as usize] = true;
+        }
+    }
+
+    let mut alive = vec![true; tris.len()];
+    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); nverts];
+    for (ti, t) in tris.iter().enumerate() {
+        for &v in t {
+            incident[v as usize].push(ti);
+        }
+    }
+
+    let mut edges: Vec<(f32, u32, u32)> = edge_counts
+        .keys()
+        .filter(|&&(a, b)| !pinned[a as usize] || !pinned[b as usize])
+        .map(|&(a, b)| (pos[a as usize].distance_squared(pos[b as usize]), a, b))
+        .collect();
+    edges.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let mut parent: Vec<u32> = (0..nverts as u32).collect();
+    let find = |parent: &mut [u32], mut v: u32| -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    };
+
+    for (_, raw_a, raw_b) in edges {
+        if alive_tris <= target_tris {
+            break;
+        }
+        let mut a = find(&mut parent, raw_a);
+        let mut b = find(&mut parent, raw_b);
+        if a == b || (pinned[a as usize] && pinned[b as usize]) {
+            continue;
+        }
+        // Always collapse unpinned `b` into `a` (preferring pinned vertex as `a`).
+        if pinned[b as usize] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let new_p = if pinned[a as usize] { pos[a as usize] } else { (pos[a as usize] + pos[b as usize]) * 0.5 };
+        let new_uv = if pinned[a as usize] { uv[a as usize] } else { (uv[a as usize] + uv[b as usize]) * 0.5 };
+
+        // Reject collapses that would flip any surviving adjacent triangle.
+        let mut ok = true;
+        let check = |ti: usize| -> bool {
+            if !alive[ti] {
+                return true;
+            }
+            let t = tris[ti];
+            if t.contains(&a) && t.contains(&b) {
+                return true;
+            }
+            let old = t.map(|v| pos[v as usize]);
+            let old_n = (old[1] - old[0]).cross(old[2] - old[0]);
+            if old_n.length_squared() < 1e-12 {
+                return true;
+            }
+            let new = t.map(|v| if v == a || v == b { new_p } else { pos[v as usize] });
+            let new_n = (new[1] - new[0]).cross(new[2] - new[0]);
+            old_n.dot(new_n) > 0.1 * old_n.length() * new_n.length()
+        };
+        for &ti in incident[a as usize].iter().chain(&incident[b as usize]) {
+            if !check(ti) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        pos[a as usize] = new_p;
+        uv[a as usize] = new_uv;
+        if !pinned[a as usize] {
+            norm[a as usize] = (norm[a as usize] + norm[b as usize]).try_normalize().unwrap_or(norm[a as usize]);
+            if !tan.is_empty() {
+                let ta = Vec3::new(tan[a as usize][0], tan[a as usize][1], tan[a as usize][2]);
+                let tb = Vec3::new(tan[b as usize][0], tan[b as usize][1], tan[b as usize][2]);
+                let tn = (ta + tb).try_normalize().unwrap_or(ta);
+                tan[a as usize] = [tn.x, tn.y, tn.z, tan[a as usize][3]];
+            }
+        }
+        parent[b as usize] = a;
+        let b_tris = std::mem::take(&mut incident[b as usize]);
+        for ti in b_tris {
+            if !alive[ti] {
+                continue;
+            }
+            for v in &mut tris[ti] {
+                if *v == b {
+                    *v = a;
+                }
+            }
+            if tris[ti][0] == tris[ti][1] || tris[ti][1] == tris[ti][2] || tris[ti][2] == tris[ti][0] {
+                alive[ti] = false;
+                alive_tris -= 1;
+            } else {
+                incident[a as usize].push(ti);
+            }
+        }
+    }
+
+    let mut out = BakedPart::default();
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        if !alive[ti] {
+            continue;
+        }
+        for &v in t {
+            let nv = *remap.entry(v).or_insert_with(|| {
+                let idx = out.positions.len() as u32;
+                out.positions.push(pos[v as usize].to_array());
+                out.normals.push(norm[v as usize].to_array());
+                out.uvs.push(uv[v as usize].to_array());
+                if !tan.is_empty() {
+                    out.tangents.push(tan[v as usize]);
+                }
+                idx
+            });
+            out.indices.push(nv);
         }
     }
     out
@@ -1915,9 +2292,9 @@ pub(crate) mod tests {
     #[test]
     fn only_matching_patterns_share_atlas_space() {
         let mut tile = SceneObject::new_mesh(1, "Tile", Mesh::plane(1.0, 1), [1.0, 0.0, 0.0]);
-        let plain = source_key(&tile);
+        let plain = source_key(&tile, false);
         tile.secondary_color = [0.0, 0.0, 1.0];
-        assert_eq!(plain, source_key(&tile));
+        assert_eq!(plain, source_key(&tile, false));
         tile.pattern = ProceduralPattern::Checker;
         let mut copy = tile.clone();
         copy.transform.translation = Vec3::X;

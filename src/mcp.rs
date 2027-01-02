@@ -564,6 +564,8 @@ fn tool_definitions() -> Value {
                     "max_triangles": { "type": "integer", "description": "Triangle budget for the whole model. Dense parts are simplified to fit (the scene itself is not changed). The response reports triangles and source_triangles." },
                     "bake_texture": { "type": "boolean", "description": "Bake paint, procedural patterns, text and image layers into one texture embedded in the .glb. This keeps detail at low triangle budgets. Parts are simplified towards max_triangles, hidden faces are dropped (between parts only with merge) and the result uses UVs and a base colour texture. Identical parts share texture space. Shapes are never simplified past recognition, so a very small budget may not be reached (see warnings). The response reports textures, texture_size, texture_bytes and texels_per_metre." },
                     "texture_size": { "type": "integer", "description": "Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller texture is written when it holds all the painted detail." },
+                    "bake_pbr": { "type": "boolean", "description": "Also bake tangent-space normal (normalTexture) and ORM (occlusionTexture + metallicRoughnessTexture) maps alongside albedo, merging differing roughness/metallic into one material. Enables bake_texture automatically." },
+                    "lods": { "type": "integer", "description": "Number of additional simplified LOD levels to export (0..=3: LOD1 50%, LOD2 25%, LOD3 12.5%)." },
                     "root_name": { "type": "string", "description": "Name of the root node (default: the file name)." },
                     "target": { "type": "string", "enum": ["godot", "blender"], "description": "Which importer to write for. Default: godot when the path is inside a Godot project, otherwise plain glTF (right for Blender)." },
                     "all": { "type": "boolean", "description": "Export every visible part (the default when no parts are chosen)." },
@@ -820,7 +822,9 @@ fn tool_definitions() -> Value {
                     "scale": { "type": "number", "description": "Uniform scale (default 1)." },
                     "max_triangles": { "type": "integer", "description": "Triangle budget per asset; dense parts are simplified to fit. The stored asset is not changed." },
                     "bake_texture": { "type": "boolean", "description": "Bake each asset's paint, procedural patterns, text and image layers into one texture embedded in its .glb. This keeps detail at low triangle budgets. Hidden faces are dropped." },
-                    "texture_size": { "type": "integer", "description": "Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller one is written when it holds all the detail." }
+                    "texture_size": { "type": "integer", "description": "Largest side of the baked texture in pixels: 1024, 2048 (default) or 4096. A smaller one is written when it holds all the detail." },
+                    "bake_pbr": { "type": "boolean", "description": "Also bake tangent-space normal and ORM (occlusion/roughness/metallic) maps alongside albedo, merging differing roughness/metallic into one material." },
+                    "lods": { "type": "integer", "description": "Number of additional simplified LOD levels to export per asset (0..=3)." }
                 },
                 "required": ["directory"]
             }
