@@ -24,6 +24,7 @@ pub mod ipc;
 mod ipc_transport;
 pub mod library;
 pub mod library_feedback;
+mod links;
 mod listen;
 mod live_merge;
 mod logo;
@@ -484,19 +485,27 @@ impl ModelerApp {
         }
     }
 
-    /// Brings parts with a recipe up to date after an edit in the window, once the mouse is let go.
+    /// Brings linked parts and those with a recipe up to date after an edit in the window, once the mouse is let go.
+    /// Until then parts only follow the one that is dragged.
     fn refresh_parts(&mut self) {
         let pressed = self.gpu.as_ref().is_some_and(|gpu| gpu.egui_ctx.input(|i| i.pointer.any_down()));
-        if pressed || self.gizmo.dragging || self.background.is_some() {
+        if self.background.is_some() {
             return;
         }
-        let shapes = |scene: &Scene| scene.objects.iter().map(|o| o.mesh.geometry_stamp()).collect::<Vec<_>>();
-        let before = shapes(&self.scene);
-        let notes = parametric::refresh(&mut self.scene);
-        if let Some(note) = notes.last() {
+        if pressed || self.gizmo.dragging {
+            links::follow_live(&mut self.scene);
+            return;
+        }
+        let parts = |scene: &Scene| {
+            let part = |o: &scene::SceneObject| (o.mesh.geometry_stamp(), o.transform.clone(), o.visible);
+            scene.objects.iter().map(part).collect::<Vec<_>>()
+        };
+        let before = parts(&self.scene);
+        let done = links::settle(&mut self.scene);
+        if let Some(note) = done.skewed.as_ref().or(done.notes.last()) {
             self.ui_state.status_message = note.clone();
         }
-        if !notes.is_empty() || shapes(&self.scene) != before {
+        if !done.notes.is_empty() || parts(&self.scene) != before {
             self.ui_state.scene_dirty_for_disk = true;
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
@@ -2097,6 +2106,21 @@ mod tests {
         app.gizmo.dragging = false;
         app.refresh_parts();
         assert!(app.ui_state.scene_dirty_for_disk && volume(&app) == 700.0);
+
+        // What moves with a part follows while it is dragged, and nothing is added when the mouse is let go.
+        app.scene.objects[1].parent_id = Some(1);
+        app.refresh_parts();
+        app.gizmo.dragging = true;
+        for step in 1..=10 {
+            app.scene.objects[0].transform.translation.y = step as f32 * 0.1;
+            app.refresh_parts();
+            assert!((app.scene.objects[1].transform.translation.y - step as f32 * 0.1).abs() < 1e-5);
+        }
+        app.gizmo.dragging = false;
+        app.refresh_parts();
+        assert!((app.scene.objects[1].transform.translation - glam::Vec3::new(1.0, 1.0, 0.0)).length() < 1e-5);
+        assert_eq!(volume(&app), 700.0);
+        app.scene.objects[1].parent_id = None;
 
         // A part that was sculpted stays as it was sculpted.
         app.scene.objects[0].mesh.positions[0].y += 0.25;

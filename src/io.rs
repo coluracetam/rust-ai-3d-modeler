@@ -1123,6 +1123,7 @@ fn placement(matrix: Mat4) -> Option<Transform> {
         translation,
         rotation_deg: Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees()),
         scale,
+        ..Default::default()
     };
     let size = scale.abs().max_element();
     let same = transform.matrix().to_cols_array().iter().zip(matrix.to_cols_array())
@@ -1244,6 +1245,7 @@ mod tests {
                 translation: Vec3::new(i, 2.0, -i),
                 rotation_deg: Vec3::new(10.0 * i, 35.0, 0.0),
                 scale: Vec3::new(1.0, 0.5 + i, 2.0),
+                ..Default::default()
             };
         }
         scene.objects[2].flat_shading = true;

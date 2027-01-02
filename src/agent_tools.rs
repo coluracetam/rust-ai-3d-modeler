@@ -21,6 +21,10 @@ pub const GEOMETRY: &[&str] = &[
     "add_extrude",
     "add_loft",
     "add_sdf_mesh",
+    "set_parent",
+    "set_pivot",
+    "instantiate_object",
+    "make_unique",
     "deform_object",
     "align_object",
     "scatter_object",
@@ -1146,6 +1150,12 @@ pub fn dispatch(
             answer
         }
 
+        "set_parent" | "set_pivot" | "instantiate_object" | "make_unique" => {
+            let answer = tri!(crate::links::run(&req.tool, scene, history, args));
+            ui_state.status_message = answer.message.clone();
+            answer
+        }
+
         "run_geometry_script" => {
             let answer = tri!(crate::script::run(scene, history, args));
             ui_state.status_message = answer.message.clone();
@@ -1258,12 +1268,13 @@ pub fn dispatch(
             if transforms.is_empty() {
                 return Some(IpcResponse::error("The target has no surface matching those options"));
             }
-            // Copies keep the source's own rotation and scale, but not its position.
+            // Copies keep the source's own rotation and scale, but not its position. Its pivot goes on the surface.
             let base = Mat4::from_scale_rotation_translation(
                 source.transform.scale,
                 source.transform.rotation_quat(),
                 Vec3::ZERO,
             );
+            let linked = args["instanced"] == true;
             let mut template = source.clone();
             // Many small copies are not the asset itself.
             template.library = None;
@@ -1278,7 +1289,8 @@ pub fn dispatch(
             let name = explicit_output_name.unwrap_or(&default_name).to_string();
             let mut ids = Vec::new();
             let mut warnings = Vec::new();
-            if bool_arg(args, "merge", true) {
+            if bool_arg(args, "merge", !linked) {
+                let base = base * Mat4::from_translation(-template.transform.pivot);
                 let placed: Vec<Mat4> = transforms.iter().map(|m| *m * base).collect();
                 let merged = crate::modeling::join_copies(&template.mesh, &placed);
                 let mut obj = template.clone();
@@ -1289,6 +1301,7 @@ pub fn dispatch(
                 obj.modifiers.clear();
                 obj.voxel_grid = None;
                 obj.transform = Default::default();
+                obj.instance_of = None;
                 if !obj.textures.is_empty() {
                     obj.textures.clear();
                     warnings.push("The copies are without the texture layers; use merge=false to keep them");
@@ -1307,12 +1320,18 @@ pub fn dispatch(
                     obj.id = scene.alloc_id();
                     obj.name = names.next().unwrap_or_default();
                     obj.mesh.clear_selection();
-                    obj.voxel_grid = None;
+                    obj.instance_of = None;
+                    if !linked {
+                        obj.voxel_grid = None;
+                    }
                     obj.transform.translation = translation;
                     obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
                     obj.transform.scale = scale;
                     ids.push(obj.id);
                     scene.objects.push(obj);
+                    if linked {
+                        crate::links::link(scene, idx, scene.objects.len() - 1);
+                    }
                 }
             }
             scene.selected_object = scene.objects.iter().position(|o| Some(o.id) == ids.first().copied());

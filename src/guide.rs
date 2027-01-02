@@ -26,7 +26,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     ("Make parts", "", &["add_primitive", "add_extrude", "add_lathe", "add_sweep", "add_loft", "add_sdf_mesh", "add_mesh"]),
     ("Place and copy parts", "", &[
         "transform_object", "align_object", "duplicate_object", "mirror_object", "array_object",
-        "scatter_object", "delete_object", "clear_scene",
+        "scatter_object", "set_parent", "set_pivot", "instantiate_object", "make_unique", "delete_object", "clear_scene",
     ]),
     ("Change a shape", "", &["edit_mesh", "boolean", "deform_object", "join_objects", "separate_object", "sculpt_stroke", "voxel_brush", "voxel_remesh"]),
     ("Change how a part is made", "Make parts with a script, and change parts that remember how they were made. They do until their mesh is edited.", &[

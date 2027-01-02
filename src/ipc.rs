@@ -260,6 +260,7 @@ fn every_detail(scene: &Scene, idx: usize, alone: bool) -> Value {
         "local_bounds_max": max_p.to_array(),
     });
     crate::parametric::describe(obj, &mut facts, alone);
+    crate::links::describe(scene, idx, true, &mut facts);
     facts
 }
 
@@ -281,6 +282,7 @@ fn main_facts(scene: &Scene, idx: usize) -> Value {
     if scene.selected_object == Some(idx) {
         facts["selected"] = json!(true);
     }
+    crate::links::describe(scene, idx, false, &mut facts);
     facts
 }
 
@@ -649,6 +651,9 @@ pub fn execute_ipc_command(
     // A failed edit leaves the parts and the undo steps as they were, also when it fails halfway. A save
     // that fails has not made the project another asset.
     let undone_on_error = is_geometry_tool(&req.tool) || ["batch", "save_project"].contains(&req.tool.as_str());
+    if !is_read_only(&req.tool) {
+        crate::links::look(scene);
+    }
     let before = (!is_read_only(&req.tool)).then(|| (scene.clone(), history.clone()));
     let view_before = (req.tool == "batch")
         .then(|| (camera.clone(), *shading, *show_wireframe, *show_grid));
@@ -681,7 +686,24 @@ pub fn execute_ipc_command(
     if let Some((mut scene_before, history_before)) = before {
         // A command that set the anchor itself has put it in the right place already.
         let kept = scene.pending_anchor == scene_before.pending_anchor;
-        let notes = if response.ok { crate::parametric::refresh(scene) } else { Vec::new() };
+        let done = if response.ok { crate::links::settle(scene) } else { Default::default() };
+        let mut notes = done.notes;
+        if let Some(skewed) = done.skewed {
+            if undone_on_error {
+                response = IpcResponse::error(format!("{skewed}. Scale all three axes by the same factor, or detach it first (set_parent without parent_id)"));
+            } else {
+                notes.push(skewed);
+            }
+        }
+        if response.ok && !done.moved.is_empty() {
+            if response.data.is_null() {
+                response.data = json!({});
+            }
+            response.data["also_moved"] = match done.moved.len() {
+                0..=50 => json!(done.moved),
+                many => json!(format!("{many} parts that move with them")),
+            };
+        }
         if !notes.is_empty() {
             if response.data.is_null() {
                 response.data = json!({});
@@ -1454,10 +1476,20 @@ fn dispatch(
             let mut inner_walls = 0;
             if merge {
                 let obj = &mut scene.objects[idx];
-                (obj.mesh, inner_walls) = match crate::agent_tools::merged_array(&obj.mesh, obj.transform.scale, count, step) {
+                // As with separate copies, the steps count from the pivot.
+                let pivot = obj.transform.pivot;
+                let shifted = |mesh: &mut crate::mesh::Mesh, by: Vec3| {
+                    if by != Vec3::ZERO {
+                        mesh.positions.iter_mut().for_each(|p| *p += by);
+                    }
+                };
+                let mut source = obj.mesh.clone();
+                shifted(&mut source, -pivot);
+                (obj.mesh, inner_walls) = match crate::agent_tools::merged_array(&source, obj.transform.scale, count, step) {
                     Ok(array) => array,
                     Err(e) => return IpcResponse::error(e),
                 };
+                shifted(&mut obj.mesh, pivot);
                 obj.voxel_grid = None;
             } else {
                 // Copies follow the step along the source object's own axes.
@@ -1480,6 +1512,9 @@ fn dispatch(
                     obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
                     ids.push(obj.id);
                     scene.make_name_free(new_idx);
+                    if args["instanced"] == true {
+                        crate::links::link(scene, idx, new_idx);
+                    }
                 }
             }
             let labels = &scene.objects[idx].textures;
@@ -1567,6 +1602,7 @@ fn dispatch(
             obj.mesh = mesh;
             obj.voxel_grid = None;
             if !args.get("keep_tool").and_then(|v| v.as_bool()).unwrap_or(false) {
+                crate::links::before_removal(scene, &[scene.objects[tidx].id].into());
                 scene.objects.remove(tidx);
             }
             scene.selected_object = scene.objects.iter().position(|o| o.id == target_id);
@@ -1729,7 +1765,7 @@ fn dispatch(
             )
         }
 
-        "delete_object" if !args["object_ids"].is_null() || !args["group"].is_null() => {
+        "delete_object" if groups::given(args) || args["delete_children"] == true => {
             // Several parts, or a whole "Group/…", as one undo step.
             if !args["object_ids"].is_null()
                 && !args["object_ids"].as_array().is_some_and(|ids| !ids.is_empty())
@@ -1743,15 +1779,19 @@ fn dispatch(
             {
                 return IpcResponse::error("group must be a part group name");
             }
-            let parts = json!({ "object_ids": args["object_ids"], "group": args["group"] });
-            let indices = match crate::library::parts_from_args(scene, &parts) {
+            let mut indices = match groups::parts(scene, args) {
                 Ok(indices) => indices,
                 Err(e) => return IpcResponse::error(e),
             };
+            if args["delete_children"] == true {
+                let all: Vec<_> = indices.iter().map(|&i| crate::links::with_children(scene, scene.objects[i].id)).collect();
+                indices = (0..scene.objects.len()).filter(|&i| all.iter().any(|ids| ids.contains(&scene.objects[i].id))).collect();
+            }
             history.record("Delete parts", scene);
             let names: Vec<String> = indices.iter().map(|&i| scene.objects[i].name.clone()).collect();
             let ids: std::collections::HashSet<u64> = indices.iter().map(|&i| scene.objects[i].id).collect();
             let selected = scene.active_object().map(|o| o.id);
+            crate::links::before_removal(scene, &ids);
             scene.objects.retain(|o| !ids.contains(&o.id));
             scene.selected_object =
                 selected.and_then(|id| scene.objects.iter().position(|o| o.id == id));

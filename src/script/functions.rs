@@ -579,6 +579,7 @@ impl Vm {
             translation: parse_vec3(&place["position"], Vec3::ZERO),
             rotation_deg: parse_vec3(&place["rotation_deg"], Vec3::ZERO),
             scale: parse_vec3(&place["scale"], Vec3::ONE),
+            ..Default::default()
         };
         self.parts.push(Part { name: name.into(), mesh: (**mesh).clone(), transform, look });
         Ok(Val::Null)

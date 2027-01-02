@@ -40,6 +40,12 @@ pub fn check(tool: &str, args: &Value, scene: &Scene) -> Result<(), String> {
         }
     }
     match tool {
+        "array_object" | "scatter_object" if given("instanced") && given("merge") => {
+            return Err("`instanced` copies are parts of their own, so they cannot be merged. Pass one of the two".into());
+        }
+        "set_parent" if !args["keep_world_transform"].is_null() && args["parent_id"].is_null() => {
+            return Err("`keep_world_transform` does nothing without parent_id".into());
+        }
         "add_sweep" if given("scale_curve") && given("end_scale") => {
             return Err("Pass `scale_curve` or `end_scale`, not both: the last scale of the curve is the one at the end".into());
         }

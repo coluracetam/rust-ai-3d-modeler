@@ -433,7 +433,8 @@ fn refresh_part(
     notes: &mut Vec<String>,
     copies: &mut Vec<String>,
 ) {
-    if scene.objects[idx].recipe.is_none() || !seen.insert(idx) {
+    // The first of several linked copies is made, and the others get its shape (see `links`).
+    if scene.objects[idx].recipe.is_none() || scene.objects[idx].instance_of.is_some() || !seen.insert(idx) {
         return;
     }
     // What it cuts with comes first.
@@ -481,14 +482,17 @@ fn refresh_part(
     note_made(scene, idx);
 }
 
-/// Gives all these parts new ids. Live booleans among them go on with the new ones; a part that is
+/// Gives all these parts new ids. Links and live booleans among them go on with the new ones; a part that is
 /// cut by something else keeps its shape only.
 pub fn renumber(parts: &mut [SceneObject], mut new_id: impl FnMut() -> u64) {
     // Parts that were just imported may all have the same id.
     let new: Vec<u64> = parts.iter().map(|_| new_id()).collect();
     let ids: HashMap<u64, u64> = parts.iter().map(|part| part.id).zip(new.iter().copied()).collect();
+    let mut relink = crate::links::Relink::new(&ids, false);
     for (part, id) in parts.iter_mut().zip(new) {
         let old = std::mem::replace(&mut part.id, id);
+        let (parent, first) = (part.parent_id, part.instance_of);
+        relink.link(part, old, parent, first);
         follow(part, old, &ids);
     }
 }
@@ -524,14 +528,49 @@ pub fn cutters(parts: &[SceneObject]) -> HashSet<u64> {
 
 /// For telling two versions of a part apart.
 pub fn hash_recipe(part: &SceneObject, hasher: &mut impl Hasher) {
+    hash_recipe_with(part, hasher, |mesh| mesh_hash(mesh));
+}
+
+fn hash_recipe_with<T: Hash>(part: &SceneObject, hasher: &mut impl Hasher, of_mesh: impl Fn(&Mesh) -> T) {
     match &part.recipe {
         Some(PartRecipe::Generator { kind, params }) => (kind, params.to_string()).hash(hasher),
         Some(PartRecipe::Script { code, params }) => (code, params.to_string()).hash(hasher),
-        Some(PartRecipe::BaseMesh { mesh }) => mesh_hash(mesh).hash(hasher),
+        Some(PartRecipe::BaseMesh { mesh }) => of_mesh(mesh).hash(hasher),
         None => {}
     }
     for modifier in &part.modifiers {
         (&modifier.kind, modifier.enabled, Value::Object(modifier.options.clone()).to_string()).hash(hasher);
+    }
+}
+
+/// Changes with the recipe and the modifiers of a part, and is quick to compare.
+pub fn recipe_stamp(part: &SceneObject) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_recipe_with(part, &mut hasher, |mesh| mesh.geometry_stamp());
+    hasher.finish()
+}
+
+pub fn same_recipe(a: &SceneObject, b: &SceneObject) -> bool {
+    let hash = |part| {
+        let mut hasher = DefaultHasher::new();
+        hash_recipe(part, &mut hasher);
+        hasher.finish()
+    };
+    hash(a) == hash(b)
+}
+
+/// Gives a linked copy the recipe of the one that was changed.
+pub fn copy_recipe(from: &SceneObject, to: &mut SceneObject) {
+    to.recipe = from.recipe.clone();
+    to.modifiers = from.modifiers.clone();
+    to.made = from.made.clone();
+}
+
+/// Notes which part the mesh was made for. Linked copies are all made for the first of them, and one that gets
+/// a shape of its own is a copy like any other: what it is cut with stays with the first.
+pub fn made_for(part: &mut SceneObject, id: u64) {
+    if part.made.part != 0 {
+        part.made.part = id;
     }
 }
 
@@ -551,12 +590,14 @@ fn check_cutters(scene: &Scene, id: u64, modifiers: &[Modifier]) -> Result<(), S
     let mut next: Vec<u64> = modifiers.iter().filter_map(Modifier::cutter).collect();
     let mut seen = HashSet::new();
     while let Some(cutter) = next.pop() {
-        if cutter == id {
-            return Err("boolean: a part cannot cut itself, also not through the parts it cuts with".into());
-        }
-        let Some(part) = scene.objects.iter().find(|o| o.id == cutter) else {
+        let find = |id: u64| scene.objects.iter().find(|o| o.id == id);
+        let Some(part) = find(cutter) else {
             return Err(format!("boolean: no part has id {cutter}"));
         };
+        // A linked copy has the same shape, so a cut would change what it is cut with.
+        if cutter == id || find(id).is_some_and(|own| crate::links::share_shape(own, part)) {
+            return Err("boolean: a part cannot cut itself, also not through linked copies or the parts it cuts with".into());
+        }
         if seen.insert(cutter) {
             next.extend(part.modifiers.iter().filter_map(Modifier::cutter));
         }

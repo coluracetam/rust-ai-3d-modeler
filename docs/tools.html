@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Every agent tool · Anima Engine</title>
-<meta name="description" content="All 82 tools that Anima Engine gives an AI agent, with everything each one accepts.">
+<meta name="description" content="All 86 tools that Anima Engine gives an AI agent, with everything each one accepts.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="guide/icon.svg" type="image/svg+xml">
 <link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -79,6 +79,10 @@
       <li><a href="#mirror_object">mirror_object</a></li>
       <li><a href="#array_object">array_object</a></li>
       <li><a href="#scatter_object">scatter_object</a></li>
+      <li><a href="#set_parent">set_parent</a></li>
+      <li><a href="#set_pivot">set_pivot</a></li>
+      <li><a href="#instantiate_object">instantiate_object</a></li>
+      <li><a href="#make_unique">make_unique</a></li>
       <li><a href="#delete_object">delete_object</a></li>
       <li><a href="#clear_scene">clear_scene</a></li>
     </ul>
@@ -150,7 +154,7 @@
 
 <main id="content">
 <h1>Every agent tool</h1>
-<p>These are the 82 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
+<p>These are the 86 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
 <ul>
   <li><b>Lengths</b> are in metres, and Y points up. Angles are in degrees.</li>
   <li><b>Colours</b> are red, green and blue, each from 0 to 1.</li>
@@ -610,11 +614,12 @@
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="array_object"><code>array_object</code></h3>
-<p>Repeat a part <code>count</code> times. Each copy applies the step (rotate by rotation_deg about the part's local origin, scale, then move by <code>offset</code>, all in the part's local frame) to the previous one, so offset [1,0,0] makes a row and rotation_deg [0,30,0] with offset [0,0,0] makes a radial ring around the origin. merge=false (default) creates separate parts; merge=true combines them into one mesh, and solid copies that stand against each other (a row of planks, a grid of blocks) into one closed solid without walls inside.</p>
+<p>Repeat a part <code>count</code> times. Each copy applies the step (rotate by rotation_deg about the part's local origin, or its pivot if it has one, scale, then move by <code>offset</code>, all in the part's local frame) to the previous one, so offset [1,0,0] makes a row and rotation_deg [0,30,0] with offset [0,0,0] makes a radial ring around the origin. merge=false (default) creates separate parts; merge=true combines them into one mesh, and solid copies that stand against each other (a row of planks, a grid of blocks) into one closed solid without walls inside.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>count</code> <b>needed</b></td><td>whole number from 2 to 128</td><td>How many there are in the end, with the first one.</td></tr>
+<tr><td><code>instanced</code></td><td>true or false</td><td>Separate copies that share one shape, so that editing one changes them all (see instantiate_object).</td></tr>
 <tr><td><code>merge</code></td><td>true or false</td><td>Make one part of them all. Off by default.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
@@ -630,6 +635,7 @@
 <tr><td><code>target_object_id</code> <b>needed</b></td><td>whole number</td><td>The part to spread them on, by its number.</td></tr>
 <tr><td><code>align_to_normal</code></td><td>true or false</td><td>Stand them up on the surface. On by default.</td></tr>
 <tr><td><code>count</code></td><td>whole number</td><td>How many, 20 by default and at most 5000.</td></tr>
+<tr><td><code>instanced</code></td><td>true or false</td><td>Separate copies that share the shape of the source part, so that editing one changes them all (see instantiate_object).</td></tr>
 <tr><td><code>merge</code></td><td>true or false</td><td>Make one part of them all. On by default.</td></tr>
 <tr><td><code>min_normal_y</code></td><td>number</td><td>Only faces whose world normal Y is at least this (0.5 = upward-facing surfaces).</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>A name for the copies.</td></tr>
@@ -642,11 +648,60 @@
 <tr><td><code>seed</code></td><td>whole number</td><td>Another number gives another arrangement.</td></tr>
 <tr><td><code>selected_only</code></td><td>true or false</td><td>Only on the selected faces. On when some are selected.</td></tr>
 </tbody></table></div>
-<h3 id="delete_object"><code>delete_object</code></h3>
-<p>Delete the selected or specified object from the scene. Pass object_ids or group to delete several parts (for example a whole inserted library asset) as one undo step.</p>
+<h3 id="set_parent"><code>set_parent</code></h3>
+<p>Make parts move, turn, scale and hide with another one: wheels with a car, a door with its frame, a lamp with a table. Positions stay in world space: give the place where a part really is, also when it moves with another. Leave <code>parent_id</code> out, or pass null, to detach parts.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
+<tr><td><code>group</code></td><td>text</td><td>Every part named 'Group/…'. The parent can be one of them.</td></tr>
+<tr><td><code>keep_world_transform</code></td><td>true or false</td><td>true (default): the parts stay where they are. false: the position, rotation and scale they have now count from the parent, so [1, 0, 0] becomes one metre along its x axis.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>These parts, by id.</td></tr>
+<tr><td><code>parent_id</code></td><td>whole number</td><td>The part to move with.</td></tr>
+</tbody></table></div>
+<h3 id="set_pivot"><code>set_pivot</code></h3>
+<p>Set the point that a part turns and scales around, such as the hinge of a door or the axle of a wheel: then <code>rotation_deg</code> swings it. The part's <code>position</code> is where its pivot is from now on.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>keep_world_position</code></td><td>true or false</td><td>true (default): the part stays where it is. false: its <code>position</code> stays the same, so the part moves to have its new pivot there.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>pivot</code></td><td>3 numbers</td><td>The point [x, y, z] in the part's own space, as in local_bounds_min and local_bounds_max of get_scene_info.</td></tr>
+<tr><td><code>preset</code></td><td><code>center</code>, <code>bottom_center</code>, <code>top_center</code>, <code>origin</code></td><td>A point of the part's own box instead, or the origin of its mesh.</td></tr>
+</tbody></table></div>
+<h3 id="instantiate_object"><code>instantiate_object</code></h3>
+<p>Make linked copies of a part. They share one shape: editing, painting or remeshing any of them, or changing its recipe, changes them all. Place, colour, material and texture layers stay their own. Use it for what repeats, such as wheels, windows or chairs, and make_unique for the one that should differ. For rows, rings and copies on a surface see <code>instanced</code> of array_object and scatter_object.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>color</code></td><td>3 numbers</td><td>Red, green and blue, each from 0 to 1.</td></tr>
+<tr><td><code>count</code></td><td>whole number from 1 to 256</td><td>How many copies to make (default 1).</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>With object_id: a name for the copies. Without: the part to copy.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>offset</code></td><td>3 numbers</td><td>From one copy to the next [dx, dy, dz] (default [0.6, 0, 0.6]).</td></tr>
+<tr><td><code>parent_id</code></td><td>whole number</td><td>The part that the copies move with. Default: the one that the original moves with.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where the first copy goes. Default: one <code>offset</code> from the original.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How far it turns around X, Y and Z, in degrees.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>Default: as the original.</td></tr>
+</tbody></table></div>
+<h3 id="make_unique"><code>make_unique</code></h3>
+<p>Give linked copies (see instantiate_object) a shape of their own, so that editing them no longer changes the others.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>group</code></td><td>text</td><td>Every part named 'Group/…'.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
+<tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>object_ids</code></td><td>list of whole numbers</td><td>These parts, by id.</td></tr>
+</tbody></table></div>
+<h3 id="delete_object"><code>delete_object</code></h3>
+<p>Delete the selected or specified object from the scene. Pass object_ids or group to delete several parts (for example a whole inserted library asset) as one undo step. What moved with a deleted part moves with that one's parent from then on.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>delete_children</code></td><td>true or false</td><td>Also delete everything that moves with them (see set_parent). Default false.</td></tr>
 <tr><td><code>group</code></td><td>text</td><td>Delete every part named 'Group/…'.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>

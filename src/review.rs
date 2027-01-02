@@ -108,6 +108,12 @@ pub fn object_hash(object: &SceneObject) -> u64 {
     hash_floats(&mut h, object.secondary_color);
     hash_floats(&mut h, object.emission_color);
     crate::parametric::hash_recipe(object, &mut h);
+    if t.pivot != glam::Vec3::ZERO {
+        hash_floats(&mut h, t.pivot.to_array());
+    }
+    if object.parent_id.is_some() || object.instance_of.is_some() {
+        (object.parent_id, object.instance_of).hash(&mut h);
+    }
     h.finish()
 }
 

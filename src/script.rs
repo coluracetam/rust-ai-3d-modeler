@@ -762,7 +762,10 @@ pub fn run(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> Result
         let names = scene.objects.iter().map(|o| (o.name.to_lowercase(), o.id)).filter(|(name, _)| inside(name));
         old = names.filter(|(name, _)| used.contains(name)).collect();
         let kept: HashSet<u64> = old.values().copied().collect();
-        scene.objects.retain(|o| kept.contains(&o.id) || !inside(&o.name.to_lowercase()));
+        let gone = |o: &crate::scene::SceneObject| !kept.contains(&o.id) && inside(&o.name.to_lowercase());
+        let removed = scene.objects.iter().filter(|o| gone(o)).map(|o| o.id).collect();
+        crate::links::before_removal(scene, &removed);
+        scene.objects.retain(|o| !gone(o));
     }
     let before = scene.objects.len();
     let (mut made, mut triangles) = (Vec::new(), 0);
@@ -788,6 +791,8 @@ pub fn run(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> Result
         };
         let object = &mut scene.objects[idx];
         object.transform = part.transform;
+        // The script says where it goes, also when it moves with another part.
+        object.seen = Default::default();
         change_look(object, &part.look)?;
         if parametric {
             parametric::remember_script(scene, idx, code, &params);

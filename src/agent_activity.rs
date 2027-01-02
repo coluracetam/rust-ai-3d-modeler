@@ -413,7 +413,11 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
             (Building, format!("{how} {}", part()))
         }
         "transform_object" | "align_object" => (Building, format!("Placing {}", part())),
-        "duplicate_object" | "array_object" | "scatter_object" => (Building, format!("Making copies of {}", part())),
+        "set_parent" if args["parent_id"].is_null() => (Building, format!("Detaching {}", part())),
+        "set_parent" => (Building, format!("Attaching {} to {}", part(), by_id("parent_id").unwrap_or_else(|| "another part".into()))),
+        "set_pivot" => (Building, format!("Setting the pivot of {}", part())),
+        "make_unique" => (Building, format!("Giving {} a shape of its own", part())),
+        "duplicate_object" | "array_object" | "scatter_object" | "instantiate_object" => (Building, format!("Making copies of {}", part())),
         "mirror_object" => (Building, format!("Mirroring {}", part())),
         "update_part_recipe" | "set_modifiers" | "add_modifier" | "remove_modifier" | "apply_modifiers" => {
             (Building, format!("Shaping {}", part()))

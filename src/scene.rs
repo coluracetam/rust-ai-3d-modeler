@@ -23,11 +23,19 @@ impl InteractionMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
+    /// Where the pivot is in the world.
     pub translation: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
+    /// The point of the part, in its own space, that it turns and scales around.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pivot: Vec3,
+}
+
+fn is_zero(v: &Vec3) -> bool {
+    *v == Vec3::ZERO
 }
 
 impl Default for Transform {
@@ -36,6 +44,7 @@ impl Default for Transform {
             translation: Vec3::ZERO,
             rotation_deg: Vec3::ZERO,
             scale: Vec3::ONE,
+            pivot: Vec3::ZERO,
         }
     }
 }
@@ -51,7 +60,8 @@ impl Transform {
     }
 
     pub fn matrix(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation)
+        let matrix = Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation);
+        if self.pivot == Vec3::ZERO { matrix } else { matrix * Mat4::from_translation(-self.pivot) }
     }
 
     pub fn inverse_matrix(&self) -> Mat4 {
@@ -210,6 +220,17 @@ pub struct SceneObject {
     pub modifiers: Vec<crate::parametric::Modifier>,
     #[serde(default, skip_serializing_if = "crate::parametric::Made::is_empty")]
     pub made: crate::parametric::Made,
+    /// The part it moves with (see `links`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<u64>,
+    /// It is hidden because that part is, and comes back with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_with_parent: bool,
+    /// The first of the linked copies that share one shape, for the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_of: Option<u64>,
+    #[serde(skip)]
+    pub seen: crate::links::Seen,
 }
 
 /// Smallest scale a part can have on an axis; below it the part cannot be placed or picked.
@@ -226,7 +247,7 @@ impl SceneObject {
     /// Whether the position, rotation and scale can be saved and opened again.
     pub fn check_placement(&self) -> Result<(), String> {
         let t = &self.transform;
-        if !t.rotation_deg.is_finite() || !t.translation.is_finite() || !t.scale.is_finite() {
+        if !t.rotation_deg.is_finite() || !t.translation.is_finite() || !t.scale.is_finite() || !t.pivot.is_finite() {
             return Err(format!("The position, rotation or scale of '{}' is not a finite number", self.name));
         }
         if t.scale.abs().min_element() < MIN_SCALE {
@@ -285,6 +306,10 @@ impl SceneObject {
             recipe: None,
             modifiers: Vec::new(),
             made: Default::default(),
+            parent_id: None,
+            hidden_with_parent: false,
+            instance_of: None,
+            seen: Default::default(),
         }
     }
 
@@ -313,6 +338,10 @@ impl SceneObject {
             recipe: None,
             modifiers: Vec::new(),
             made: Default::default(),
+            parent_id: None,
+            hidden_with_parent: false,
+            instance_of: None,
+            seen: Default::default(),
         }
     }
 
@@ -883,6 +912,7 @@ impl Scene {
                 if !o.transform.rotation_deg.is_finite()
                     || !o.transform.translation.is_finite()
                     || !o.transform.scale.is_finite()
+                    || !o.transform.pivot.is_finite()
                     || o.transform.scale.abs().min_element() < 1e-8
                 {
                     return Err("Invalid object transform".into());
@@ -1380,6 +1410,7 @@ impl Scene {
         let new_idx = self.objects.len() - 1;
         self.make_name_free(new_idx);
         crate::library::relink_copies(self, &[(idx, new_idx)]);
+        crate::links::relink_copies(self, &[(idx, new_idx)]);
         new_idx
     }
 
@@ -1390,6 +1421,7 @@ impl Scene {
         if idx >= self.objects.len() {
             return false;
         }
+        crate::links::before_removal(self, &[self.objects[idx].id].into());
         self.objects.remove(idx);
         if self.objects.is_empty() {
             self.selected_object = None;

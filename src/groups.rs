@@ -79,6 +79,12 @@ fn base_centre(scene: &Scene, parts: &[usize]) -> Result<Vec3, String> {
 /// `transform` after the space around it was stretched by `factor` and then turned by `turn_deg`,
 /// both about the origin. `None` when that would skew the part, which a transform cannot hold.
 pub fn turned(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> Option<Transform> {
+    let (placed, exact) = stretched(transform, turn_deg, factor);
+    exact.then_some(placed)
+}
+
+/// `turned` as near as a transform can get, and whether that is exact.
+pub fn stretched(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> (Transform, bool) {
     let quat = |deg: Vec3| {
         let r = deg.as_dvec3() * (std::f64::consts::PI / 180.0);
         DQuat::from_euler(EulerRot::XYZ, r.x, r.y, r.z)
@@ -90,9 +96,7 @@ pub fn turned(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> Option<Tra
     let local = axes.transpose() * DMat3::from_diagonal(factor.as_dvec3()) * axes;
     let along = DVec3::new(local.x_axis.x, local.y_axis.y, local.z_axis.z);
     let skew = (local - DMat3::from_diagonal(along)).to_cols_array().iter().fold(0.0f64, |a, b| a.max(b.abs()));
-    if skew > 1e-5 * factor.max_element() as f64 {
-        return None;
-    }
+    let exact = skew <= 1e-5 * factor.abs().max_element() as f64;
 
     // Turning about one axis only often adds to one of the angles. Doing just that keeps them round.
     let old = transform.rotation_deg;
@@ -109,11 +113,8 @@ pub fn turned(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> Option<Tra
         DVec3::new(x, y, z).map(f64::to_degrees).as_vec3()
     };
     let moved = quat(turn_deg) * (transform.translation.as_dvec3() * factor.as_dvec3());
-    Some(Transform {
-        translation: moved.as_vec3(),
-        rotation_deg,
-        scale: (transform.scale.as_dvec3() * along).as_vec3(),
-    })
+    let scale = (transform.scale.as_dvec3() * along).as_vec3();
+    (Transform { translation: moved.as_vec3(), rotation_deg, scale, pivot: transform.pivot }, exact)
 }
 
 /// `transform_object` for several parts.
@@ -228,6 +229,7 @@ pub fn duplicate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> 
     }
     let pairs: Vec<(usize, usize)> = parts.iter().copied().zip(copies.iter().copied()).collect();
     crate::library::relink_copies(scene, &pairs);
+    crate::links::relink_copies(scene, &pairs);
     crate::parametric::relink_copies(scene, &pairs);
     scene.selected_object = copies.first().copied();
     let mut data = place(scene, &copies);

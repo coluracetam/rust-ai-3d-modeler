@@ -83,6 +83,7 @@ pub fn join(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> Resul
         lost.dedup();
         warnings.push(format!("One part has one material: the joined parts now have the {} of the first", lost.join(", ")));
     }
+    crate::links::before_join(scene, parts[0], &removed.iter().copied().collect());
     scene.objects.retain(|o| !removed.contains(&o.id));
     let idx = scene.objects.iter().position(|o| o.id == id).ok_or("The joined part is gone")?;
     scene.selected_object = Some(idx);
@@ -138,6 +139,8 @@ pub fn separate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> R
     let source = part.clone();
     let id = source.id;
     history.record("MCP: separate_object", scene);
+    // Its linked copies stay whole.
+    let was_linked = crate::links::unlink(scene, idx).is_ok();
     let base = args["new_name"].as_str().map_or(source.name.as_str(), str::trim);
     let mut created = Vec::new();
     for (i, faces) in pieces.iter().enumerate() {
@@ -157,6 +160,8 @@ pub fn separate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> R
         piece.library = None;
         piece.recipe = None;
         piece.modifiers.clear();
+        piece.instance_of = None;
+        piece.seen = Default::default();
         scene.objects.push(piece);
         let new = scene.objects.len() - 1;
         scene.make_name_free(new);
@@ -167,7 +172,11 @@ pub fn separate(scene: &mut Scene, history: &mut UndoHistory, args: &Value) -> R
     let left = scene.objects[idx].mesh.faces.len();
     Ok(IpcResponse::success(
         format!("Separated '{}' into {} parts", source.name, pieces.len()),
-        json!({"object_id": id, "faces": left, "created": created}),
+        json!({"object_id": id, "faces": left, "created": created, "warnings": if was_linked {
+            vec![format!("'{}' has a shape of its own now; its linked copies are still whole", source.name)]
+        } else {
+            Vec::new()
+        }}),
     ))
 }
 
