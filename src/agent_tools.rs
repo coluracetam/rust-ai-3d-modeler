@@ -19,6 +19,7 @@ pub const GEOMETRY: &[&str] = &[
     "add_mesh",
     "add_extrude",
     "add_loft",
+    "add_sdf_mesh",
     "deform_object",
     "align_object",
     "scatter_object",
@@ -30,6 +31,7 @@ pub const HEAVY: &[&str] = &[
     "add_mesh",
     "add_extrude",
     "add_loft",
+    "add_sdf_mesh",
     "deform_object",
     "scatter_object",
     "paint_faces",
@@ -948,6 +950,35 @@ pub fn dispatch(
             let idx = scene.add_mesh_object(name, mesh, color);
             let data = place_new_object(scene, idx, args);
             IpcResponse::success(format!("Added '{name}' (object_id={})", data["object_id"]), data)
+        }
+
+        "add_sdf_mesh" => {
+            let node = tri!(crate::sdf::parse_sdf_node(&args["sdf"]));
+            let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
+            let has_node_colors = args["sdf"].to_string().contains("\"color\"");
+            let opts = crate::sdf::SdfBuildOptions {
+                resolution: usize_arg(args, "resolution", 48),
+                bounds_min: (!args["bounds_min"].is_null())
+                    .then(|| parse_vec3(&args["bounds_min"], Vec3::ZERO)),
+                bounds_max: (!args["bounds_max"].is_null())
+                    .then(|| parse_vec3(&args["bounds_max"], Vec3::ZERO)),
+                smooth_iterations: usize_arg(args, "smooth_iterations", 1),
+                max_triangles: args.get("max_triangles").and_then(|v| v.as_u64()).map(|n| n as usize),
+                default_color: if has_node_colors { color } else { [1.0, 1.0, 1.0] },
+            };
+            let mesh = tri!(crate::sdf::build_sdf_mesh(&node, &opts));
+            let tris = triangle_count(&mesh);
+            history.record("MCP: add_sdf_mesh", scene);
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("SDF Shape");
+            let base_color = if has_node_colors { [1.0, 1.0, 1.0] } else { color };
+            let idx = scene.add_mesh_object(name, mesh, base_color);
+            scene.objects[idx].flat_shading = false;
+            let mut data = place_new_object(scene, idx, args);
+            data["triangles"] = json!(tris);
+            IpcResponse::success(
+                format!("Added SDF mesh '{name}' (object_id={}, {tris} triangles)", data["object_id"]),
+                data,
+            )
         }
 
         // --------------------------------------------------------------- deformers

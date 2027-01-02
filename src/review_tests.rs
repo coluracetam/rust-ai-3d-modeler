@@ -1016,3 +1016,47 @@ fn textured_books_preview() {
     );
     assert!(shot.ok, "{}", shot.message);
 }
+
+#[test]
+fn add_sdf_mesh_builds_smooth_organic_solid_through_dispatcher() {
+    let mut e = Editor::new();
+    e.scene = Scene::empty();
+
+    let res = e.call(
+        "add_sdf_mesh",
+        json!({
+            "name": "Cushion",
+            "resolution": 32,
+            "sdf": {
+                "op": "union",
+                "smooth_k": 0.18,
+                "children": [
+                    {"op": "box", "size": [1.0, 0.35, 0.9], "radius": 0.14, "color": [0.7, 0.2, 0.2]},
+                    {"op": "mirror", "x": true, "child": {
+                        "op": "sphere", "center": [0.42, 0.1, 0.0], "radius": 0.22, "color": [0.85, 0.4, 0.25]
+                    }}
+                ]
+            }
+        }),
+    );
+    assert!(res.ok, "{}", res.message);
+    let id = res.data["object_id"].as_u64().unwrap();
+    let chk = e.call("check_mesh", json!({"object_id": id}));
+    assert!(chk.data["parts"][0]["watertight"].as_bool().unwrap());
+
+    let light = e.call(
+        "add_sdf_mesh",
+        json!({
+            "name": "CushionLowPoly",
+            "resolution": 32,
+            "max_triangles": 800,
+            "sdf": {"op": "sphere", "radius": 0.6}
+        }),
+    );
+    assert!(light.ok, "{}", light.message);
+    assert!(light.data["triangles"].as_u64().unwrap() <= 1200);
+
+    let tools = crate::mcp::mcp_tool_definitions();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"add_sdf_mesh"));
+}
