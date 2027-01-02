@@ -18,6 +18,7 @@ pub mod mesh;
 pub mod modeling;
 mod modeling_ops;
 mod navigation;
+pub mod parametric;
 pub mod project;
 pub mod renderer;
 pub mod review;

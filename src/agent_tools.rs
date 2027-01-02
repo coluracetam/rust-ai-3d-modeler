@@ -26,6 +26,11 @@ pub const GEOMETRY: &[&str] = &[
     "set_texture",
     "join_objects",
     "separate_object",
+    "update_part_recipe",
+    "set_modifiers",
+    "add_modifier",
+    "remove_modifier",
+    "apply_modifiers",
 ];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
@@ -37,6 +42,10 @@ pub const HEAVY: &[&str] = &[
     "paint_faces",
     "join_objects",
     "separate_object",
+    "update_part_recipe",
+    "set_modifiers",
+    "add_modifier",
+    "remove_modifier",
     "capture_views",
     "check_mesh",
     "batch",
@@ -981,6 +990,7 @@ pub fn dispatch(
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Extrusion");
             let idx = scene.add_mesh_object(name, mesh, color);
             scene.objects[idx].flat_shading = true;
+            scene.objects[idx].recipe = Some(crate::parametric::generator_recipe("extrude", args));
             let data = place_new_object(scene, idx, args);
             IpcResponse::success(format!("Added '{name}' (object_id={})", data["object_id"]), data)
         }
@@ -1014,6 +1024,7 @@ pub fn dispatch(
             history.record("MCP: add_loft", scene);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Loft");
             let idx = scene.add_mesh_object(name, mesh, color);
+            scene.objects[idx].recipe = Some(crate::parametric::generator_recipe("loft", args));
             let data = place_new_object(scene, idx, args);
             IpcResponse::success(format!("Added '{name}' (object_id={})", data["object_id"]), data)
         }
@@ -1107,6 +1118,8 @@ pub fn dispatch(
                 obj.mesh.selected_faces.clear();
             }
             let moved = tri!(ops::deform(&mut obj.mesh, axis, kind));
+            obj.recipe = None;
+            obj.modifiers.clear();
             let b = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             IpcResponse::success(
                 format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
@@ -1333,10 +1346,205 @@ pub fn dispatch(
             history.record("MCP: align_object", scene);
             let obj = &mut scene.objects[idx];
             obj.transform.translation += delta;
+            let obj_id = obj.id;
+            let obj_name = obj.name.clone();
+            let pos = obj.transform.translation;
             let b = world_bounds(obj).unwrap_or(a);
+            crate::parametric::refresh_dependents(scene, obj_id);
             IpcResponse::success(
-                format!("Moved '{}' by [{:.3}, {:.3}, {:.3}]", obj.name, delta.x, delta.y, delta.z),
-                json!({"object_id": obj.id, "moved_by": round3(delta), "position": round3(obj.transform.translation), "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
+                format!("Moved '{obj_name}' by [{:.3}, {:.3}, {:.3}]", delta.x, delta.y, delta.z),
+                json!({"object_id": obj_id, "moved_by": round3(delta), "position": round3(pos), "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
+            )
+        }
+
+        // ----------------------------------------------- non-destructive modifiers
+        "update_part_recipe" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let Some(params_patch) = args.get("params").filter(|v| v.is_object()) else {
+                return Some(IpcResponse::error("update_part_recipe requires a 'params' object"));
+            };
+            let replace = bool_arg(args, "replace", false);
+            let new_recipe = match (&scene.objects[idx].recipe, args.get("kind").and_then(|v| v.as_str())) {
+                (_, Some(kind)) => crate::parametric::PartRecipe::Generator {
+                    kind: kind.to_string(),
+                    params: params_patch.clone(),
+                },
+                (Some(crate::parametric::PartRecipe::Generator { kind, params }), None) => {
+                    crate::parametric::PartRecipe::Generator {
+                        kind: kind.clone(),
+                        params: if replace {
+                            params_patch.clone()
+                        } else {
+                            crate::parametric::merge_params(params, params_patch)
+                        },
+                    }
+                }
+                _ => {
+                    return Some(IpcResponse::error(
+                        "Object has no parametric generator recipe; pass 'kind' (primitive, extrude, lathe, sweep, loft) to assign one",
+                    ));
+                }
+            };
+            let mut probe = scene.clone();
+            probe.objects[idx].recipe = Some(new_recipe.clone());
+            tri!(crate::parametric::evaluate_object(&mut probe, idx));
+
+            let evaluated = probe.objects.swap_remove(idx);
+            history.record("MCP: update_part_recipe", scene);
+            scene.objects[idx].recipe = Some(new_recipe);
+            scene.objects[idx].mesh = evaluated.mesh;
+            scene.objects[idx].voxel_grid = None;
+            let obj_id = scene.objects[idx].id;
+            crate::parametric::refresh_dependents(scene, obj_id);
+            let obj = &scene.objects[idx];
+            let b = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            IpcResponse::success(
+                format!("Updated parametric recipe on '{}'", obj.name),
+                json!({
+                    "object_id": obj.id,
+                    "recipe": obj.recipe.as_ref().map(crate::parametric::recipe_summary),
+                    "vertices": obj.mesh.positions.len(),
+                    "faces": obj.mesh.faces.len(),
+                    "world_bounds_min": round3(b.0),
+                    "world_bounds_max": round3(b.1),
+                }),
+            )
+        }
+
+        "set_modifiers" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let Some(arr) = args.get("modifiers").and_then(|v| v.as_array()) else {
+                return Some(IpcResponse::error("set_modifiers requires 'modifiers': [...]"));
+            };
+            let mods: Vec<crate::parametric::Modifier> = tri!(serde_json::from_value(Value::Array(arr.clone()))
+                .map_err(|e| format!("Invalid modifier definition: {e}")));
+
+            let mut probe = scene.clone();
+            if probe.objects[idx].recipe.is_none() {
+                probe.objects[idx].recipe = Some(crate::parametric::PartRecipe::BaseMesh {
+                    mesh: Box::new(probe.objects[idx].mesh.clone()),
+                });
+            }
+            probe.objects[idx].modifiers = mods.clone();
+            tri!(crate::parametric::evaluate_object(&mut probe, idx));
+
+            let evaluated = probe.objects.swap_remove(idx);
+            history.record("MCP: set_modifiers", scene);
+            scene.objects[idx].recipe = evaluated.recipe;
+            scene.objects[idx].modifiers = mods;
+            scene.objects[idx].mesh = evaluated.mesh;
+            scene.objects[idx].voxel_grid = None;
+            let obj_id = scene.objects[idx].id;
+            crate::parametric::refresh_dependents(scene, obj_id);
+            let obj = &scene.objects[idx];
+            IpcResponse::success(
+                format!("Set {} modifier(s) on '{}'", obj.modifiers.len(), obj.name),
+                json!({
+                    "object_id": obj.id,
+                    "modifiers": &obj.modifiers,
+                    "vertices": obj.mesh.positions.len(),
+                    "faces": obj.mesh.faces.len(),
+                }),
+            )
+        }
+
+        "add_modifier" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let Some(mod_val) = args.get("modifier") else {
+                return Some(IpcResponse::error("add_modifier requires a 'modifier' object"));
+            };
+            let modifier: crate::parametric::Modifier = tri!(serde_json::from_value(mod_val.clone())
+                .map_err(|e| format!("Invalid modifier definition: {e}")));
+
+            let mut probe = scene.clone();
+            if probe.objects[idx].recipe.is_none() {
+                probe.objects[idx].recipe = Some(crate::parametric::PartRecipe::BaseMesh {
+                    mesh: Box::new(probe.objects[idx].mesh.clone()),
+                });
+            }
+            let pos = args
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|i| (i as usize).min(probe.objects[idx].modifiers.len()))
+                .unwrap_or(probe.objects[idx].modifiers.len());
+            probe.objects[idx].modifiers.insert(pos, modifier);
+            tri!(crate::parametric::evaluate_object(&mut probe, idx));
+
+            let evaluated = probe.objects.swap_remove(idx);
+            history.record("MCP: add_modifier", scene);
+            scene.objects[idx].recipe = evaluated.recipe;
+            scene.objects[idx].modifiers = evaluated.modifiers;
+            scene.objects[idx].mesh = evaluated.mesh;
+            scene.objects[idx].voxel_grid = None;
+            let obj_id = scene.objects[idx].id;
+            crate::parametric::refresh_dependents(scene, obj_id);
+            let obj = &scene.objects[idx];
+            IpcResponse::success(
+                format!("Added modifier at index {pos} on '{}'", obj.name),
+                json!({
+                    "object_id": obj.id,
+                    "index": pos,
+                    "modifiers": &obj.modifiers,
+                    "vertices": obj.mesh.positions.len(),
+                    "faces": obj.mesh.faces.len(),
+                }),
+            )
+        }
+
+        "remove_modifier" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let Some(mod_idx) = args.get("index").and_then(|v| v.as_u64()).map(|i| i as usize) else {
+                return Some(IpcResponse::error("remove_modifier requires 'index'"));
+            };
+            if mod_idx >= scene.objects[idx].modifiers.len() {
+                return Some(IpcResponse::error(format!(
+                    "Modifier index {mod_idx} out of range (object has {} modifier(s))",
+                    scene.objects[idx].modifiers.len()
+                )));
+            }
+            let mut probe = scene.clone();
+            probe.objects[idx].modifiers.remove(mod_idx);
+            if probe.objects[idx].recipe.is_some() {
+                tri!(crate::parametric::evaluate_object(&mut probe, idx));
+            }
+            let evaluated = probe.objects.swap_remove(idx);
+            history.record("MCP: remove_modifier", scene);
+            scene.objects[idx].modifiers = evaluated.modifiers;
+            scene.objects[idx].mesh = evaluated.mesh;
+            let obj_id = scene.objects[idx].id;
+            crate::parametric::refresh_dependents(scene, obj_id);
+            let obj = &scene.objects[idx];
+            IpcResponse::success(
+                format!("Removed modifier #{mod_idx} from '{}'", obj.name),
+                json!({
+                    "object_id": obj.id,
+                    "modifiers": &obj.modifiers,
+                    "vertices": obj.mesh.positions.len(),
+                    "faces": obj.mesh.faces.len(),
+                }),
+            )
+        }
+
+        "apply_modifiers" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            history.record("MCP: apply_modifiers", scene);
+            let obj = &mut scene.objects[idx];
+            let count = obj.modifiers.len();
+            obj.recipe = None;
+            obj.modifiers.clear();
+            IpcResponse::success(
+                format!("Baked recipe and {count} modifier(s) into '{}'", obj.name),
+                json!({"object_id": obj.id, "applied_modifiers": count, "vertices": obj.mesh.positions.len(), "faces": obj.mesh.faces.len()}),
             )
         }
 

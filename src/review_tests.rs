@@ -1121,3 +1121,83 @@ fn splines_extrude_holes_and_new_mesh_ops_through_dispatcher() {
     let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"join_objects") && names.contains(&"separate_object"));
 }
+
+#[test]
+fn non_destructive_recipes_and_modifier_stack_work_end_to_end() {
+    let mut e = Editor::new();
+    e.scene = Scene::empty();
+
+    // 1) Create parametric extrusion and attach a modifier stack.
+    let ext = e.call(
+        "add_extrude",
+        json!({
+            "name": "Slats",
+            "profile_shape": {"type": "rounded_rect", "width": 0.4, "height": 0.2, "radius": 0.04},
+            "height": 1.0
+        }),
+    );
+    assert!(ext.ok, "{}", ext.message);
+    let sid = ext.data["object_id"].as_u64().unwrap();
+
+    let set_m = e.call(
+        "set_modifiers",
+        json!({
+            "object_id": sid,
+            "modifiers": [
+                {"type": "bevel_edges", "width": 0.02, "segments": 1, "angle_deg": 35.0},
+                {"type": "array", "count": 4, "offset": [0.6, 0.0, 0.0]}
+            ]
+        }),
+    );
+    assert!(set_m.ok, "{}", set_m.message);
+    assert_eq!(e.call("check_mesh", json!({"object_id": sid})).data["parts"][0]["connected_pieces"].as_u64().unwrap(), 4);
+
+    // 2) Update base height non-destructively: modifiers stay intact and re-run!
+    let upd = e.call("update_part_recipe", json!({"object_id": sid, "params": {"height": 2.0}}));
+    assert!(upd.ok, "{}", upd.message);
+    assert!((upd.data["world_bounds_max"][1].as_f64().unwrap() - 2.0).abs() < 0.05);
+    assert_eq!(e.call("check_mesh", json!({"object_id": sid})).data["parts"][0]["connected_pieces"].as_u64().unwrap(), 4);
+
+    // 3) Add and remove a modifier.
+    let add_m = e.call("add_modifier", json!({"object_id": sid, "modifier": {"type": "taper", "axis": "y", "factor": 0.7}}));
+    assert!(add_m.ok, "{}", add_m.message);
+    assert_eq!(e.scene.objects[0].modifiers.len(), 3);
+    let rem_m = e.call("remove_modifier", json!({"object_id": sid, "index": 2}));
+    assert!(rem_m.ok, "{}", rem_m.message);
+    assert_eq!(e.scene.objects[0].modifiers.len(), 2);
+
+    // 4) Live Boolean modifier updates automatically when cutter moves.
+    let base = e.call("add_primitive", json!({"shape": "cube", "name": "Wall", "size": 2.0, "position": [0, 0, -5]}));
+    let cut = e.call("add_primitive", json!({"shape": "cube", "name": "WindowCut", "size": 0.8, "position": [0, 0, -5]}));
+    let wid = base.data["object_id"].as_u64().unwrap();
+    let cid = cut.data["object_id"].as_u64().unwrap();
+    let bm = e.call("add_modifier", json!({"object_id": wid, "modifier": {"type": "boolean", "operation": "subtract", "cutter_object_id": cid}}));
+    assert!(bm.ok, "{}", bm.message);
+    let vol_cut = crate::modeling::signed_volume(&e.scene.objects.iter().find(|o| o.id == wid).unwrap().mesh);
+    assert!(vol_cut < 7.6, "expected hole carved, vol={vol_cut}");
+
+    // Move cutter far away: live boolean automatically restores full volume (~8.0)!
+    assert!(e.call("transform_object", json!({"object_id": cid, "position": [10, 0, -5]})).ok);
+    let vol_restored = crate::modeling::signed_volume(&e.scene.objects.iter().find(|o| o.id == wid).unwrap().mesh);
+    assert!((vol_restored - 8.0).abs() < 0.05, "expected full cube volume, vol={vol_restored}");
+
+    // 5) Project round-trip preserves recipe and modifiers, then apply_modifiers bakes them.
+    let path = std::env::temp_dir().join("parametric_modifiers_roundtrip.spatial.json");
+    project::save(&path, &e.scene, &e.camera).unwrap();
+    let loaded = project::load(&path).unwrap();
+    assert!(loaded.scene.objects.iter().find(|o| o.id == sid).unwrap().recipe.is_some());
+    assert_eq!(loaded.scene.objects.iter().find(|o| o.id == sid).unwrap().modifiers.len(), 2);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(project::backup_path(&path));
+
+    let app = e.call("apply_modifiers", json!({"object_id": sid}));
+    assert!(app.ok, "{}", app.message);
+    assert!(e.scene.objects.iter().find(|o| o.id == sid).unwrap().recipe.is_none());
+    assert!(e.scene.objects.iter().find(|o| o.id == sid).unwrap().modifiers.is_empty());
+
+    let tools = crate::mcp::mcp_tool_definitions();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for t in ["update_part_recipe", "set_modifiers", "add_modifier", "remove_modifier", "apply_modifiers"] {
+        assert!(names.contains(&t), "missing schema for {t}");
+    }
+}

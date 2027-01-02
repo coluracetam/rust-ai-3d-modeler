@@ -144,6 +144,8 @@ pub fn summarize_scene(
                 "emission_strength": obj.emission_strength,
                 "local_bounds_min": min_p.to_array(),
                 "local_bounds_max": max_p.to_array(),
+                "recipe": obj.recipe.as_ref().map(crate::parametric::recipe_summary),
+                "modifiers": &obj.modifiers,
             })
         })
         .collect();
@@ -829,6 +831,9 @@ fn dispatch(
                 obj.transform.translation = pos;
                 obj.transform.rotation_deg = rot;
                 obj.transform.scale = scale;
+                if shape != "voxel_sphere" && shape != "voxel" {
+                    obj.recipe = Some(crate::parametric::generator_recipe("primitive", args));
+                }
                 let id = obj.id;
                 let name = obj.name.clone();
                 ui_state.status_message = format!("MCP added '{name}' (ID {id})");
@@ -1040,6 +1045,10 @@ fn dispatch(
             let obj = &mut scene.objects[idx];
             obj.transform.translation = parse_vec3(&args["position"], Vec3::ZERO);
             obj.transform.rotation_deg = parse_vec3(&args["rotation_deg"], Vec3::ZERO);
+            obj.recipe = Some(crate::parametric::generator_recipe(
+                if req.tool == "add_lathe" { "lathe" } else { "sweep" },
+                args,
+            ));
             ui_state.status_message = format!("Added '{}'", obj.name);
             IpcResponse::success(
                 format!("Added '{}' (object_id={})", obj.name, obj.id),
@@ -1128,15 +1137,18 @@ fn dispatch(
                 obj.visible = vis;
             }
 
+            let obj_id = obj.id;
+            let obj_name = obj.name.clone();
             let data = json!({
-                "object_id": obj.id,
-                "name": obj.name,
+                "object_id": obj_id,
+                "name": obj_name,
                 "position": obj.transform.translation.to_array(),
                 "rotation_deg": obj.transform.rotation_deg.to_array(),
                 "scale": obj.transform.scale.to_array(),
             });
-            ui_state.status_message = format!("MCP transformed '{}'", obj.name);
-            IpcResponse::success(format!("Updated transform for '{}'", obj.name), data)
+            crate::parametric::refresh_dependents(scene, obj_id);
+            ui_state.status_message = format!("MCP transformed '{obj_name}'");
+            IpcResponse::success(format!("Updated transform for '{obj_name}'"), data)
         }
 
         "set_material" | "texture_and_bake" => {
@@ -1468,6 +1480,18 @@ fn dispatch(
                 },
             }
 
+            if !matches!(
+                op.as_str(),
+                "select_by_normal"
+                    | "select_all"
+                    | "clear_selection"
+                    | "invert_selection"
+                    | "grow_selection"
+                    | "shrink_selection"
+            ) {
+                obj.recipe = None;
+                obj.modifiers.clear();
+            }
             ui_state.status_message = format!("MCP mesh edit '{op}' on '{}'", obj.name);
             IpcResponse::success(
                 if op_detail.is_empty() {

@@ -95,6 +95,16 @@ pub fn object_hash(object: &SceneObject) -> u64 {
     format!("{:?}", object.pattern).hash(&mut h);
     hash_floats(&mut h, object.secondary_color);
     hash_floats(&mut h, object.emission_color);
+    if let Some(recipe) = &object.recipe {
+        if let Ok(s) = serde_json::to_string(recipe) {
+            s.hash(&mut h);
+        }
+    }
+    if !object.modifiers.is_empty() {
+        if let Ok(s) = serde_json::to_string(&object.modifiers) {
+            s.hash(&mut h);
+        }
+    }
     h.finish()
 }
 

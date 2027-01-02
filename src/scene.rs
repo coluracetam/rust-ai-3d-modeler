@@ -167,6 +167,12 @@ pub struct SceneObject {
     /// Images projected onto the part (titles, labels, signs), lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<crate::texture::TextureLayer>,
+    /// Optional non-destructive recipe that generates the base mesh before `modifiers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<crate::parametric::PartRecipe>,
+    /// Optional non-destructive modifier stack evaluated after `recipe`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<crate::parametric::Modifier>,
 }
 
 impl SceneObject {
@@ -189,6 +195,8 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            recipe: None,
+            modifiers: Vec::new(),
         }
     }
 
@@ -212,6 +220,8 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            recipe: None,
+            modifiers: Vec::new(),
         }
     }
 
