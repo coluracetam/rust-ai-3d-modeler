@@ -40,7 +40,18 @@ impl SceneSaver {
             .name("scene-autosave".into())
             .spawn(move || {
                 while let Ok((mut scene, camera)) = rx.recv() {
-                    let _ = result_tx.send(save(&mut scene, &camera));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        save(&mut scene, &camera)
+                    }))
+                    .unwrap_or_else(|payload| {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unexpected panic");
+                        Err(format!("Autosave failed: {msg}"))
+                    });
+                    let _ = result_tx.send(result);
                 }
             })
             .ok();
@@ -67,12 +78,27 @@ impl SceneSaver {
     /// Collect finished saves and start a due one. Returns errors to show to the user.
     pub fn poll(&mut self, scene: &mut Scene, camera: &OrbitCamera) -> Vec<String> {
         let mut errors = Vec::new();
-        while let Ok(result) = self.results.try_recv() {
-            self.in_flight = false;
-            if let Err(e) = result {
-                errors.push(e);
-                self.due
-                    .get_or_insert_with(|| Instant::now() + RETRY_AFTER_ERROR);
+        loop {
+            match self.results.try_recv() {
+                Ok(result) => {
+                    self.in_flight = false;
+                    if let Err(e) = result {
+                        errors.push(e);
+                        self.due
+                            .get_or_insert_with(|| Instant::now() + RETRY_AFTER_ERROR);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.in_flight || self.tx.is_some() {
+                        self.in_flight = false;
+                        self.tx = None;
+                        errors.push("Autosave worker stopped unexpectedly".into());
+                        self.due
+                            .get_or_insert_with(|| Instant::now() + RETRY_AFTER_ERROR);
+                    }
+                    break;
+                }
             }
         }
         if self.in_flight || self.due.is_none_or(|due| Instant::now() < due) {
@@ -82,10 +108,13 @@ impl SceneSaver {
         scene.last_camera = Some(camera.clone());
         match &self.tx {
             Some(tx) if tx.send((scene.clone(), camera.clone())).is_ok() => self.in_flight = true,
-            // No worker thread: save inline rather than not at all.
+            // No worker thread (or it exited): save inline rather than not at all.
             _ => {
+                self.tx = None;
                 if let Err(e) = (self.save)(scene, camera) {
                     errors.push(e);
+                    self.due
+                        .get_or_insert_with(|| Instant::now() + RETRY_AFTER_ERROR);
                 }
             }
         }
@@ -104,15 +133,24 @@ impl SceneSaver {
     /// Finish any in-flight save and write pending changes now (on exit).
     pub fn flush(&mut self, scene: &mut Scene, camera: &OrbitCamera) -> Result<(), String> {
         self.tx = None;
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let panicked = self
+            .worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err());
+        let was_in_flight = self.in_flight;
+        let mut saw_ok = false;
         let mut result = Ok(());
         while let Ok(r) = self.results.try_recv() {
-            if r.is_err() {
-                self.due = Some(Instant::now());
+            match r {
+                Ok(()) => saw_ok = true,
+                Err(e) => {
+                    self.due = Some(Instant::now());
+                    result = result.and(Err(e));
+                }
             }
-            result = result.and(r);
+        }
+        if panicked || (was_in_flight && !saw_ok) {
+            self.due = Some(Instant::now());
         }
         self.in_flight = false;
         if self.due.take().is_some() {
@@ -193,10 +231,44 @@ mod tests {
             "flush writes pending changes"
         );
         assert!(!saver.pending());
-        // After flush the worker is gone; later saves still happen inline.
+        // After flush the worker is gone; later saves still happen inline and retry on error.
+        scene.project_name = "fail".into();
         saver.request();
         saver.due = Some(Instant::now());
+        assert_eq!(saver.poll(&mut scene, &camera), vec!["disk full".to_string()]);
+        assert!(saver.pending(), "failed inline save must schedule a retry");
+
+        scene.project_name = "ok".into();
+        saver.due = Some(Instant::now());
         assert!(saver.poll(&mut scene, &camera).is_empty());
-        assert_eq!(SAVES.load(Ordering::SeqCst), before + 2);
+        assert_eq!(SAVES.load(Ordering::SeqCst), before + 3);
+    }
+
+    fn panicking_then_ok_save(scene: &mut Scene, _: &OrbitCamera) -> Result<(), String> {
+        if scene.project_name == "panic" {
+            panic!("simulated save panic");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_panic_is_reported_and_recovered_on_flush() {
+        let camera = OrbitCamera::default();
+        let mut scene = Scene::empty();
+        scene.project_name = "panic".into();
+        let mut saver = SceneSaver::new(panicking_then_ok_save);
+        saver.request();
+        saver.due = Some(Instant::now());
+        let start = Instant::now();
+        let mut errors = Vec::new();
+        while errors.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            errors.extend(saver.poll(&mut scene, &camera));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(errors.iter().any(|e| e.contains("simulated save panic")), "{errors:?}");
+        assert!(saver.pending(), "panicked save must schedule retry");
+        scene.project_name = "ok".into();
+        assert!(saver.flush(&mut scene, &camera).is_ok());
+        assert!(!saver.pending());
     }
 }

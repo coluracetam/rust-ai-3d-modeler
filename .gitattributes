@@ -1,0 +1,4 @@
+# Same line endings everywhere: `sh` can't run scripts/mcp.sh with Windows ones, and a test compares
+# docs/tools.html with what the app writes.
+* text=auto eol=lf
+*.cmd text eol=crlf
