@@ -1641,7 +1641,7 @@ mod tests {
         w.agent("library_edit_collection", json!({"collection": "Fortress/Props", "new_name": "Items"}));
         assert_eq!(w.editor.ui.library.notes.on, Some(folder.clone()));
         w.key(Key::Enter, Modifiers::COMMAND);
-        assert_eq!(places(&w), [folder.clone()]);
+        assert_eq!(places(&w), std::slice::from_ref(&folder));
 
         // An asset that is moved, and a new one with its old name, which is not meant.
         let asset = w.editor.ui.library.sections[0].subsections[0].assets[0].reference();

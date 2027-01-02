@@ -40,12 +40,22 @@ jobs:
           - name: Build (Windows)
             os: windows-latest
             command: cargo build --locked
+          - name: Clippy (Linux)
+            os: ubuntu-latest
+            command: cargo clippy --all-targets --locked -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::perf
+          - name: Test (macOS)
+            os: macos-latest
+            command: cargo test --locked
+          - name: Build (macOS)
+            os: macos-latest
+            command: cargo build --locked
     steps:
       - uses: actions/checkout@v7
       - name: Update Rust
         run: |
           rustup update --no-self-update stable
           rustup default stable
+          rustup component add clippy
       - uses: actions/cache@v6
         with:
           path: |

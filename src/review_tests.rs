@@ -1750,7 +1750,7 @@ fn a_box_comment_keeps_what_was_picked_and_takes_in_what_is_new() {
     let id = e.scene.add_comment_for_selection("Make it red", 0.3).unwrap().id;
     let ids: Vec<u64> = e.scene.objects.iter().map(|o| o.id).collect();
     let roof = place("Roof", "left tower roof", 6);
-    assert_eq!(places(&mut e), [roof.clone()]);
+    assert_eq!(places(&mut e), std::slice::from_ref(&roof));
 
     // Locating it selects the same places, not the whole box, and saving keeps all of it.
     e.scene.clear_all_selections();
@@ -1759,7 +1759,7 @@ fn a_box_comment_keeps_what_was_picked_and_takes_in_what_is_new() {
     assert!(e.scene.selection_volume.is_some());
     e.scene = serde_json::from_str(&serde_json::to_string(&e.scene).unwrap()).unwrap();
     e.scene.objects[2].visible = true;
-    assert_eq!(places(&mut e), [roof.clone()], "a part that was hidden then is not new");
+    assert_eq!(places(&mut e), std::slice::from_ref(&roof), "a part that was hidden then is not new");
 
     // Something built in the box since belongs to it. A picked part that is hidden still counts.
     assert!(e.call("add_primitive", json!({"shape": "cube", "name": "Vase", "size": 0.5, "position": [1.5, 0.5, 0]})).ok);

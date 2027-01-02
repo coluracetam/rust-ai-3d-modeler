@@ -582,7 +582,7 @@ mod tests {
     fn vertex_colours_can_be_reset() {
         let mut e = Editor::new();
         assert!(e.call("paint_faces", json!({"color": [1, 0, 0], "exact": false})).ok);
-        assert!(e.scene.objects[1].mesh.colors.iter().any(|c| *c == [1.0, 0.0, 0.0]));
+        assert!(e.scene.objects[1].mesh.colors.contains(&[1.0, 0.0, 0.0]));
         assert!(e.call("set_material", json!({"reset_vertex_colors": true})).ok);
         assert!(e.scene.objects[1].mesh.colors.iter().all(|c| *c == [1.0; 3]));
     }

@@ -313,8 +313,8 @@ impl<'a> Bevel<'a> {
                             inward.push(self.normals[f].cross(along).normalize_or_zero());
                             beside.insert(either_way(edge));
                         } else if let Some(&next) = self.left.get(&(edge.1, edge.0)) {
-                            if !self.sector_of.contains_key(&(next, v)) {
-                                self.sector_of.insert((next, v), id);
+                            if let std::collections::hash_map::Entry::Vacant(e) = self.sector_of.entry((next, v)) {
+                                e.insert(id);
                                 queue.push(next);
                             }
                         } else {
