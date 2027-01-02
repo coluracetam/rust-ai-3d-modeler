@@ -152,7 +152,7 @@ pub fn save(path: &Path, scene: &Scene, camera: &OrbitCamera) -> Result<(), Stri
         scene: scene.clone(),
         camera: camera.clone(),
     };
-    let data = serde_json::to_vec(&project).map_err(|e| e.to_string())?;
+    let data = crate::texture::to_vec_pooled(&project)?;
     atomic_write(path, &data, true)
 }
 
@@ -208,7 +208,7 @@ fn resolve_relative_paths(scene: &mut Scene, path: &Path) {
 
 pub fn load(path: &Path) -> Result<Project, String> {
     let data = fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
-    if let Ok(mut project) = serde_json::from_slice::<Project>(&data) {
+    if let Ok(mut project) = crate::texture::from_slice_pooled::<Project>(&data) {
         if project.format_version != 1 {
             return Err("Unsupported project version".into());
         }
@@ -221,7 +221,7 @@ pub fn load(path: &Path) -> Result<Project, String> {
         return Ok(project);
     }
     let mut scene: Scene =
-        serde_json::from_slice(&data).map_err(|e| format!("Invalid project: {e}"))?;
+        crate::texture::from_slice_pooled(&data).map_err(|e| format!("Invalid project: {e}"))?;
     scene.validate()?;
     validate_scene_cameras(&scene)?;
     scene.preview_revision = None;
@@ -456,7 +456,7 @@ pub fn create_project(
         }
         let text = path.to_string_lossy().into_owned();
         project.scene.project_path = Some(text.clone());
-        let bytes = serde_json::to_vec(&project).map_err(|e| e.to_string())?;
+        let bytes = crate::texture::to_vec_pooled(&project)?;
         // A hard link publishes the complete file and fails if another writer claimed the name.
         // Fall back to `create_new` on filesystems (e.g. FAT32/exFAT/FUSE) without hard-link support.
         let publish = write_atomically(&path, &bytes, |temp| match fs::hard_link(temp, &path) {

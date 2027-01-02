@@ -4,10 +4,12 @@
 //! baker and the tests all evaluate a layer the same way (`TextureLayer::sample`).
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Layers per part. The viewport shader has this many slots.
-pub const MAX_LAYERS: usize = 4;
+pub const MAX_LAYERS: usize = 16;
 /// Longest side of a layer image, in pixels.
 pub const MAX_IMAGE_SIDE: u32 = 2048;
 
@@ -86,6 +88,22 @@ impl TextureImage {
         Self::new(rgba.width(), rgba.height(), rgba.into_raw())
     }
 
+    /// Stable 128-bit content hash (32 lowercase hex chars) over dimensions and RGBA pixels.
+    pub fn content_hash(&self) -> String {
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut h = OFFSET;
+        for b in self.width.to_le_bytes().into_iter().chain(self.height.to_le_bytes()) {
+            h ^= b as u128;
+            h = h.wrapping_mul(PRIME);
+        }
+        for &b in &self.rgba {
+            h ^= b as u128;
+            h = h.wrapping_mul(PRIME);
+        }
+        format!("{h:032x}")
+    }
+
     /// Bilinear sample at `u`, `v` in 0..1 (0, 0 = top-left): linear RGB and alpha.
     pub fn sample(&self, u: f32, v: f32) -> [f32; 4] {
         let x = (u * self.width as f32 - 0.5).clamp(0.0, self.width as f32 - 1.0);
@@ -120,23 +138,174 @@ fn linear_to_srgb8(c: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
-/// Stored in project and asset files as `"png:<base64>"`.
-mod png_text {
-    use super::TextureImage;
+#[derive(Default)]
+struct SerializePool {
+    /// Content hash -> `"png:<base64>"`, ordered deterministically for stable file output.
+    images: BTreeMap<String, String>,
+    /// Pointer identity cache so repeated `Arc<TextureImage>` avoids re-hashing pixels.
+    by_ptr: HashMap<(usize, u32, u32), String>,
+}
+
+thread_local! {
+    static SERIALIZE_POOL: RefCell<Option<SerializePool>> = const { RefCell::new(None) };
+    static DESERIALIZE_POOL: RefCell<Option<HashMap<String, Arc<TextureImage>>>> = const { RefCell::new(None) };
+}
+
+struct SerializePoolGuard(Option<SerializePool>);
+
+impl SerializePoolGuard {
+    fn enter() -> Self {
+        let prev = SERIALIZE_POOL.with(|slot| slot.borrow_mut().replace(SerializePool::default()));
+        Self(prev)
+    }
+
+    fn finish(mut self) -> BTreeMap<String, String> {
+        let current = SERIALIZE_POOL.with(|slot| {
+            let prev = self.0.take();
+            std::mem::replace(&mut *slot.borrow_mut(), prev)
+        });
+        current.map(|p| p.images).unwrap_or_default()
+    }
+}
+
+impl Drop for SerializePoolGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            SERIALIZE_POOL.with(|slot| *slot.borrow_mut() = Some(prev));
+        } else {
+            SERIALIZE_POOL.with(|slot| {
+                // Only clear if finish() did not already restore `None`.
+                let _ = slot.borrow_mut().take();
+            });
+        }
+    }
+}
+
+struct DeserializePoolGuard(Option<HashMap<String, Arc<TextureImage>>>);
+
+impl DeserializePoolGuard {
+    fn enter(pool: HashMap<String, Arc<TextureImage>>) -> Self {
+        let prev = DESERIALIZE_POOL.with(|slot| slot.borrow_mut().replace(pool));
+        Self(prev)
+    }
+}
+
+impl Drop for DeserializePoolGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        DESERIALIZE_POOL.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+fn encode_png_data_uri(image: &TextureImage) -> Result<String, String> {
     use base64::Engine;
+    let png = image.to_png()?;
+    Ok(format!("png:{}", base64::engine::general_purpose::STANDARD.encode(png)))
+}
+
+fn decode_png_data_uri(text: &str) -> Result<TextureImage, String> {
+    use base64::Engine;
+    let data = text.strip_prefix("png:").ok_or_else(|| "expected a png: image".to_string())?;
+    let png = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
+    TextureImage::from_png(&png)
+}
+
+/// Serialize a JSON object while deduplicating `TextureLayer` images into a top-level
+/// `"image_pool"` map referenced via `"ref:<hash>"`.
+pub fn to_vec_pooled<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let guard = SerializePoolGuard::enter();
+    let result = serde_json::to_vec(value).map_err(|e| e.to_string());
+    let pool = guard.finish();
+    let mut bytes = result?;
+    if !pool.is_empty() && bytes.last() == Some(&b'}') {
+        bytes.pop();
+        if bytes.last() != Some(&b'{') {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(b"\"image_pool\":");
+        serde_json::to_writer(&mut bytes, &pool).map_err(|e| e.to_string())?;
+        bytes.push(b'}');
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct ImagePoolHeader {
+    #[serde(default)]
+    image_pool: BTreeMap<String, String>,
+}
+
+/// Deserialize a JSON value supporting both pooled `"image_pool"` / `"ref:<hash>"` entries
+/// (sharing `Arc<TextureImage>` across references) and legacy inline `"png:<base64>"` layers.
+pub fn from_slice_pooled<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let has_pool = bytes.windows(12).any(|w| w == b"\"image_pool\"");
+    if !has_pool {
+        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
+    }
+    let header: ImagePoolHeader = match serde_json::from_slice(bytes) {
+        Ok(h) => h,
+        Err(_) => return serde_json::from_slice(bytes).map_err(|e| e.to_string()),
+    };
+    if header.image_pool.is_empty() {
+        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
+    }
+    let mut decoded = HashMap::with_capacity(header.image_pool.len());
+    for (hash, encoded) in header.image_pool {
+        let img = decode_png_data_uri(&encoded)
+            .map_err(|e| format!("Invalid image_pool entry '{hash}': {e}"))?;
+        decoded.insert(hash, Arc::new(img));
+    }
+    let _guard = DeserializePoolGuard::enter(decoded);
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// Stored in project and asset files as `"ref:<hash>"` (when pooled) or inline `"png:<base64>"`.
+mod png_text {
+    use super::{DESERIALIZE_POOL, SERIALIZE_POOL, TextureImage, decode_png_data_uri, encode_png_data_uri};
     use serde::{Deserialize, Deserializer, Serializer};
     use std::sync::Arc;
 
     pub fn serialize<S: Serializer>(image: &Arc<TextureImage>, s: S) -> Result<S::Ok, S::Error> {
-        let png = image.to_png().map_err(serde::ser::Error::custom)?;
-        s.serialize_str(&format!("png:{}", base64::engine::general_purpose::STANDARD.encode(png)))
+        let pooled = SERIALIZE_POOL.with(|slot| -> Result<Option<String>, String> {
+            let mut borrow = slot.borrow_mut();
+            let Some(pool) = borrow.as_mut() else {
+                return Ok(None);
+            };
+            let ptr_key = (Arc::as_ptr(image) as usize, image.width, image.height);
+            let hash = if let Some(existing) = pool.by_ptr.get(&ptr_key) {
+                existing.clone()
+            } else {
+                let h = image.content_hash();
+                pool.by_ptr.insert(ptr_key, h.clone());
+                h
+            };
+            if !pool.images.contains_key(&hash) {
+                let encoded = encode_png_data_uri(image)?;
+                pool.images.insert(hash.clone(), encoded);
+            }
+            Ok(Some(format!("ref:{hash}")))
+        }).map_err(serde::ser::Error::custom)?;
+        if let Some(reference) = pooled {
+            s.serialize_str(&reference)
+        } else {
+            let encoded = encode_png_data_uri(image).map_err(serde::ser::Error::custom)?;
+            s.serialize_str(&encoded)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<TextureImage>, D::Error> {
         let text = String::deserialize(d)?;
-        let data = text.strip_prefix("png:").ok_or_else(|| serde::de::Error::custom("expected a png: image"))?;
-        let png = base64::engine::general_purpose::STANDARD.decode(data).map_err(serde::de::Error::custom)?;
-        TextureImage::from_png(&png).map(Arc::new).map_err(serde::de::Error::custom)
+        if let Some(hash) = text.strip_prefix("ref:") {
+            let found = DESERIALIZE_POOL.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|pool| pool.get(hash).map(Arc::clone))
+            });
+            return found.ok_or_else(|| {
+                serde::de::Error::custom(format!("Unknown image_pool reference: {hash}"))
+            });
+        }
+        decode_png_data_uri(&text).map(Arc::new).map_err(serde::de::Error::custom)
     }
 }
 
@@ -509,5 +678,65 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded, Ok((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)));
         assert!(refused.unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn pooled_serialization_deduplicates_identical_images_and_shares_arc() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let i = ((y * 64 + x) * 4) as usize;
+                rgba[i] = (x.wrapping_mul(17) ^ y.wrapping_mul(31)) as u8;
+                rgba[i + 1] = (x.wrapping_mul(29).wrapping_add(y.wrapping_mul(13))) as u8;
+                rgba[i + 2] = (x.wrapping_add(y).wrapping_mul(7)) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        let img = Arc::new(TextureImage::new(64, 64, rgba.clone()).unwrap());
+        // Include both shared Arcs and a distinct Arc with identical pixels.
+        let img_dup = Arc::new(TextureImage::new(64, 64, rgba).unwrap());
+        let layer_with = |name: &str, image: Arc<TextureImage>| TextureLayer {
+            name: name.into(),
+            image,
+            origin: Vec3::new(-0.5, 0.5, 0.5),
+            u_axis: Vec3::new(1.0, 0.0, 0.0),
+            v_axis: Vec3::new(0.0, -1.0, 0.0),
+            depth: 0.05,
+            opacity: 1.0,
+        };
+        #[derive(Serialize, Deserialize)]
+        struct Bundle {
+            layers: Vec<TextureLayer>,
+        }
+        let bundle = Bundle {
+            layers: (0..6)
+                .map(|i| layer_with(&format!("l{i}"), if i == 5 { Arc::clone(&img_dup) } else { Arc::clone(&img) }))
+                .collect(),
+        };
+        let plain = serde_json::to_vec(&bundle).unwrap();
+        let pooled = to_vec_pooled(&bundle).unwrap();
+        let pooled_again = to_vec_pooled(&bundle).unwrap();
+        assert_eq!(pooled, pooled_again, "pooled serialization must be deterministic");
+        assert!(
+            pooled.len() * 2 < plain.len(),
+            "expected pooled ({} B) < 50% of plain ({} B)",
+            pooled.len(),
+            plain.len()
+        );
+        let text = std::str::from_utf8(&pooled).unwrap();
+        assert!(text.contains("\"image_pool\""));
+        assert!(text.contains("\"ref:"));
+
+        let restored: Bundle = from_slice_pooled(&pooled).unwrap();
+        assert_eq!(restored.layers.len(), 6);
+        for layer in &restored.layers[1..] {
+            assert!(Arc::ptr_eq(&restored.layers[0].image, &layer.image));
+        }
+        assert_eq!(restored.layers[0].image, img);
+
+        // Legacy inline `"png:"` files still deserialize through `from_slice_pooled`.
+        let legacy: Bundle = from_slice_pooled(&plain).unwrap();
+        assert_eq!(legacy.layers.len(), 6);
+        assert_eq!(legacy.layers[0].image, img);
     }
 }

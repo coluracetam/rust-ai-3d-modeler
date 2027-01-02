@@ -847,7 +847,7 @@ fn write_asset(root: &Path, mut objects: Vec<SceneObject>, options: SaveOptions)
         objects,
         id: meta.id.clone(),
     };
-    let bytes = serde_json::to_vec(&asset).map_err(|e| e.to_string())?;
+    let bytes = crate::texture::to_vec_pooled(&asset)?;
     if let Some(replaced) = replaced {
         // Saving the same model again is no new version.
         if known && fs::read(&path).is_ok_and(|now| now == bytes) {
@@ -980,7 +980,7 @@ pub fn restore_version(root: &Path, info: &AssetInfo, version: &Version) -> Resu
 pub fn load_asset(info: &AssetInfo) -> Result<Asset, String> {
     let bytes = fs::read(&info.path).map_err(|e| format!("Could not open {}: {e}", info.path))?;
     let mut asset: Asset =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid asset file {}: {e}", info.path))?;
+        crate::texture::from_slice_pooled(&bytes).map_err(|e| format!("Invalid asset file {}: {e}", info.path))?;
     if asset.format_version != 1 {
         return Err("Unsupported asset version".into());
     }

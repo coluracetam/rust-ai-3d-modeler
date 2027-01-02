@@ -1156,20 +1156,23 @@ fn text_and_images_go_on_a_part_without_adding_geometry() {
     assert!(layer.image.width > layer.image.height, "drawn along the long edge");
     assert!(layer.image.rgba.chunks_exact(4).all(|p| p[3] == 255));
 
-    // Reusing a name replaces the layer; four is the limit; clearing and undo work.
+    // Reusing a name replaces the layer; MAX_LAYERS is the limit; clearing and undo work.
     assert!(e.call("set_texture", json!({ "object_id": id, "text": "New", "side": "top", "layer": "spine" })).ok);
     assert_eq!(e.scene.objects[0].textures.len(), 2);
     assert_eq!(e.scene.objects[0].textures[1].normal(), Vec3::Y);
-    for name in ["a", "b"] {
-        assert!(e.call("set_texture", json!({ "object_id": id, "text": name, "side": "back" })).ok);
+    let max_layers = crate::texture::MAX_LAYERS;
+    for i in 2..max_layers {
+        let name = format!("layer_{i}");
+        assert!(e.call("set_texture", json!({ "object_id": id, "text": name, "side": "back", "resolution": 16 })).ok);
     }
-    assert!(!e.call("set_texture", json!({ "object_id": id, "text": "c", "side": "back" })).ok);
+    assert_eq!(e.scene.objects[0].textures.len(), max_layers);
+    assert!(!e.call("set_texture", json!({ "object_id": id, "text": "overflow", "side": "back", "resolution": 16 })).ok);
     assert!(!e.call("set_texture", json!({ "object_id": id, "side": "front" })).ok, "needs text or an image");
     assert!(!e.call("set_texture", json!({ "object_id": id, "text": "x", "side": "inside" })).ok);
-    assert!(e.call("set_texture", json!({ "object_id": id, "clear": true, "layer": "a" })).ok);
-    assert_eq!(e.scene.objects[0].textures.len(), 3);
+    assert!(e.call("set_texture", json!({ "object_id": id, "clear": true, "layer": "layer_2" })).ok);
+    assert_eq!(e.scene.objects[0].textures.len(), max_layers - 1);
     assert!(e.call("undo", json!({})).ok);
-    assert_eq!(e.scene.objects[0].textures.len(), 4);
+    assert_eq!(e.scene.objects[0].textures.len(), max_layers);
 
     // With no side, the selected faces say where it goes (face 5 is selected in this scene).
     let normal = e.scene.objects[0].mesh.face_normal(5);
