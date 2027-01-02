@@ -16,7 +16,7 @@ struct ObjectUniforms {
     inspection: vec4<f32>,
     // x = number of image layers
     layer_info: vec4<f32>,
-    layers: array<ImageLayer, 4>,
+    layers: array<ImageLayer, 16>,
 };
 
 // An image projected onto the part from a rectangle in its local space (see texture.rs).

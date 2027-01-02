@@ -60,7 +60,7 @@ pub struct ObjectUniforms {
     /// x = number of image layers.
     pub layer_info: [f32; 4],
     /// Five vec4 per layer: origin+opacity, u+depth, v, normal, atlas rect (shader `ImageLayer`).
-    pub layers: [[f32; 4]; 20],
+    pub layers: [[f32; 4]; 80],
 }
 
 /// A part's image layers on the GPU: one atlas texture and the uniform rows that place them.
@@ -79,8 +79,8 @@ fn layer_atlas_key(layers: &[crate::texture::TextureLayer]) -> Vec<(usize, u32, 
         .collect()
 }
 
-fn layer_uniforms(layers: &[crate::texture::TextureLayer], rects: &[[f32; 4]]) -> ([f32; 4], [[f32; 4]; 20]) {
-    let mut rows = [[0.0_f32; 4]; 20];
+fn layer_uniforms(layers: &[crate::texture::TextureLayer], rects: &[[f32; 4]]) -> ([f32; 4], [[f32; 4]; 80]) {
+    let mut rows = [[0.0_f32; 4]; 80];
     let count = layers.len().min(crate::texture::MAX_LAYERS).min(rects.len());
     for (i, layer) in layers.iter().take(count).enumerate() {
         let n = layer.normal();
@@ -341,7 +341,7 @@ impl Renderer3D {
             emission: [0.0, 0.0, 0.0, 0.0],
             inspection: [1.0, 0.0, 0.0, 0.0],
             layer_info: [0.0; 4],
-            layers: [[0.0; 4]; 20],
+            layers: [[0.0; 4]; 80],
         };
         // Parts without image layers bind this one-pixel texture.
         let blank_layers = device
@@ -874,12 +874,12 @@ impl Renderer3D {
         emission_strength: f32,
         opacity: f32,
         glow: f32,
-        layers: Option<(&wgpu::TextureView, [f32; 4], [[f32; 4]; 20])>,
+        layers: Option<(&wgpu::TextureView, [f32; 4], [[f32; 4]; 80])>,
     ) -> wgpu::BindGroup {
         let normal_mat = model.inverse().transpose();
         let (atlas, layer_info, layer_rows) = match layers {
             Some((view, info, rows)) => (view, info, rows),
-            None => (&self.blank_layers, [0.0; 4], [[0.0; 4]; 20]),
+            None => (&self.blank_layers, [0.0; 4], [[0.0; 4]; 80]),
         };
         let u = ObjectUniforms {
             layer_info,
@@ -917,8 +917,8 @@ impl Renderer3D {
         })
     }
 
-    /// Makes sure the part's image layers are on the GPU as one atlas (a 2x2 grid of cells
-    /// with a gutter, so neighbours never bleed into each other).
+    /// Makes sure the part's image layers are on the GPU as one atlas (a square-ish grid of cells
+    /// with a gutter, so neighbours never bleed into each other, clamped to the device limit).
     fn refresh_layer_atlas(
         &mut self,
         device: &wgpu::Device,
@@ -933,27 +933,43 @@ impl Renderer3D {
             return;
         }
         const GUTTER: u32 = 2;
-        let cell_w = layers.iter().map(|l| l.image.width).max().unwrap_or(1) + GUTTER;
-        let cell_h = layers.iter().map(|l| l.image.height).max().unwrap_or(1) + GUTTER;
-        let columns = if layers.len() > 1 { 2 } else { 1 };
+        let columns = (layers.len() as f32).sqrt().ceil().max(1.0) as u32;
         let rows = (layers.len() as u32).div_ceil(columns).max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(GUTTER + 1);
+        let max_cell_w = (max_dim / columns).saturating_sub(GUTTER).max(1);
+        let max_cell_h = (max_dim / rows).saturating_sub(GUTTER).max(1);
+        let raw_cell_w = layers.iter().map(|l| l.image.width).max().unwrap_or(1);
+        let raw_cell_h = layers.iter().map(|l| l.image.height).max().unwrap_or(1);
+        let inner_w = raw_cell_w.min(max_cell_w);
+        let inner_h = raw_cell_h.min(max_cell_h);
+        let cell_w = inner_w + GUTTER;
+        let cell_h = inner_h + GUTTER;
         let (width, height) = (cell_w * columns, cell_h * rows);
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut rects = Vec::new();
         for (i, layer) in layers.iter().enumerate() {
             let image = &layer.image;
+            let resized = (image.width > inner_w || image.height > inner_h).then(|| {
+                let src = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+                    .expect("validated TextureImage RGBA length");
+                image::DynamicImage::ImageRgba8(src).thumbnail(inner_w, inner_h).into_rgba8()
+            });
+            let (draw_w, draw_h, draw_rgba): (u32, u32, &[u8]) = match &resized {
+                Some(img) => (img.width(), img.height(), img.as_raw()),
+                None => (image.width, image.height, &image.rgba),
+            };
             let (x0, y0) = ((i as u32 % columns) * cell_w + GUTTER / 2, (i as u32 / columns) * cell_h + GUTTER / 2);
-            for row in 0..image.height {
-                let from = (row * image.width * 4) as usize;
+            for row in 0..draw_h {
+                let from = (row * draw_w * 4) as usize;
                 let to = (((y0 + row) * width + x0) * 4) as usize;
-                let len = (image.width * 4) as usize;
-                pixels[to..to + len].copy_from_slice(&image.rgba[from..from + len]);
+                let len = (draw_w * 4) as usize;
+                pixels[to..to + len].copy_from_slice(&draw_rgba[from..from + len]);
             }
             rects.push([
                 (x0 as f32 + 0.5) / width as f32,
                 (y0 as f32 + 0.5) / height as f32,
-                (image.width as f32 - 1.0).max(0.0) / width as f32,
-                (image.height as f32 - 1.0).max(0.0) / height as f32,
+                (draw_w as f32 - 1.0).max(0.0) / width as f32,
+                (draw_h as f32 - 1.0).max(0.0) / height as f32,
             ]);
         }
         let texture = device.create_texture_with_data(
@@ -2365,5 +2381,51 @@ mod tests {
             submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
         }
         assert!(painter.texture(&id).is_none(), "it is released in the end");
+    }
+
+    #[test]
+    fn part_supports_more_than_four_image_layers() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut scene = Scene::empty();
+        let idx = scene.add_mesh_object("Wall", crate::mesh::Mesh::cube(2.0), [0.85, 0.85, 0.85]);
+        let colors = [
+            [220, 40, 40, 255],
+            [220, 140, 40, 255],
+            [220, 220, 40, 255],
+            [40, 120, 220, 255],
+            [160, 40, 220, 255],
+            [30, 220, 60, 255],
+        ];
+        for (i, rgba) in colors.into_iter().enumerate() {
+            let img = crate::texture::TextureImage::new(4, 4, rgba.repeat(16)).unwrap();
+            let offset = if i < 5 { -0.8 + i as f32 * 0.25 } else { -0.25 };
+            scene.objects[idx].textures.push(crate::texture::TextureLayer {
+                name: format!("layer_{i}"),
+                image: std::sync::Arc::new(img),
+                origin: Vec3::new(offset, 0.25, 1.0),
+                u_axis: Vec3::new(if i == 5 { 0.5 } else { 0.15 }, 0.0, 0.0),
+                v_axis: Vec3::new(0.0, -0.5, 0.0),
+                depth: 0.1,
+                opacity: 1.0,
+            });
+        }
+        scene.validate().unwrap();
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 3.5;
+        cam.aspect = 1.0;
+
+        let imgs = render_views_headless(&[cam], &scene, ViewportShading::StudioLit, false, false, 128, 128).unwrap();
+        let px = imgs[0].get_pixel(64, 64);
+        assert!(
+            px[1] > px[0].saturating_add(80) && px[1] > px[2].saturating_add(80),
+            "expected 6th green layer to render on +Z face, got {:?}",
+            px.0
+        );
     }
 }
