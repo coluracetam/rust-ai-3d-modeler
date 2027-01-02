@@ -24,6 +24,10 @@ pub const GEOMETRY: &[&str] = &[
     "scatter_object",
     "paint_faces",
     "set_texture",
+    "set_parent",
+    "set_pivot",
+    "instantiate_object",
+    "make_unique",
 ];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
@@ -66,10 +70,17 @@ fn round3(v: Vec3) -> [f32; 3] {
 }
 
 pub fn world_bounds(obj: &SceneObject) -> Option<(Vec3, Vec3)> {
+    world_bounds_with_matrix(obj, obj.transform.matrix())
+}
+
+pub fn world_bounds_in(scene: &Scene, obj: &SceneObject) -> Option<(Vec3, Vec3)> {
+    world_bounds_with_matrix(obj, scene.world_matrix_of(obj))
+}
+
+fn world_bounds_with_matrix(obj: &SceneObject, model: Mat4) -> Option<(Vec3, Vec3)> {
     if obj.mesh.positions.is_empty() {
         return None;
     }
-    let model = obj.transform.matrix();
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
     for &p in &obj.mesh.positions {
@@ -80,8 +91,8 @@ pub fn world_bounds(obj: &SceneObject) -> Option<(Vec3, Vec3)> {
     Some((min, max))
 }
 
-fn faces_world_bounds(obj: &SceneObject, faces: impl Iterator<Item = usize>) -> Option<(Vec3, Vec3)> {
-    let model = obj.transform.matrix();
+fn faces_world_bounds_in(scene: &Scene, obj: &SceneObject, faces: impl Iterator<Item = usize>) -> Option<(Vec3, Vec3)> {
+    let model = scene.world_matrix_of(obj);
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
     let mut any = false;
@@ -111,8 +122,8 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
         scene
             .objects
             .iter()
-            .filter(|o| o.visible)
-            .fold(None, |acc, o| merge(acc, world_bounds(o)))
+            .filter(|o| scene.is_effectively_visible(o))
+            .fold(None, |acc, o| merge(acc, world_bounds_in(scene, o)))
     };
     let what = args.get("frame").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
     match what.as_str() {
@@ -122,20 +133,20 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
             let mut b = None;
             for o in &scene.objects {
                 if !o.mesh.selected_faces.is_empty() {
-                    b = merge(b, faces_world_bounds(o, o.mesh.selected_faces.iter().copied()));
+                    b = merge(b, faces_world_bounds_in(scene, o, o.mesh.selected_faces.iter().copied()));
                 }
             }
             if b.is_none() {
                 b = scene.selection_volume.as_ref().map(|v| (v.min(), v.max()));
             }
             if b.is_none() {
-                b = scene.active_object().and_then(world_bounds);
+                b = scene.active_object().and_then(|o| world_bounds_in(scene, o));
             }
             b.map(Some).ok_or_else(|| "frame=selection but nothing is selected".to_string())
         }
         "object" => {
             let idx = resolve_object_index(scene, args).ok_or("frame=object needs object_id or name")?;
-            Ok(world_bounds(&scene.objects[idx]))
+            Ok(world_bounds_in(scene, &scene.objects[idx]))
         }
         "comment" => {
             let id = args
@@ -153,9 +164,9 @@ pub fn frame_bounds(scene: &Scene, args: &Value) -> Result<Option<(Vec3, Vec3)>,
                     b = merge(
                         b,
                         if t.selected_faces.is_empty() {
-                            world_bounds(o)
+                            world_bounds_in(scene, o)
                         } else {
-                            faces_world_bounds(o, t.selected_faces.iter().copied())
+                            faces_world_bounds_in(scene, o, t.selected_faces.iter().copied())
                         },
                     );
                 }
@@ -467,7 +478,7 @@ pub fn dispatch(
                 return Some(IpcResponse::error("No matching or active object; pass object_id or name"));
             };
             let obj = &scene.objects[idx];
-            let model = obj.transform.matrix();
+            let model = scene.world_matrix_of(obj);
             let normal_mat = model.inverse().transpose();
             let explicit: Option<Vec<usize>> = args.get("faces").and_then(|v| v.as_array()).map(|a| {
                 a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect()
@@ -497,7 +508,7 @@ pub fn dispatch(
             let limit = usize_arg(args, "max_faces", 60).min(2000);
             let offset = usize_arg(args, "offset", 0);
             let area: f32 = faces.iter().map(|&f| obj.mesh.face_area(f)).sum();
-            let bounds = faces_world_bounds(obj, faces.iter().copied());
+            let bounds = faces_world_bounds_in(scene, obj, faces.iter().copied());
             let listed: Vec<Value> = faces
                 .iter()
                 .skip(offset)
@@ -530,7 +541,7 @@ pub fn dispatch(
                 .iter()
                 .take(64)
                 .map(|group| {
-                    let b = faces_world_bounds(obj, group.iter().copied()).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+                    let b = faces_world_bounds_in(scene, obj, group.iter().copied()).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                     let n = group
                         .iter()
                         .map(|&f| obj.mesh.face_normal(f) * obj.mesh.face_area(f))
@@ -545,7 +556,7 @@ pub fn dispatch(
                     })
                 })
                 .collect();
-            let wb = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            let wb = world_bounds_in(scene, obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             let (lmin, lmax) = obj.mesh.bounds();
             IpcResponse::success(
                 format!("{} face(s) of '{}' ({scope})", total, obj.name),
@@ -592,7 +603,7 @@ pub fn dispatch(
             let Some(b) = other.and_then(|id| scene.objects.iter().position(|o| o.id == id)) else {
                 return Some(IpcResponse::error("other_object_id not found"));
             };
-            let (Some(ba), Some(bb)) = (world_bounds(&scene.objects[a]), world_bounds(&scene.objects[b])) else {
+            let (Some(ba), Some(bb)) = (world_bounds_in(scene, &scene.objects[a]), world_bounds_in(scene, &scene.objects[b])) else {
                 return Some(IpcResponse::error("One of the objects has no geometry"));
             };
             // Per axis: positive = gap between the boxes, negative = overlap depth.
@@ -642,8 +653,8 @@ pub fn dispatch(
                     .objects
                     .iter()
                     .enumerate()
-                    .filter(|(_, o)| o.visible)
-                    .filter_map(|(i, o)| world_bounds(o).map(|b| (i, b)))
+                    .filter(|(_, o)| scene.is_effectively_visible(o))
+                    .filter_map(|(i, o)| world_bounds_in(scene, o).map(|b| (i, b)))
                     .collect();
                 let scene_size = boxes
                     .iter()
@@ -739,8 +750,8 @@ pub fn dispatch(
                 return Some(IpcResponse::error("No matching or active object; pass object_id or name"));
             };
             scene.selected_object = Some(idx);
+            let model = scene.world_matrix_of(&scene.objects[idx]);
             let obj = &mut scene.objects[idx];
-            let model = obj.transform.matrix();
             let seed = args.get("seed_face").and_then(|v| v.as_u64()).map(|v| v as usize);
             let need_seed = |seed: Option<usize>, count: usize| -> Result<usize, String> {
                 match seed {
@@ -786,7 +797,7 @@ pub fn dispatch(
                 "normal" => {
                     let n = parse_vec3(&args["normal"], Vec3::Y).normalize_or_zero();
                     let local = if world {
-                        obj.transform.inverse_matrix().transform_vector3(n).normalize_or_zero()
+                        model.inverse().transform_vector3(n).normalize_or_zero()
                     } else {
                         n
                     };
@@ -836,9 +847,9 @@ pub fn dispatch(
                 obj.mesh.apply_face_set_selection(&set, additive, subtract);
             }
             let selected = obj.mesh.selected_faces.len();
-            let bounds = faces_world_bounds(obj, obj.mesh.selected_faces.iter().copied());
             let regions = obj.mesh.selected_components().len();
             let (id, name) = (obj.id, obj.name.clone());
+            let bounds = faces_world_bounds_in(scene, &scene.objects[idx], scene.objects[idx].mesh.selected_faces.iter().copied());
             crate::ui::update_pending_anchor_from_selection(scene);
             ui_state.status_message = format!("Agent selected {selected} face(s) on '{name}'");
             IpcResponse::success(
@@ -971,16 +982,24 @@ pub fn dispatch(
             if scene.objects[idx].voxel_grid.is_some() {
                 return Some(IpcResponse::error("Deformers work on mesh parts; run voxel_remesh first"));
             }
+            if let Some(mid) = scene.objects[idx].instance_of {
+                return Some(IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    scene.objects[idx].name
+                )));
+            }
             history.record(format!("MCP: deform {mode}"), scene);
             let obj = &mut scene.objects[idx];
             if !bool_arg(args, "selected_only", true) {
                 obj.mesh.selected_faces.clear();
             }
             let moved = tri!(ops::deform(&mut obj.mesh, axis, kind));
-            let b = world_bounds(obj).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            let obj_id = obj.id;
+            let obj_name = obj.name.clone();
+            let b = world_bounds_in(scene, &scene.objects[idx]).unwrap_or((Vec3::ZERO, Vec3::ZERO));
             IpcResponse::success(
-                format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
-                json!({"object_id": obj.id, "vertices_moved": moved, "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
+                format!("Applied {mode} to '{obj_name}' ({moved} vertices)"),
+                json!({"object_id": obj_id, "vertices_moved": moved, "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
             )
         }
 
@@ -988,11 +1007,11 @@ pub fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return Some(IpcResponse::error("No matching or active object found"));
             };
-            let Some(a) = world_bounds(&scene.objects[idx]) else {
+            let Some(a) = world_bounds_in(scene, &scene.objects[idx]) else {
                 return Some(IpcResponse::error("The object has no geometry"));
             };
             let target = match args.get("target_object_id").and_then(|v| v.as_u64()) {
-                Some(id) => match scene.objects.iter().find(|o| o.id == id).and_then(world_bounds) {
+                Some(id) => match scene.objects.iter().find(|o| o.id == id).and_then(|o| world_bounds_in(scene, o)) {
                     Some(b) => Some(b),
                     None => return Some(IpcResponse::error("target_object_id not found or empty")),
                 },
@@ -1031,12 +1050,19 @@ pub fn dispatch(
                 return Some(IpcResponse::error("Pass at least one of x, y, z (min, center, max, before, after, ground)"));
             }
             history.record("MCP: align_object", scene);
-            let obj = &mut scene.objects[idx];
-            obj.transform.translation += delta;
-            let b = world_bounds(obj).unwrap_or(a);
+            // Convert world delta into the object's parent space when parented.
+            let local_delta = match scene.objects[idx].parent_id {
+                Some(pid) => scene.world_matrix(pid).inverse().transform_vector3(delta),
+                None => delta,
+            };
+            scene.objects[idx].transform.translation += local_delta;
+            let obj_id = scene.objects[idx].id;
+            let obj_name = scene.objects[idx].name.clone();
+            let pos = scene.objects[idx].transform.translation;
+            let b = world_bounds_in(scene, &scene.objects[idx]).unwrap_or(a);
             IpcResponse::success(
-                format!("Moved '{}' by [{:.3}, {:.3}, {:.3}]", obj.name, delta.x, delta.y, delta.z),
-                json!({"object_id": obj.id, "moved_by": round3(delta), "position": round3(obj.transform.translation), "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
+                format!("Moved '{obj_name}' by [{:.3}, {:.3}, {:.3}]", delta.x, delta.y, delta.z),
+                json!({"object_id": obj_id, "moved_by": round3(delta), "position": round3(pos), "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
             )
         }
 
@@ -1075,7 +1101,7 @@ pub fn dispatch(
                 offset: f32_arg(args, "offset", 0.0),
                 min_normal_y: args.get("min_normal_y").and_then(|v| v.as_f64()).map(|v| v as f32),
             };
-            let transforms = ops::scatter_transforms(&surface.mesh, surface.transform.matrix(), &faces, &opts);
+            let transforms = ops::scatter_transforms(&surface.mesh, scene.world_matrix_of(surface), &faces, &opts);
             if transforms.is_empty() {
                 return Some(IpcResponse::error("The target has no surface matching those options"));
             }
@@ -1086,11 +1112,14 @@ pub fn dispatch(
                 Vec3::ZERO,
             );
             let template = source.clone();
+            let master_id = template.instance_of.unwrap_or(template.id);
+            let instanced = bool_arg(args, "instanced", false);
+            let merge = bool_arg(args, "merge", !instanced);
             history.record("MCP: scatter_object", scene);
             let default_name = format!("{} Scatter", template.name);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(&default_name).to_string();
             let mut ids = Vec::new();
-            if bool_arg(args, "merge", true) {
+            if merge {
                 let mut merged = Mesh::default();
                 for m in &transforms {
                     crate::modeling::append(&mut merged, &crate::modeling::transformed(&template.mesh, *m * base));
@@ -1102,6 +1131,8 @@ pub fn dispatch(
                 obj.name = name.clone();
                 obj.mesh = merged;
                 obj.voxel_grid = None;
+                obj.parent_id = None;
+                obj.instance_of = None;
                 obj.transform = Default::default();
                 ids.push(obj.id);
                 scene.objects.push(obj);
@@ -1110,10 +1141,17 @@ pub fn dispatch(
                     let mut obj = template.clone();
                     obj.id = scene.alloc_id();
                     obj.name = format!("{name} {}", i + 1);
-                    obj.mesh = crate::modeling::transformed(&template.mesh, *m * base);
-                    obj.mesh.recalculate_normals();
                     obj.voxel_grid = None;
-                    obj.transform = Default::default();
+                    obj.parent_id = None;
+                    if instanced {
+                        obj.instance_of = Some(master_id);
+                        obj.transform = crate::scene::Transform::from_matrix_with_pivot(*m * base, template.transform.pivot);
+                    } else {
+                        obj.instance_of = None;
+                        obj.mesh = crate::modeling::transformed(&template.mesh, *m * base);
+                        obj.mesh.recalculate_normals();
+                        obj.transform = Default::default();
+                    }
                     ids.push(obj.id);
                     scene.objects.push(obj);
                 }
@@ -1121,7 +1159,151 @@ pub fn dispatch(
             scene.selected_object = scene.objects.iter().position(|o| Some(o.id) == ids.first().copied());
             IpcResponse::success(
                 format!("Scattered {} copies of '{}' onto '{}'", transforms.len(), template.name, scene.objects[tidx].name),
-                json!({"copies": transforms.len(), "object_ids": ids, "merged": ids.len() == 1 && transforms.len() > 1}),
+                json!({"copies": transforms.len(), "object_ids": ids, "merged": ids.len() == 1 && transforms.len() > 1, "instanced": !merge && instanced}),
+            )
+        }
+
+        // ----------------------------------------------------- hierarchy & instances
+        "set_parent" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let child_id = scene.objects[idx].id;
+            let child_name = scene.objects[idx].name.clone();
+            let parent_id = if args.get("parent_id").is_none_or(|v| v.is_null()) {
+                None
+            } else {
+                match args.get("parent_id").and_then(|v| v.as_u64()) {
+                    Some(pid) => Some(pid),
+                    None => return Some(IpcResponse::error("parent_id must be an integer object ID or null")),
+                }
+            };
+            let keep_world = bool_arg(args, "keep_world_transform", true);
+            history.record("MCP: set_parent", scene);
+            tri!(scene.set_parent(child_id, parent_id, keep_world));
+            let obj = scene.objects.iter().find(|o| o.id == child_id).unwrap();
+            let wb = world_bounds_in(scene, obj);
+            IpcResponse::success(
+                match parent_id {
+                    Some(pid) => format!("Parented '{child_name}' (#{child_id}) to object #{pid}"),
+                    None => format!("Unparented '{child_name}' (#{child_id})"),
+                },
+                json!({
+                    "object_id": child_id,
+                    "parent_id": parent_id,
+                    "local_position": round3(obj.transform.translation),
+                    "world_bounds_min": wb.map(|b| round3(b.0)),
+                    "world_bounds_max": wb.map(|b| round3(b.1)),
+                }),
+            )
+        }
+
+        "set_pivot" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let obj_id = scene.objects[idx].id;
+            let obj_name = scene.objects[idx].name.clone();
+            let (lo, hi) = scene.objects[idx].mesh.bounds();
+            let new_pivot = if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+                match preset.trim().to_lowercase().as_str() {
+                    "center" => (lo + hi) * 0.5,
+                    "bottom_center" | "base" => Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5),
+                    "top_center" => Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5),
+                    "origin" => Vec3::ZERO,
+                    other => {
+                        return Some(IpcResponse::error(format!(
+                            "Unknown pivot preset '{other}'. Use center, bottom_center, top_center or origin."
+                        )));
+                    }
+                }
+            } else if !args["pivot"].is_null() {
+                parse_vec3(&args["pivot"], Vec3::NAN)
+            } else {
+                return Some(IpcResponse::error("Provide 'pivot': [x, y, z] or 'preset' (center, bottom_center, top_center, origin)"));
+            };
+            let keep_world = bool_arg(args, "keep_world_position", true);
+            history.record("MCP: set_pivot", scene);
+            tri!(scene.set_pivot(obj_id, new_pivot, keep_world));
+            let obj = scene.objects.iter().find(|o| o.id == obj_id).unwrap();
+            IpcResponse::success(
+                format!("Set pivot of '{obj_name}' to {:?}", round3(obj.transform.pivot)),
+                json!({
+                    "object_id": obj_id,
+                    "pivot": round3(obj.transform.pivot),
+                    "position": round3(obj.transform.translation),
+                }),
+            )
+        }
+
+        "instantiate_object" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active source object found"));
+            };
+            let template = scene.objects[idx].clone();
+            let master_id = template.instance_of.unwrap_or(template.id);
+            let parent_id = match args.get("parent_id") {
+                Some(v) if v.is_null() => None,
+                Some(v) => match v.as_u64() {
+                    Some(pid) if scene.objects.iter().any(|o| o.id == pid) => Some(pid),
+                    _ => return Some(IpcResponse::error("parent_id not found")),
+                },
+                None => template.parent_id,
+            };
+            let count = usize_arg(args, "count", 1).clamp(1, 256);
+            let base_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| format!("{} Instance", template.name));
+            history.record("MCP: instantiate_object", scene);
+            let mut ids = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut inst = template.clone();
+                inst.id = scene.alloc_id();
+                inst.name = if count == 1 { base_name.clone() } else { format!("{base_name} {}", i + 1) };
+                inst.instance_of = Some(master_id);
+                inst.parent_id = parent_id;
+                inst.voxel_grid = None;
+                inst.mesh.clear_selection();
+                if !args["position"].is_null() {
+                    inst.transform.translation = parse_vec3(&args["position"], inst.transform.translation);
+                }
+                if !args["rotation_deg"].is_null() {
+                    inst.transform.rotation_deg = parse_vec3(&args["rotation_deg"], inst.transform.rotation_deg);
+                }
+                if !args["scale"].is_null() {
+                    inst.transform.scale = parse_vec3(&args["scale"], inst.transform.scale);
+                }
+                if !args["color"].is_null() {
+                    inst.color = parse_color(&args["color"], inst.color);
+                }
+                ids.push(inst.id);
+                scene.objects.push(inst);
+            }
+            scene.selected_object = scene.objects.iter().position(|o| Some(o.id) == ids.last().copied());
+            IpcResponse::success(
+                format!("Created {} linked instance(s) of '{}' (master #{master_id})", ids.len(), template.name),
+                json!({"master_id": master_id, "object_id": ids[0], "object_ids": ids}),
+            )
+        }
+
+        "make_unique" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let prev = scene.objects[idx].instance_of;
+            history.record("MCP: make_unique", scene);
+            scene.objects[idx].instance_of = None;
+            let obj = &scene.objects[idx];
+            IpcResponse::success(
+                if let Some(mid) = prev {
+                    format!("Detached '{}' (#{}) from master #{mid}", obj.name, obj.id)
+                } else {
+                    format!("'{}' (#{}) is already unique", obj.name, obj.id)
+                },
+                json!({"object_id": obj.id, "previous_master_id": prev}),
             )
         }
 
@@ -1134,6 +1316,12 @@ pub fn dispatch(
                 return Some(IpcResponse::error("Missing color [r, g, b] (0..1)"));
             }
             let obj = &scene.objects[idx];
+            if let Some(mid) = obj.instance_of {
+                return Some(IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    obj.name
+                )));
+            }
             if obj.voxel_grid.is_some() {
                 return Some(IpcResponse::error("paint_faces works on mesh parts; use voxel_brush paint_color for voxel clay"));
             }

@@ -58,10 +58,12 @@ pub fn object_hash(object: &SceneObject) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     object.id.hash(&mut h);
     object.name.hash(&mut h);
+    object.parent_id.hash(&mut h);
+    object.instance_of.hash(&mut h);
     let t = &object.transform;
     hash_floats(
         &mut h,
-        [t.translation, t.rotation_deg, t.scale]
+        [t.translation, t.rotation_deg, t.scale, t.pivot]
             .iter()
             .flat_map(|v| v.to_array()),
     );

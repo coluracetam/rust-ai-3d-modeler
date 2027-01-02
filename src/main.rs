@@ -491,7 +491,7 @@ impl ModelerApp {
             let total_faces = obj.mesh.faces.len();
 
             if let Some((lc, ln, _min_b, _max_b)) = obj.mesh.selected_faces_bounds_and_normal() {
-                let model = obj.transform.matrix();
+                let model = self.scene.world_matrix(obj_id);
                 let wc = model.transform_point3(lc);
                 let wn = model
                     .inverse()

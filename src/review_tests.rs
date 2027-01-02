@@ -1016,3 +1016,85 @@ fn textured_books_preview() {
     );
     assert!(shot.ok, "{}", shot.message);
 }
+
+#[test]
+fn hierarchy_pivots_and_mesh_instancing_work_end_to_end() {
+    let mut e = Editor::new();
+    e.scene = Scene::empty();
+
+    // 1) Parent-child transform propagation & cycle rejection.
+    let p = e.call("add_primitive", json!({"kind": "cube", "name": "Hinge", "position": [2, 0, 0]}));
+    let c = e.call("add_primitive", json!({"kind": "cube", "name": "Door", "position": [4, 0, 0]}));
+    let pid = p.data["object_id"].as_u64().unwrap();
+    let cid = c.data["object_id"].as_u64().unwrap();
+
+    // Keep world transform: child stays at world X=4, so local X becomes 2.
+    let rep = e.call("set_parent", json!({"object_id": cid, "parent_id": pid, "keep_world_transform": true}));
+    assert!(rep.ok, "{}", rep.message);
+    assert!((rep.data["local_position"][0].as_f64().unwrap() - 2.0).abs() < 1e-3);
+
+    // Cycle must be rejected.
+    assert!(!e.call("set_parent", json!({"object_id": pid, "parent_id": cid})).ok);
+
+    // Rotating parent by +90 deg around Y swings child from (4,0,0) to (2,0,-2).
+    assert!(e.call("transform_object", json!({"object_id": pid, "rotation_deg": [0, 90, 0]})).ok);
+    let child_obj = e.scene.objects.iter().find(|o| o.id == cid).unwrap();
+    let child_world = e.scene.world_matrix_of(child_obj).transform_point3(Vec3::ZERO);
+    assert!((child_world - Vec3::new(2.0, 0.0, -2.0)).length() < 1e-3, "child_world={child_world}");
+
+    // 2) Pivot: set pivot to bottom_center keeping world position, then rotate.
+    let box_res = e.call("add_primitive", json!({"kind": "cube", "name": "Post", "size": 2.0, "position": [0, 1, 0]}));
+    let bid = box_res.data["object_id"].as_u64().unwrap();
+    let before_wb = crate::agent_tools::world_bounds_in(&e.scene, e.scene.objects.iter().find(|o| o.id == bid).unwrap()).unwrap();
+    let piv = e.call("set_pivot", json!({"object_id": bid, "preset": "bottom_center", "keep_world_position": true}));
+    assert!(piv.ok, "{}", piv.message);
+    let after_wb = crate::agent_tools::world_bounds_in(&e.scene, e.scene.objects.iter().find(|o| o.id == bid).unwrap()).unwrap();
+    assert!((before_wb.0 - after_wb.0).length() < 1e-3 && (before_wb.1 - after_wb.1).length() < 1e-3);
+    assert!((piv.data["pivot"][1].as_f64().unwrap() - (-1.0)).abs() < 1e-3);
+
+    // 3) Linked mesh instancing: editing master updates instances; editing instance requires make_unique.
+    let master = e.call("add_primitive", json!({"kind": "cube", "name": "Rivet", "position": [-5, 0, 0]}));
+    let mid = master.data["object_id"].as_u64().unwrap();
+    let inst = e.call("instantiate_object", json!({"object_id": mid, "count": 2, "position": [-5, 2, 0]}));
+    assert!(inst.ok, "{}", inst.message);
+    let i1 = inst.data["object_ids"][0].as_u64().unwrap();
+    let i2 = inst.data["object_ids"][1].as_u64().unwrap();
+
+    // Direct mesh edit on instance is rejected.
+    assert!(!e.call("edit_mesh", json!({"object_id": i1, "operation": "subdivide_smooth", "levels": 1})).ok);
+
+    // Editing master propagates to both instances automatically.
+    assert!(e.call("edit_mesh", json!({"object_id": mid, "operation": "subdivide_smooth", "levels": 1})).ok);
+    let master_faces = e.scene.objects.iter().find(|o| o.id == mid).unwrap().mesh.faces.len();
+    assert_eq!(e.scene.objects.iter().find(|o| o.id == i1).unwrap().mesh.faces.len(), master_faces);
+    assert_eq!(e.scene.objects.iter().find(|o| o.id == i2).unwrap().mesh.faces.len(), master_faces);
+
+    // make_unique detaches i1 so it can be edited independently.
+    assert!(e.call("make_unique", json!({"object_id": i1})).ok);
+    assert!(e.call("edit_mesh", json!({"object_id": i1, "operation": "subdivide_smooth", "levels": 1})).ok);
+    assert!(e.scene.objects.iter().find(|o| o.id == i1).unwrap().mesh.faces.len() > master_faces);
+    assert_eq!(e.scene.objects.iter().find(|o| o.id == i2).unwrap().mesh.faces.len(), master_faces);
+
+    // Deleting master promotes surviving instance i2 cleanly.
+    assert!(e.call("delete_object", json!({"object_id": mid})).ok);
+    assert_eq!(e.scene.objects.iter().find(|o| o.id == i2).unwrap().instance_of, None);
+
+    // Deleting parent preserves child's world transform.
+    assert!(e.call("delete_object", json!({"object_id": pid})).ok);
+    let orphan = e.scene.objects.iter().find(|o| o.id == cid).unwrap();
+    assert_eq!(orphan.parent_id, None);
+    let orphan_world = e.scene.world_matrix_of(orphan).transform_point3(Vec3::ZERO);
+    assert!((orphan_world - Vec3::new(2.0, 0.0, -2.0)).length() < 1e-3);
+
+    // Project save/load round-trip preserves parent_id, pivot, and instance_of.
+    let path = std::env::temp_dir().join("hierarchy_instance_roundtrip.spatial.json");
+    assert!(e.call("set_parent", json!({"object_id": cid, "parent_id": bid})).ok);
+    let i3 = e.call("instantiate_object", json!({"object_id": bid})).data["object_id"].as_u64().unwrap();
+    project::save(&path, &e.scene, &e.camera).unwrap();
+    let loaded = project::load(&path).unwrap();
+    assert_eq!(loaded.scene.objects.iter().find(|o| o.id == cid).unwrap().parent_id, Some(bid));
+    assert_eq!(loaded.scene.objects.iter().find(|o| o.id == i3).unwrap().instance_of, Some(bid));
+    assert!((loaded.scene.objects.iter().find(|o| o.id == bid).unwrap().transform.pivot.y - (-1.0)).abs() < 1e-4);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(project::backup_path(&path));
+}

@@ -15,11 +15,11 @@ pub fn export_obj_string(scene: &Scene) -> String {
     let mut v_offset = 1usize;
 
     for obj in &scene.objects {
-        if !obj.visible {
+        if !scene.is_effectively_visible(obj) {
             continue;
         }
         out.push_str(&format!("\no {}\n", obj.name.replace(' ', "_")));
-        let model = obj.transform.matrix();
+        let model = scene.world_matrix_of(obj);
         let normal_mat = model.inverse().transpose();
 
         for (i, &p) in obj.mesh.positions.iter().enumerate() {
@@ -142,10 +142,10 @@ pub fn export_stl_file(scene: &Scene, path: &Path) -> Result<(), String> {
     let mut tris: Vec<([f32; 3], [Vec3; 3])> = Vec::new();
 
     for obj in &scene.objects {
-        if !obj.visible {
+        if !scene.is_effectively_visible(obj) {
             continue;
         }
-        let model = obj.transform.matrix();
+        let model = scene.world_matrix_of(obj);
         for face in &obj.mesh.faces {
             if face.len() < 3 {
                 continue;

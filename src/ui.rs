@@ -397,7 +397,7 @@ fn selection_stamp(scene: &Scene, selection_radius: f32) -> u64 {
         o.name.hash(&mut h);
         o.mesh.version.hash(&mut h);
         o.mesh.selected_faces.len().hash(&mut h);
-        o.transform.matrix().to_cols_array().map(f32::to_bits).hash(&mut h);
+        scene.world_matrix_of(o).to_cols_array().map(f32::to_bits).hash(&mut h);
     }
     // Order-independent: the labels live in a hash map.
     let labels = scene.region_labels.iter().fold(0u64, |acc, entry| {
@@ -434,7 +434,7 @@ fn current_target_sections(
 pub fn update_pending_anchor_from_selection(scene: &mut Scene) {
     if let Some(obj) = scene.active_object() {
         let obj_id = obj.id;
-        let model = obj.transform.matrix();
+        let model = scene.world_matrix_of(obj);
         if let Some((lc, ln, _min_b, _max_b)) = obj.mesh.selected_faces_bounds_and_normal() {
             let wc = model.transform_point3(lc);
             let wn = model
@@ -1327,8 +1327,8 @@ fn swatch_color(obj: &crate::scene::SceneObject) -> [f32; 3] {
 pub fn frame_all(scene: &Scene, camera: &mut OrbitCamera) {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
-    for object in scene.objects.iter().filter(|o| o.visible) {
-        let model = object.transform.matrix();
+    for object in scene.objects.iter().filter(|o| scene.is_effectively_visible(o)) {
+        let model = scene.world_matrix_of(object);
         for &p in &object.mesh.positions {
             let p = model.transform_point3(p);
             min = min.min(p);
@@ -1346,7 +1346,7 @@ pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
     for (i, object) in scene.objects.iter().enumerate() {
-        if !object.visible {
+        if !scene.is_effectively_visible(object) {
             continue;
         }
         if scene.has_any_selection()
@@ -1355,7 +1355,7 @@ pub fn frame_selection(scene: &Scene, camera: &mut OrbitCamera) {
         {
             continue;
         }
-        let model = object.transform.matrix();
+        let model = scene.world_matrix_of(object);
         if object.mesh.selected_faces.is_empty() {
             for &p in &object.mesh.positions {
                 let p = model.transform_point3(p);
@@ -2226,7 +2226,7 @@ fn scene_parts_tab(
             let local = (min + max) * 0.5;
             scene.pending_anchor = Some((
                 o.id,
-                o.transform.matrix().transform_point3(local),
+                scene.world_matrix_of(o).transform_point3(local),
                 local,
                 Vec3::Y,
             ));
@@ -2458,10 +2458,10 @@ fn library_insert_point(scene: &Scene, _camera: &OrbitCamera) -> InsertSpot {
     let bounds = scene
         .objects
         .iter()
-        .filter(|o| o.visible && !o.mesh.faces.is_empty())
+        .filter(|o| scene.is_effectively_visible(o) && !o.mesh.faces.is_empty())
         .map(|o| {
             let (min, max) = o.mesh.bounds();
-            let matrix = o.transform.matrix();
+            let matrix = scene.world_matrix_of(o);
             let corners = (0..8).map(|i| {
                 matrix.transform_point3(Vec3::new(
                     if i & 1 == 0 { min.x } else { max.x },

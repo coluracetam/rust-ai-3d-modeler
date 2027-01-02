@@ -598,9 +598,10 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
 
     // World placement of every part: scale, then (optionally) the base centre at the origin.
     let scale = Mat4::from_scale(Vec3::splat(options.scale));
+    let obj_world = |obj: &SceneObject| crate::scene::world_matrix_in_refs(&objects, obj);
     let world_points = |placement: Mat4| {
         parts.iter().flat_map(move |(obj, geometry)| {
-            let matrix = placement * obj.transform.matrix();
+            let matrix = placement * obj_world(obj);
             geometry.positions.iter().map(move |&p| matrix.transform_point3(p.into()))
         })
     };
@@ -666,7 +667,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
                 groups.push((key, Geometry::default()));
                 groups.len() - 1
             });
-            groups[index].1.append(geometry, placement * obj.transform.matrix());
+            groups[index].1.append(geometry, placement * obj_world(obj));
         }
         let groups: Vec<(MaterialKey, &Geometry, bool)> =
             groups.iter().map(|(key, geometry)| (*key, geometry, !textured)).collect();
@@ -677,7 +678,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         // Every part keeps its name and transform; "Group/Part" names become a parent node.
         let mut group_nodes: Vec<(String, Vec<usize>)> = Vec::new();
         for (obj, geometry) in &parts {
-            let matrix = placement * obj.transform.matrix();
+            let matrix = placement * obj_world(obj);
             let uniform = if textured { None } else { geometry.uniform_color() };
             let key = MaterialKey { textured, ..MaterialKey::of(obj, uniform, 0.001) };
             let colored = uniform.is_none() && !textured;
@@ -725,7 +726,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         Collision::Convex | Collision::Mesh => {
             let mut all = Geometry::default();
             for (obj, geometry) in collision_parts {
-                all.append(geometry, placement * obj.transform.matrix());
+                all.append(geometry, placement * obj_world(obj));
             }
             all.normals.clear();
             all.colors.clear();
@@ -742,7 +743,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             for (obj, geometry) in collision_parts {
                 let (min, max) = bounds(geometry.positions.iter().map(|&p| p.into())).unwrap();
                 let name = obj.name.rsplit('/').next().unwrap_or("Part").trim();
-                let matrix = placement * obj.transform.matrix();
+                let matrix = placement * obj_world(obj);
                 boxes.push(w.collision_node(
                     &format!("{name}-convcolonly"),
                     &box_geometry(min, max),

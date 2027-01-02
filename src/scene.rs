@@ -28,6 +28,9 @@ pub struct Transform {
     pub translation: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
+    /// Local-space pivot point around which rotation and scale occur.
+    #[serde(default)]
+    pub pivot: Vec3,
 }
 
 impl Default for Transform {
@@ -36,6 +39,7 @@ impl Default for Transform {
             translation: Vec3::ZERO,
             rotation_deg: Vec3::ZERO,
             scale: Vec3::ONE,
+            pivot: Vec3::ZERO,
         }
     }
 }
@@ -51,7 +55,12 @@ impl Transform {
     }
 
     pub fn matrix(&self) -> Mat4 {
-        Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation)
+        let base = Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation);
+        if self.pivot == Vec3::ZERO {
+            base
+        } else {
+            base * Mat4::from_translation(-self.pivot)
+        }
     }
 
     pub fn inverse_matrix(&self) -> Mat4 {
@@ -63,6 +72,23 @@ impl Transform {
         let local_origin = inv.transform_point3(world_ray.origin);
         let local_dir = inv.transform_vector3(world_ray.direction);
         Ray::new(local_origin, local_dir)
+    }
+
+    /// Reconstruct a `Transform` from a matrix `m` while preserving the given `pivot`.
+    pub fn from_matrix_with_pivot(m: Mat4, pivot: Vec3) -> Self {
+        let adjusted = if pivot == Vec3::ZERO {
+            m
+        } else {
+            m * Mat4::from_translation(pivot)
+        };
+        let (scale, rot, translation) = adjusted.to_scale_rotation_translation();
+        let (rx, ry, rz) = rot.to_euler(EulerRot::XYZ);
+        Self {
+            translation,
+            rotation_deg: Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees()),
+            scale,
+            pivot,
+        }
     }
 }
 
@@ -167,6 +193,106 @@ pub struct SceneObject {
     /// Images projected onto the part (titles, labels, signs), lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<crate::texture::TextureLayer>,
+    /// Optional parent object ID for hierarchical transforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<u64>,
+    /// Optional master object ID when this part is a linked mesh instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_of: Option<u64>,
+}
+
+/// Compute the world transform matrix of `obj` within `objects`, walking its `parent_id` chain
+/// safely (cycle-guarded). Fast path when `parent_id` is `None`.
+pub fn world_matrix_in(objects: &[SceneObject], obj: &SceneObject) -> Mat4 {
+    let Some(mut pid) = obj.parent_id else {
+        return obj.transform.matrix();
+    };
+    let mut chain = vec![obj.transform.matrix()];
+    let mut visited = [0u64; 64];
+    visited[0] = obj.id;
+    let mut depth = 1usize;
+    while depth < 64 {
+        if visited[..depth].contains(&pid) {
+            break;
+        }
+        let Some(parent) = objects.iter().find(|o| o.id == pid) else {
+            break;
+        };
+        chain.push(parent.transform.matrix());
+        visited[depth] = parent.id;
+        depth += 1;
+        match parent.parent_id {
+            Some(next) => pid = next,
+            None => break,
+        }
+    }
+    let mut acc = Mat4::IDENTITY;
+    for m in chain.into_iter().rev() {
+        acc *= m;
+    }
+    acc
+}
+
+/// Same as `world_matrix_in`, for slices of `&SceneObject` (used by glTF export & baking).
+pub fn world_matrix_in_refs(objects: &[&SceneObject], obj: &SceneObject) -> Mat4 {
+    let Some(mut pid) = obj.parent_id else {
+        return obj.transform.matrix();
+    };
+    let mut chain = vec![obj.transform.matrix()];
+    let mut visited = [0u64; 64];
+    visited[0] = obj.id;
+    let mut depth = 1usize;
+    while depth < 64 {
+        if visited[..depth].contains(&pid) {
+            break;
+        }
+        let Some(parent) = objects.iter().copied().find(|o| o.id == pid) else {
+            break;
+        };
+        chain.push(parent.transform.matrix());
+        visited[depth] = parent.id;
+        depth += 1;
+        match parent.parent_id {
+            Some(next) => pid = next,
+            None => break,
+        }
+    }
+    let mut acc = Mat4::IDENTITY;
+    for m in chain.into_iter().rev() {
+        acc *= m;
+    }
+    acc
+}
+
+/// Whether `obj` and all of its ancestors are visible.
+pub fn is_visible_in(objects: &[SceneObject], obj: &SceneObject) -> bool {
+    if !obj.visible {
+        return false;
+    }
+    let Some(mut pid) = obj.parent_id else {
+        return true;
+    };
+    let mut visited = [0u64; 64];
+    visited[0] = obj.id;
+    let mut depth = 1usize;
+    while depth < 64 {
+        if visited[..depth].contains(&pid) {
+            break;
+        }
+        let Some(parent) = objects.iter().find(|o| o.id == pid) else {
+            break;
+        };
+        if !parent.visible {
+            return false;
+        }
+        visited[depth] = parent.id;
+        depth += 1;
+        match parent.parent_id {
+            Some(next) => pid = next,
+            None => break,
+        }
+    }
+    true
 }
 
 impl SceneObject {
@@ -189,6 +315,8 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            parent_id: None,
+            instance_of: None,
         }
     }
 
@@ -212,6 +340,8 @@ impl SceneObject {
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            parent_id: None,
+            instance_of: None,
         }
     }
 
@@ -658,6 +788,7 @@ impl Scene {
             }
         }
         // Migrates full-scene revision snapshots from older projects.
+        self.sync_instances();
         self.prune_revision_geometry();
         Ok(())
     }
@@ -754,7 +885,7 @@ impl Scene {
         for o in &self.objects {
             o.id.hash(&mut h);
             o.mesh.geometry_stamp().hash(&mut h);
-            o.transform.matrix().to_cols_array().map(f32::to_bits).hash(&mut h);
+            self.world_matrix_of(o).to_cols_array().map(f32::to_bits).hash(&mut h);
         }
         let stamp = h.finish();
 
@@ -788,7 +919,7 @@ impl Scene {
                 pins.push((t.world_anchor, t.surface_normal));
                 continue;
             };
-            let model = obj.transform.matrix();
+            let model = self.world_matrix_of(obj);
             let (local, normal) = if faces.is_empty() {
                 (t.local_anchor, t.surface_normal)
             } else {
@@ -986,6 +1117,9 @@ impl Scene {
         if idx >= self.objects.len() {
             return false;
         }
+        let id = self.objects[idx].id;
+        let remove: std::collections::HashSet<u64> = [id].into_iter().collect();
+        self.detach_before_delete(&remove);
         self.objects.remove(idx);
         if self.objects.is_empty() {
             self.selected_object = None;
@@ -995,24 +1129,223 @@ impl Scene {
         true
     }
 
+    /// World transform matrix for an object (incorporating parent hierarchy and pivot).
+    pub fn world_matrix_of(&self, obj: &SceneObject) -> Mat4 {
+        world_matrix_in(&self.objects, obj)
+    }
+
+    pub fn world_matrix(&self, id: u64) -> Mat4 {
+        self.objects
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| self.world_matrix_of(o))
+            .unwrap_or(Mat4::IDENTITY)
+    }
+
+    pub fn world_inverse_matrix_of(&self, obj: &SceneObject) -> Mat4 {
+        self.world_matrix_of(obj).inverse()
+    }
+
+    pub fn transform_ray_to_object(&self, obj: &SceneObject, world_ray: &Ray) -> Ray {
+        let inv = self.world_inverse_matrix_of(obj);
+        Ray::new(
+            inv.transform_point3(world_ray.origin),
+            inv.transform_vector3(world_ray.direction),
+        )
+    }
+
+    pub fn is_effectively_visible(&self, obj: &SceneObject) -> bool {
+        is_visible_in(&self.objects, obj)
+    }
+
+    /// Returns true if `candidate_id` is `ancestor_id` or a descendant of `ancestor_id`.
+    pub fn is_descendant(&self, candidate_id: u64, ancestor_id: u64) -> bool {
+        let mut cur = Some(candidate_id);
+        for _ in 0..64 {
+            let Some(id) = cur else { return false };
+            if id == ancestor_id {
+                return true;
+            }
+            cur = self.objects.iter().find(|o| o.id == id).and_then(|o| o.parent_id);
+        }
+        false
+    }
+
+    /// Attach `child_id` to `parent_id` (or `None` to unparent). Rejects cycles.
+    /// When `keep_world_transform` is true, updates the child's local transform so it does not move.
+    pub fn set_parent(
+        &mut self,
+        child_id: u64,
+        parent_id: Option<u64>,
+        keep_world_transform: bool,
+    ) -> Result<(), String> {
+        let Some(cidx) = self.objects.iter().position(|o| o.id == child_id) else {
+            return Err(format!("Object {child_id} not found"));
+        };
+        if let Some(pid) = parent_id {
+            if !self.objects.iter().any(|o| o.id == pid) {
+                return Err(format!("Parent object {pid} not found"));
+            }
+            if self.is_descendant(pid, child_id) {
+                return Err("Cannot parent an object to itself or one of its descendants".into());
+            }
+        }
+        if keep_world_transform {
+            let old_world = self.world_matrix_of(&self.objects[cidx]);
+            let parent_world = parent_id
+                .map(|pid| self.world_matrix(pid))
+                .unwrap_or(Mat4::IDENTITY);
+            let local = parent_world.inverse() * old_world;
+            let pivot = self.objects[cidx].transform.pivot;
+            self.objects[cidx].transform = Transform::from_matrix_with_pivot(local, pivot);
+        }
+        self.objects[cidx].parent_id = parent_id;
+        Ok(())
+    }
+
+    /// Set an object's local-space pivot. When `keep_world_position` is true, shifts `translation`
+    /// so the part stays visually in the same place while rotating/scaling about the new pivot.
+    pub fn set_pivot(
+        &mut self,
+        object_id: u64,
+        new_pivot: Vec3,
+        keep_world_position: bool,
+    ) -> Result<(), String> {
+        if !new_pivot.is_finite() {
+            return Err("pivot must be a finite [x, y, z] triple".into());
+        }
+        let Some(idx) = self.objects.iter().position(|o| o.id == object_id) else {
+            return Err(format!("Object {object_id} not found"));
+        };
+        let obj = &mut self.objects[idx];
+        if keep_world_position {
+            let old_local = obj.transform.matrix();
+            obj.transform = Transform::from_matrix_with_pivot(old_local, new_pivot);
+        } else {
+            obj.transform.pivot = new_pivot;
+        }
+        Ok(())
+    }
+
+    /// Synchronize every linked mesh instance (`instance_of: Some(master_id)`) with its master's
+    /// `Arc`-backed geometry buffers (zero-copy!). Clears dangling links if a master is missing.
+    pub fn sync_instances(&mut self) {
+        let mut updates: Vec<(usize, Option<Mesh>)> = Vec::new();
+        for (i, obj) in self.objects.iter().enumerate() {
+            let Some(mid) = obj.instance_of else { continue };
+            if mid == obj.id {
+                updates.push((i, None));
+                continue;
+            }
+            let Some(master) = self.objects.iter().find(|o| o.id == mid) else {
+                updates.push((i, None));
+                continue;
+            };
+            if obj.mesh.geometry_stamp() != master.mesh.geometry_stamp()
+                || obj.mesh.faces.len() != master.mesh.faces.len()
+                || obj.mesh.positions.len() != master.mesh.positions.len()
+            {
+                updates.push((i, Some(master.mesh.clone())));
+            }
+        }
+        for (i, mesh_opt) in updates {
+            let obj = &mut self.objects[i];
+            match mesh_opt {
+                Some(mut m) => {
+                    if m.faces.len() == obj.mesh.faces.len() {
+                        m.selected_faces = obj.mesh.selected_faces.clone();
+                    } else {
+                        m.selected_faces.clear();
+                    }
+                    m.selected_vertices.clear();
+                    m.selected_edges.clear();
+                    obj.mesh = m;
+                    obj.mesh.bump_version();
+                    obj.voxel_grid = None;
+                }
+                None => {
+                    obj.instance_of = None;
+                }
+            }
+        }
+    }
+
+    /// Cleanly detach hierarchy children and promote linked instances before deleting `remove_ids`.
+    pub fn detach_before_delete(&mut self, remove_ids: &std::collections::HashSet<u64>) {
+        let mut reparents: Vec<(u64, Option<u64>)> = Vec::new();
+        for o in &self.objects {
+            if remove_ids.contains(&o.id) {
+                continue;
+            }
+            if let Some(mut pid) = o.parent_id {
+                if remove_ids.contains(&pid) {
+                    let mut next_parent = None;
+                    for _ in 0..64 {
+                        let Some(p) = self.objects.iter().find(|x| x.id == pid) else {
+                            break;
+                        };
+                        if !remove_ids.contains(&p.id) {
+                            next_parent = Some(p.id);
+                            break;
+                        }
+                        match p.parent_id {
+                            Some(gp) => pid = gp,
+                            None => break,
+                        }
+                    }
+                    reparents.push((o.id, next_parent));
+                }
+            }
+        }
+        for (cid, new_pid) in reparents {
+            let _ = self.set_parent(cid, new_pid, true);
+        }
+
+        let mut promotions: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for o in &self.objects {
+            if remove_ids.contains(&o.id) {
+                continue;
+            }
+            if let Some(mid) = o.instance_of {
+                if remove_ids.contains(&mid) {
+                    promotions.entry(mid).or_insert(o.id);
+                }
+            }
+        }
+        for o in &mut self.objects {
+            if remove_ids.contains(&o.id) {
+                continue;
+            }
+            if let Some(mid) = o.instance_of {
+                if let Some(&promoted) = promotions.get(&mid) {
+                    o.instance_of = if o.id == promoted { None } else { Some(promoted) };
+                }
+            }
+        }
+    }
+
     /// Raycast against all visible objects in the scene and return the closest hit in world space.
     pub fn raycast(&self, world_ray: &Ray) -> Option<WorldRayHit> {
         let mut best: Option<WorldRayHit> = None;
 
         for (i, obj) in self.objects.iter().enumerate() {
-            if !obj.visible {
+            if !self.is_effectively_visible(obj) {
                 continue;
             }
-            let local_ray = obj.transform.transform_ray_to_local(world_ray);
+            let model = self.world_matrix_of(obj);
+            let inv = model.inverse();
+            let local_ray = Ray::new(
+                inv.transform_point3(world_ray.origin),
+                inv.transform_vector3(world_ray.direction),
+            );
             if let Some(local_hit) = obj.mesh.ray_intersect_filtered(&local_ray, |p| {
                 self.clip_plane.is_none_or(|plane| {
-                    let world = obj.transform.matrix().transform_point3(p);
+                    let world = model.transform_point3(p);
                     Vec3::from_array([plane[0], plane[1], plane[2]]).dot(world) + plane[3] >= 0.0
                 })
             }) {
-                let model = obj.transform.matrix();
                 let world_pt = model.transform_point3(local_hit.point);
-                let normal_mat = model.inverse().transpose();
+                let normal_mat = inv.transpose();
                 let world_n = normal_mat
                     .transform_vector3(local_hit.normal)
                     .normalize_or_zero();
@@ -1040,19 +1373,23 @@ impl Scene {
     pub fn raycast_active(&self, world_ray: &Ray) -> Option<WorldRayHit> {
         let idx = self.selected_object?;
         let obj = self.objects.get(idx)?;
-        if !obj.visible {
+        if !self.is_effectively_visible(obj) {
             return None;
         }
-        let local_ray = obj.transform.transform_ray_to_local(world_ray);
+        let model = self.world_matrix_of(obj);
+        let inv = model.inverse();
+        let local_ray = Ray::new(
+            inv.transform_point3(world_ray.origin),
+            inv.transform_vector3(world_ray.direction),
+        );
         let local_hit = obj.mesh.ray_intersect_filtered(&local_ray, |p| {
             self.clip_plane.is_none_or(|plane| {
-                let world = obj.transform.matrix().transform_point3(p);
+                let world = model.transform_point3(p);
                 Vec3::from_array([plane[0], plane[1], plane[2]]).dot(world) + plane[3] >= 0.0
             })
         })?;
-        let model = obj.transform.matrix();
         let world_pt = model.transform_point3(local_hit.point);
-        let normal_mat = model.inverse().transpose();
+        let normal_mat = inv.transpose();
         let world_n = normal_mat
             .transform_vector3(local_hit.normal)
             .normalize_or_zero();
@@ -1089,11 +1426,10 @@ impl Scene {
     }
 
     /// Faces of `obj` whose centre lies inside the world box `min`..`max`, in ascending order.
-    fn object_faces_in_box(obj: &SceneObject, min: Vec3, max: Vec3) -> Vec<usize> {
-        if !obj.visible {
+    fn object_faces_in_box(obj: &SceneObject, model: Mat4, visible: bool, min: Vec3, max: Vec3) -> Vec<usize> {
+        if !visible {
             return Vec::new();
         }
-        let model = obj.transform.matrix();
         let (lo, hi) = obj.mesh.bounds();
         let mut wmin = Vec3::splat(f32::MAX);
         let mut wmax = Vec3::splat(f32::MIN);
@@ -1135,7 +1471,9 @@ impl Scene {
         let (min, max) = (volume.min(), volume.max());
         let mut hits = std::collections::HashMap::new();
         for (oi, obj) in self.objects.iter().enumerate() {
-            let faces = Self::object_faces_in_box(obj, min, max);
+            let model = self.world_matrix_of(obj);
+            let vis = self.is_effectively_visible(obj);
+            let faces = Self::object_faces_in_box(obj, model, vis, min, max);
             if !faces.is_empty() {
                 hits.insert(oi, faces.into_iter().collect());
             }
@@ -1157,8 +1495,13 @@ impl Scene {
         let mut faces = 0;
         let mut parts = 0;
         let mut best: Option<(usize, usize)> = None;
+        let mats: Vec<(Mat4, bool)> = self
+            .objects
+            .iter()
+            .map(|o| (self.world_matrix_of(o), self.is_effectively_visible(o)))
+            .collect();
         for (oi, obj) in self.objects.iter_mut().enumerate() {
-            let inside = Self::object_faces_in_box(obj, min, max);
+            let inside = Self::object_faces_in_box(obj, mats[oi].0, mats[oi].1, min, max);
             let current = &obj.mesh.selected_faces;
             // A part that is already selected whole and still wholly inside needs no lookups.
             let whole = inside.len() == obj.mesh.faces.len();
@@ -1218,7 +1561,7 @@ impl Scene {
         selected_faces: Vec<usize>,
         label: String,
     ) -> CommentTargetSection {
-        let model = obj.transform.matrix();
+        let model = self.world_matrix_of(obj);
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
         let mut center = Vec3::ZERO;
@@ -1275,7 +1618,7 @@ impl Scene {
             if obj.mesh.selected_faces.is_empty() {
                 continue;
             }
-            let model = obj.transform.matrix();
+            let model = self.world_matrix_of(obj);
             let normal_mat = model.inverse().transpose();
             // Hashes the whole mesh, so once per part rather than once per region.
             let topology_hash = Some(obj.mesh.topology_hash());
@@ -1320,7 +1663,7 @@ impl Scene {
 
         if sections.is_empty() {
             if let Some(obj) = self.active_object() {
-                let model = obj.transform.matrix();
+                let model = self.world_matrix_of(obj);
                 let normal_mat = model.inverse().transpose();
                 let (min_p, max_p) = obj.mesh.bounds();
                 let (local_anchor, local_normal, b_min, b_max) =
@@ -1328,8 +1671,8 @@ impl Scene {
                         if anchor_obj_id == obj.id {
                             (
                                 lp,
-                                obj.transform
-                                    .inverse_matrix()
+                                model
+                                    .inverse()
                                     .transform_vector3(wn)
                                     .normalize_or_zero(),
                                 (lp - Vec3::splat(selection_radius)).max(min_p),

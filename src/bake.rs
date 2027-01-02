@@ -1426,7 +1426,7 @@ pub fn bake(
     // Identical parts are baked once.
     let keys = parallel_map(objects, |_, obj| {
         let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        let matrix = obj.transform.matrix();
+        let matrix = crate::scene::world_matrix_in_refs(objects, obj);
         for &p in obj.mesh.positions.iter() {
             let p = matrix.transform_point3(p);
             min = min.min(p);
@@ -1471,7 +1471,8 @@ pub fn bake(
         .collect();
     order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let placement = |object: usize| {
-        objects[object].transform.matrix() * Mat4::from_scale(part_scale(objects[object]).recip())
+        crate::scene::world_matrix_in_refs(objects, objects[object])
+            * Mat4::from_scale(part_scale(objects[object]).recip())
     };
     let rays = ray_directions();
     let budget = max_triangles.unwrap_or(usize::MAX);

@@ -114,25 +114,36 @@ pub fn summarize_scene(
                 min_p = Vec3::ZERO;
                 max_p = Vec3::ZERO;
             }
+            let children: Vec<u64> = scene
+                .objects
+                .iter()
+                .filter(|c| c.parent_id == Some(obj.id))
+                .map(|c| c.id)
+                .collect();
+            let wb = crate::agent_tools::world_bounds_in(scene, obj);
             json!({
                 "index": idx,
                 "id": obj.id,
                 "name": obj.name,
                 "visible": obj.visible,
+                "parent_id": obj.parent_id,
+                "children": children,
+                "instance_of": obj.instance_of,
                 "selected": scene.selected_object == Some(idx),
                 "is_voxel": obj.voxel_grid.is_some(),
                 "vertices": obj.mesh.positions.len(),
                 "faces": obj.mesh.faces.len(),
                 "triangles": crate::agent_tools::triangle_count(&obj.mesh),
                 "texture_layers": obj.textures.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
-                "world_bounds_min": crate::agent_tools::world_bounds(obj).map(|b| b.0.to_array()),
-                "world_bounds_max": crate::agent_tools::world_bounds(obj).map(|b| b.1.to_array()),
+                "world_bounds_min": wb.map(|b| b.0.to_array()),
+                "world_bounds_max": wb.map(|b| b.1.to_array()),
                 "selected_faces": obj.mesh.selected_faces.len(),
                 "selected_edges": obj.mesh.selected_edges.len(),
                 "selected_vertices": obj.mesh.selected_vertices.len(),
                 "position": obj.transform.translation.to_array(),
                 "rotation_deg": obj.transform.rotation_deg.to_array(),
                 "scale": obj.transform.scale.to_array(),
+                "pivot": obj.transform.pivot.to_array(),
                 "color": obj.color,
                 "roughness": obj.roughness,
                 "metallic": obj.metallic,
@@ -344,6 +355,9 @@ pub fn execute_ipc_command(
             ui_state.activity.remove(0);
         }
         if response.ok {
+            if is_geometry_tool(&req.tool) {
+                scene.sync_instances();
+            }
             ui_state.scene_dirty_for_disk = true;
             ui_state.last_error = None;
         }
@@ -906,27 +920,32 @@ fn dispatch(
                 obj.voxel_grid = None;
             } else {
                 // Copies follow the step in the source object's local frame.
+                let instanced = args.get("instanced").and_then(|v| v.as_bool()).unwrap_or(false);
                 let src = scene.objects[idx].clone();
-                let world = src.transform.matrix();
+                let master_id = src.instance_of.unwrap_or(src.id);
+                let local = src.transform.matrix();
                 let mut m = glam::Mat4::IDENTITY;
                 for i in 1..count {
                     m = step * m;
-                    let (s, r, t) = (world * m).to_scale_rotation_translation();
+                    let tform = crate::scene::Transform::from_matrix_with_pivot(local * m, src.transform.pivot);
                     scene.selected_object = Some(idx);
                     let Some(new_idx) = scene.duplicate_selected() else { break };
                     let obj = &mut scene.objects[new_idx];
                     obj.name = format!("{} {}", src.name, i + 1);
-                    obj.transform.translation = t;
-                    obj.transform.scale = s;
-                    let (x, y, z) = r.to_euler(glam::EulerRot::XYZ);
-                    obj.transform.rotation_deg = Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees());
+                    obj.transform = tform;
+                    obj.parent_id = src.parent_id;
+                    if instanced {
+                        obj.instance_of = Some(master_id);
+                    } else {
+                        obj.instance_of = None;
+                    }
                     ids.push(obj.id);
                 }
             }
             ui_state.status_message = format!("Arrayed '{}' ×{count}", scene.objects[idx].name);
             IpcResponse::success(
                 format!("Created an array of {count}"),
-                json!({"object_ids": ids, "merged": merge}),
+                json!({"object_ids": ids, "merged": merge, "instanced": !merge && args.get("instanced").and_then(|v| v.as_bool()).unwrap_or(false)}),
             )
         }
 
@@ -1014,12 +1033,20 @@ fn dispatch(
                 Err(e) => return IpcResponse::error(e),
             };
             let target = &scene.objects[idx];
+            if let Some(mid) = target.instance_of {
+                return IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    target.name
+                ));
+            }
             let tool = &scene.objects[tidx];
+            let target_world = scene.world_matrix_of(target);
+            let tool_world = scene.world_matrix_of(tool);
             let mesh = match crate::modeling::boolean(
                 &target.mesh,
-                target.transform.matrix(),
+                target_world,
                 &tool.mesh,
-                tool.transform.matrix(),
+                tool_world,
                 op,
                 tool.color,
             ) {
@@ -1028,13 +1055,17 @@ fn dispatch(
             };
             history.record("MCP: Boolean", scene);
             let target_id = scene.objects[idx].id;
+            let tool_id_val = scene.objects[tidx].id;
             let obj = &mut scene.objects[idx];
             obj.mesh = mesh;
             obj.voxel_grid = None;
             obj.flat_shading = true;
             if !args.get("keep_tool").and_then(|v| v.as_bool()).unwrap_or(false) {
-                scene.objects.remove(tidx);
+                let rem: std::collections::HashSet<u64> = [tool_id_val].into_iter().collect();
+                scene.detach_before_delete(&rem);
+                scene.objects.retain(|o| o.id != tool_id_val);
             }
+            scene.sync_instances();
             scene.selected_object = scene.objects.iter().position(|o| o.id == target_id);
             let obj = scene.objects.iter().find(|o| o.id == target_id).unwrap();
             ui_state.status_message = format!("Boolean {:?} on '{}'", op, obj.name);
@@ -1260,8 +1291,17 @@ fn dispatch(
             };
             history.record("Delete parts", scene);
             let names: Vec<String> = indices.iter().map(|&i| scene.objects[i].name.clone()).collect();
-            let ids: std::collections::HashSet<u64> = indices.iter().map(|&i| scene.objects[i].id).collect();
+            let mut ids: std::collections::HashSet<u64> = indices.iter().map(|&i| scene.objects[i].id).collect();
+            if args.get("delete_children").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let roots: Vec<u64> = ids.iter().copied().collect();
+                for o in &scene.objects {
+                    if roots.iter().any(|&r| scene.is_descendant(o.id, r)) {
+                        ids.insert(o.id);
+                    }
+                }
+            }
             let selected = scene.active_object().map(|o| o.id);
+            scene.detach_before_delete(&ids);
             scene.objects.retain(|o| !ids.contains(&o.id));
             scene.selected_object =
                 selected.and_then(|id| scene.objects.iter().position(|o| o.id == id));
@@ -1292,6 +1332,28 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object to edit");
             };
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let selection_only_op = matches!(
+                op.as_str(),
+                "select_by_normal"
+                    | "select_all"
+                    | "clear_selection"
+                    | "invert_selection"
+                    | "grow_selection"
+                    | "shrink_selection"
+            );
+            if !selection_only_op {
+                if let Some(mid) = scene.objects[idx].instance_of {
+                    return IpcResponse::error(format!(
+                        "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                        scene.objects[idx].name
+                    ));
+                }
+            }
             scene.selected_object = Some(idx);
 
             let op = args
@@ -1436,6 +1498,12 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object to sculpt");
             };
+            if let Some(mid) = scene.objects[idx].instance_of {
+                return IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    scene.objects[idx].name
+                ));
+            }
             scene.selected_object = Some(idx);
             history.record("MCP: Sculpt Stroke", scene);
 
@@ -1531,6 +1599,12 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object for voxel brush");
             };
+            if let Some(mid) = scene.objects[idx].instance_of {
+                return IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    scene.objects[idx].name
+                ));
+            }
             scene.selected_object = Some(idx);
             history.record("MCP: Voxel Brush", scene);
 
@@ -1595,6 +1669,12 @@ fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return IpcResponse::error("No active or matching object to remesh");
             };
+            if let Some(mid) = scene.objects[idx].instance_of {
+                return IpcResponse::error(format!(
+                    "'{}' is a linked instance of object #{mid}; edit object #{mid} or call make_unique first",
+                    scene.objects[idx].name
+                ));
+            }
             scene.selected_object = Some(idx);
             let res = args
                 .get("resolution")
@@ -2088,8 +2168,8 @@ fn dispatch(
                 .unwrap_or(ui_state.selection_radius as f64) as f32;
 
             if !args["local_point"].is_null() {
-                if let Some(obj) = scene.active_object_mut() {
-                    let lp = parse_vec3(&args["local_point"], Vec3::ZERO);
+                let lp = parse_vec3(&args["local_point"], Vec3::ZERO);
+                let oid = scene.active_object_mut().map(|obj| {
                     let avg_scale = ((obj.transform.scale.x.abs()
                         + obj.transform.scale.y.abs()
                         + obj.transform.scale.z.abs())
@@ -2097,8 +2177,10 @@ fn dispatch(
                         .max(0.01);
                     obj.mesh
                         .select_faces_in_sphere(lp, radius / avg_scale, None, false, false);
-                    let wp = obj.transform.matrix().transform_point3(lp);
-                    let oid = obj.id;
+                    obj.id
+                });
+                if let Some(oid) = oid {
+                    let wp = scene.world_matrix(oid).transform_point3(lp);
                     scene.pending_anchor = Some((oid, wp, lp, Vec3::Y));
                 }
             }

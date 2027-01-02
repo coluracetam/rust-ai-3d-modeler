@@ -194,10 +194,10 @@ pub fn faces_in_rect(
     let mut centres = Vec::new();
 
     for (oi, obj) in scene.objects.iter().enumerate() {
-        if !obj.visible {
+        if !scene.is_effectively_visible(obj) {
             continue;
         }
-        let model = obj.transform.matrix();
+        let model = scene.world_matrix_of(obj);
         let mvp = view_proj * model;
         let clip: Vec<Vec4> = obj
             .mesh

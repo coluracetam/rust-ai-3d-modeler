@@ -164,7 +164,7 @@ struct HoverKey {
 }
 
 impl HoverKey {
-    fn new(obj: &crate::scene::SceneObject, faces: &std::collections::HashSet<usize>) -> Self {
+    fn new(obj: &crate::scene::SceneObject, faces: &std::collections::HashSet<usize>, model: Mat4) -> Self {
         // Order-independent hash of the face set.
         let face_hash = faces.iter().fold(0u64, |acc, &f| {
             let mut z = (f as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -177,7 +177,7 @@ impl HoverKey {
             mesh_version: obj.mesh.version,
             face_count: faces.len(),
             face_hash,
-            model_bits: obj.transform.matrix().to_cols_array().map(f32::to_bits),
+            model_bits: model.to_cols_array().map(f32::to_bits),
         }
     }
 }
@@ -1102,7 +1102,7 @@ impl Renderer3D {
             self.shading == ViewportShading::WireframeOnly || self.show_wireframe_overlay;
         self.refresh_mesh_cache(device, scene, variant, is_edit_mode, want_wire);
         for (i, obj) in scene.objects.iter().enumerate() {
-            if !obj.visible {
+            if !scene.is_effectively_visible(obj) {
                 continue;
             }
             let is_selected = scene.selected_object == Some(i);
@@ -1110,7 +1110,7 @@ impl Renderer3D {
                 !obj.mesh.selected_faces.is_empty() || (is_selected && is_edit_mode);
             let cache_key = (obj.id, variant);
 
-            let model = obj.transform.matrix();
+            let model = scene.world_matrix_of(obj);
             let ghost = self.ghost_unselected && any_selection && !is_selected && !has_face_sel;
             if self.shading != ViewportShading::WireframeOnly {
                 // Whole-part selections glow; face selections are tinted and outlined.
@@ -1336,14 +1336,14 @@ impl Renderer3D {
         let mut overlay_line_draws: Vec<PreparedDrawCall> = Vec::new();
         let is_edit_mode = matches!(scene.mode, InteractionMode::EditMesh(_));
         for (i, obj) in scene.objects.iter().enumerate() {
-            if !obj.visible
+            if !scene.is_effectively_visible(obj)
                 || scene.selected_object != Some(i)
                 || !matches!(scene.mode, InteractionMode::EditMesh(EditElementMode::Vertex))
             {
                 continue;
             }
             let _ = is_edit_mode;
-            let model = obj.transform.matrix();
+            let model = scene.world_matrix_of(obj);
             let mut v_lines = Vec::new();
             let r = 0.035;
             for (vi, &p) in obj.mesh.positions.iter().enumerate() {
@@ -1382,13 +1382,14 @@ impl Renderer3D {
                 if let Some(obj) = scene
                     .objects
                     .iter()
-                    .find(|o| o.id == hover_obj_id && o.visible)
+                    .find(|o| o.id == hover_obj_id && scene.is_effectively_visible(o))
                 {
-                    let key = HoverKey::new(obj, hover_faces);
+                    let model = scene.world_matrix_of(obj);
+                    let key = HoverKey::new(obj, hover_faces, model);
                     if self.hover_lines.as_ref().is_none_or(|(k, _, _)| *k != key) {
                         let preview_lines = obj.mesh.build_face_subset_lines(
                             hover_faces,
-                            obj.transform.matrix(),
+                            model,
                             [0.15, 0.94, 1.0],
                         );
                         self.hover_lines = (!preview_lines.is_empty()).then(|| {
