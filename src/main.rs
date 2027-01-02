@@ -25,6 +25,7 @@ pub mod review;
 #[cfg(test)]
 mod review_tests;
 pub mod scene;
+pub mod script;
 pub mod texture;
 pub mod ui;
 mod viewport_input;

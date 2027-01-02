@@ -31,6 +31,7 @@ pub const GEOMETRY: &[&str] = &[
     "add_modifier",
     "remove_modifier",
     "apply_modifiers",
+    "run_geometry_script",
 ];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
@@ -46,6 +47,7 @@ pub const HEAVY: &[&str] = &[
     "set_modifiers",
     "add_modifier",
     "remove_modifier",
+    "run_geometry_script",
     "capture_views",
     "check_mesh",
     "batch",
@@ -1362,28 +1364,45 @@ pub fn dispatch(
             let Some(idx) = resolve_object_index(scene, args) else {
                 return Some(IpcResponse::error("No matching or active object found"));
             };
-            let Some(params_patch) = args.get("params").filter(|v| v.is_object()) else {
-                return Some(IpcResponse::error("update_part_recipe requires a 'params' object"));
-            };
+            let params_patch = args.get("params").filter(|v| v.is_object());
+            let code_override = args.get("code").and_then(|v| v.as_str());
+            if params_patch.is_none() && code_override.is_none() {
+                return Some(IpcResponse::error("update_part_recipe requires a 'params' object (or 'code' for script recipes)"));
+            }
             let replace = bool_arg(args, "replace", false);
-            let new_recipe = match (&scene.objects[idx].recipe, args.get("kind").and_then(|v| v.as_str())) {
-                (_, Some(kind)) => crate::parametric::PartRecipe::Generator {
-                    kind: kind.to_string(),
-                    params: params_patch.clone(),
+            let new_recipe = match (&scene.objects[idx].recipe, args.get("kind").and_then(|v| v.as_str()), code_override) {
+                (_, Some("script"), Some(code)) => crate::parametric::PartRecipe::Script {
+                    code: code.to_string(),
+                    params: params_patch.cloned().unwrap_or_else(|| json!({})),
                 },
-                (Some(crate::parametric::PartRecipe::Generator { kind, params }), None) => {
+                (Some(crate::parametric::PartRecipe::Script { code, params }), None, new_code) => {
+                    let merged = match params_patch {
+                        Some(p) if replace => p.clone(),
+                        Some(p) => crate::parametric::merge_params(params, p),
+                        None => params.clone(),
+                    };
+                    crate::parametric::PartRecipe::Script {
+                        code: new_code.map(str::to_string).unwrap_or_else(|| code.clone()),
+                        params: merged,
+                    }
+                }
+                (_, Some(kind), _) => crate::parametric::PartRecipe::Generator {
+                    kind: kind.to_string(),
+                    params: params_patch.cloned().unwrap_or_else(|| json!({})),
+                },
+                (Some(crate::parametric::PartRecipe::Generator { kind, params }), None, _) => {
                     crate::parametric::PartRecipe::Generator {
                         kind: kind.clone(),
-                        params: if replace {
-                            params_patch.clone()
-                        } else {
-                            crate::parametric::merge_params(params, params_patch)
+                        params: match params_patch {
+                            Some(p) if replace => p.clone(),
+                            Some(p) => crate::parametric::merge_params(params, p),
+                            None => params.clone(),
                         },
                     }
                 }
                 _ => {
                     return Some(IpcResponse::error(
-                        "Object has no parametric generator recipe; pass 'kind' (primitive, extrude, lathe, sweep, loft) to assign one",
+                        "Object has no parametric recipe; pass 'kind' (primitive, extrude, lathe, sweep, loft, script) to assign one",
                     ));
                 }
             };
@@ -1545,6 +1564,119 @@ pub fn dispatch(
             IpcResponse::success(
                 format!("Baked recipe and {count} modifier(s) into '{}'", obj.name),
                 json!({"object_id": obj.id, "applied_modifiers": count, "vertices": obj.mesh.positions.len(), "faces": obj.mesh.faces.len()}),
+            )
+        }
+
+        // ----------------------------------------------- procedural geometry script
+        "run_geometry_script" => {
+            let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+                return Some(IpcResponse::error("run_geometry_script requires 'code' (string)"));
+            };
+            let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+            let out = tri!(crate::script::run_script(code, &params));
+            if out.parts.is_empty() && out.return_mesh.is_none() {
+                return Some(IpcResponse::error(
+                    "Script finished without returning a mesh or calling emit(name, mesh, opts?)",
+                ));
+            }
+            let group = args
+                .get("group")
+                .and_then(|v| v.as_str())
+                .map(|g| g.trim().trim_end_matches('/').to_string())
+                .filter(|g| !g.is_empty());
+            let clear_group = bool_arg(args, "clear_group", false);
+            let parametric = bool_arg(args, "parametric", out.parts.is_empty() || out.parts.len() == 1);
+
+            history.record("MCP: run_geometry_script", scene);
+            let mut removed_count = 0usize;
+            if clear_group {
+                if let Some(ref g) = group {
+                    let prefix = format!("{g}/");
+                    let before = scene.objects.len();
+                    scene.objects.retain(|o| !o.name.starts_with(&prefix) && o.name != *g);
+                    removed_count = before - scene.objects.len();
+                }
+            }
+
+            let mut created = Vec::new();
+            let mut total_tris = 0usize;
+            if !out.parts.is_empty() {
+                let single = out.parts.len() == 1;
+                for part in out.parts {
+                    let full_name = match &group {
+                        Some(g) if !part.name.contains('/') => format!("{g}/{}", part.name),
+                        _ => part.name,
+                    };
+                    let tris = triangle_count(&part.mesh);
+                    total_tris += tris;
+                    let idx = scene.add_mesh_object(full_name.clone(), part.mesh, part.color);
+                    let obj = &mut scene.objects[idx];
+                    obj.transform.translation = part.position;
+                    obj.transform.rotation_deg = part.rotation_deg;
+                    obj.transform.scale = part.scale;
+                    if let Some(r) = part.roughness {
+                        obj.roughness = r.clamp(0.0, 1.0);
+                    }
+                    if let Some(m) = part.metallic {
+                        obj.metallic = m.clamp(0.0, 1.0);
+                    }
+                    if let Some(flat) = part.flat_shading {
+                        obj.flat_shading = flat;
+                    }
+                    if single && parametric {
+                        obj.recipe = Some(crate::parametric::PartRecipe::Script {
+                            code: code.to_string(),
+                            params: params.clone(),
+                        });
+                    }
+                    created.push(json!({
+                        "object_id": obj.id,
+                        "name": obj.name,
+                        "triangles": tris,
+                    }));
+                }
+            } else if let Some(mesh) = out.return_mesh {
+                let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
+                let raw_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Script Part");
+                let full_name = match &group {
+                    Some(g) if !raw_name.contains('/') => format!("{g}/{raw_name}"),
+                    _ => raw_name.to_string(),
+                };
+                let tris = triangle_count(&mesh);
+                total_tris += tris;
+                let idx = scene.add_mesh_object(full_name, mesh, color);
+                if parametric {
+                    scene.objects[idx].recipe = Some(crate::parametric::PartRecipe::Script {
+                        code: code.to_string(),
+                        params: params.clone(),
+                    });
+                }
+                let data = place_new_object(scene, idx, args);
+                created.push(json!({
+                    "object_id": data["object_id"],
+                    "name": data["name"],
+                    "triangles": tris,
+                }));
+            }
+
+            let first_id = created.first().and_then(|c| c["object_id"].as_u64());
+            scene.selected_object = first_id.and_then(|id| scene.objects.iter().position(|o| o.id == id));
+            ui_state.status_message = format!("Script created {} part(s)", created.len());
+            IpcResponse::success(
+                format!(
+                    "Script executed in {} step(s): created {} part(s) ({total_tris} triangles)",
+                    out.steps_used,
+                    created.len()
+                ),
+                json!({
+                    "object_id": first_id,
+                    "parts": created,
+                    "removed_count": removed_count,
+                    "total_triangles": total_tris,
+                    "steps_used": out.steps_used,
+                    "logs": out.logs,
+                    "parametric": parametric && created.len() == 1,
+                }),
             )
         }
 

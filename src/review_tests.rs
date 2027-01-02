@@ -1201,3 +1201,81 @@ fn non_destructive_recipes_and_modifier_stack_work_end_to_end() {
         assert!(names.contains(&t), "missing schema for {t}");
     }
 }
+
+#[test]
+fn procedural_geometry_script_and_parametric_re_evaluation() {
+    let mut e = Editor::new();
+    e.scene = Scene::empty();
+
+    // 1) Multi-part procedural assembly with group + clear_group regeneration.
+    let shelf_code = r#"
+        let shelves = param("shelves", 4);
+        let w = param("width", 1.2);
+        let h = param("height", 1.8);
+        let d = 0.35;
+        emit("Side L", box(0.04, h, d).translate(-w * 0.5, h * 0.5, 0), { color: [0.5, 0.35, 0.2] });
+        emit("Side R", box(0.04, h, d).translate(w * 0.5, h * 0.5, 0), { color: [0.5, 0.35, 0.2] });
+        for i in 0..shelves {
+            let y = 0.08 + i * ((h - 0.16) / (shelves - 1));
+            emit("Board " + i, box(w, 0.03, d).translate(0, y, 0), { color: [0.58, 0.40, 0.24] });
+        }
+    "#;
+    let run1 = e.call(
+        "run_geometry_script",
+        json!({"code": shelf_code, "params": {"shelves": 4}, "group": "Bookshelf"}),
+    );
+    assert!(run1.ok, "{}", run1.message);
+    assert_eq!(e.scene.objects.len(), 6);
+    assert!(e.scene.objects.iter().all(|o| o.name.starts_with("Bookshelf/")));
+
+    // Re-run with clear_group: true and 6 shelves -> replaces old 6 parts with 8 parts cleanly!
+    let run2 = e.call(
+        "run_geometry_script",
+        json!({"code": shelf_code, "params": {"shelves": 6}, "group": "Bookshelf", "clear_group": true}),
+    );
+    assert!(run2.ok, "{}", run2.message);
+    assert_eq!(run2.data["removed_count"].as_u64().unwrap(), 6);
+    assert_eq!(e.scene.objects.len(), 8);
+
+    // 2) Single-part parametric script updated later via update_part_recipe + modifier stack!
+    let gear_code = r#"
+        let teeth = param("teeth", 8);
+        let r = param("radius", 0.8);
+        return extrude(gear_points(teeth, r, r * 0.78), 0.2, {
+            holes: [circle_points(r * 0.25, 12)]
+        });
+    "#;
+    let g = e.call(
+        "run_geometry_script",
+        json!({"code": gear_code, "params": {"teeth": 8, "radius": 0.8}, "name": "ParamGear", "parametric": true}),
+    );
+    assert!(g.ok, "{}", g.message);
+    assert!(g.data["parametric"].as_bool().unwrap());
+    let gid = g.data["object_id"].as_u64().unwrap();
+
+    // Attach a non-destructive bevel modifier on top of the script recipe.
+    let bm = e.call("add_modifier", json!({"object_id": gid, "modifier": {"type": "bevel_edges", "width": 0.015, "segments": 1, "angle_deg": 40}}));
+    assert!(bm.ok, "{}", bm.message);
+    let verts_8 = e.scene.objects.iter().find(|o| o.id == gid).unwrap().mesh.positions.len();
+
+    // Update `teeth` from 8 -> 14 via update_part_recipe: script re-runs AND bevel re-applies!
+    let upd = e.call("update_part_recipe", json!({"object_id": gid, "params": {"teeth": 14}}));
+    assert!(upd.ok, "{}", upd.message);
+    let verts_14 = e.scene.objects.iter().find(|o| o.id == gid).unwrap().mesh.positions.len();
+    assert!(verts_14 > verts_8, "expected more vertices for 14 teeth ({verts_14} vs {verts_8})");
+
+    // Project save/load round-trip preserves PartRecipe::Script.
+    let path = std::env::temp_dir().join("script_recipe_roundtrip.spatial.json");
+    project::save(&path, &e.scene, &e.camera).unwrap();
+    let loaded = project::load(&path).unwrap();
+    assert!(matches!(
+        loaded.scene.objects.iter().find(|o| o.id == gid).unwrap().recipe,
+        Some(crate::parametric::PartRecipe::Script { .. })
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(project::backup_path(&path));
+
+    let tools = crate::mcp::mcp_tool_definitions();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"run_geometry_script"));
+}

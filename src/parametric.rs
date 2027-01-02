@@ -23,6 +23,12 @@ pub enum PartRecipe {
     BaseMesh {
         mesh: Box<Mesh>,
     },
+    /// Embedded procedural geometry script with named JSON parameters (re-run on `update_part_recipe`).
+    Script {
+        code: String,
+        #[serde(default)]
+        params: Value,
+    },
 }
 
 fn default_true() -> bool { true }
@@ -228,6 +234,7 @@ fn points3(v: &Value) -> Vec<Vec3> {
 pub fn generate_base_mesh(recipe: &PartRecipe) -> Result<Mesh, String> {
     match recipe {
         PartRecipe::BaseMesh { mesh } => Ok((**mesh).clone()),
+        PartRecipe::Script { code, params } => crate::script::eval_single_mesh_script(code, params),
         PartRecipe::Generator { kind, params } => match kind.trim().to_lowercase().as_str() {
             "primitive" => {
                 let prim = params
@@ -730,6 +737,7 @@ pub fn recipe_summary(recipe: &PartRecipe) -> Value {
     match recipe {
         PartRecipe::Generator { kind, params } => json!({ "type": "generator", "kind": kind, "params": params }),
         PartRecipe::BaseMesh { mesh } => json!({ "type": "base_mesh", "vertices": mesh.positions.len(), "faces": mesh.faces.len() }),
+        PartRecipe::Script { code, params } => json!({ "type": "script", "code": code, "params": params }),
     }
 }
 
