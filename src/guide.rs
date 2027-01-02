@@ -320,8 +320,20 @@ fn guide_lists_every_tool() {
 
 #[test]
 fn guide_names_buttons_and_commands_as_the_app_does() {
-    let ui = include_str!("ui.rs");
-    let app = [ui, include_str!("ui/feedback.rs"), include_str!("ui/agent.rs"), include_str!("gltf.rs")].concat();
+    let app = [
+        include_str!("ui.rs"),
+        include_str!("ui/theme.rs"),
+        include_str!("ui/scene_panel.rs"),
+        include_str!("ui/library_view.rs"),
+        include_str!("ui/projects_view.rs"),
+        include_str!("ui/review.rs"),
+        include_str!("ui/viewport.rs"),
+        include_str!("ui/dialogs.rs"),
+        include_str!("ui/feedback.rs"),
+        include_str!("ui/agent.rs"),
+        include_str!("gltf.rs"),
+    ]
+    .concat();
     let texts: Vec<&str> = app.split('"').collect();
     let controls = page("controls.html").replace("&amp;", "&");
     for name in between(&controls, "<b>", "</b>") {
@@ -332,7 +344,7 @@ fn guide_names_buttons_and_commands_as_the_app_does() {
         });
         assert!(found || name == "×", "docs/controls.html speaks of “{name}”, which is not in the app");
     }
-    let commands = between(ui, "let mut commands: Vec<", "];").next().unwrap();
+    let commands = between(&app, "let mut commands: Vec<", "];").next().unwrap();
     let mut count = 0;
     for line in commands.lines().filter(|l| l.trim_start().starts_with("(icon::")) {
         let label = line.split('"').nth(1).unwrap();
