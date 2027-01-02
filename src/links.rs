@@ -96,9 +96,16 @@ fn follow(scene: &mut Scene, idx: usize, live: bool, seen: &mut HashSet<usize>, 
             }
         }
         if *parent_shown != visible && *shown == part.visible {
-            part.visible = visible;
+            // What was hidden on its own, such as the cutter of a hole, stays hidden.
+            if visible {
+                part.visible |= part.hidden_with_parent;
+            } else {
+                part.hidden_with_parent = part.visible;
+                part.visible = false;
+            }
         }
     }
+    part.hidden_with_parent &= !part.visible;
     part.seen.own = Some((part.transform.clone(), part.visible));
     part.seen.parent = Some((parent, to, visible));
 }
@@ -401,6 +408,7 @@ pub fn run(tool: &str, scene: &mut Scene, history: &mut UndoHistory, args: &Valu
                     part.transform = placed;
                 }
                 part.parent_id = Some(parent);
+                part.hidden_with_parent = false;
                 part.seen = Seen { shape: part.seen.shape, ..Seen::default() };
             }
             let verb = if parts.len() == 1 { "moves" } else { "move" };
@@ -610,6 +618,18 @@ mod tests {
         assert_eq!(e.scene.objects.iter().map(|o| o.visible).collect::<Vec<_>>(), [false, false, false, true]);
         ok(&mut e, "transform_object", json!({"object_id": 1, "visible": true}));
         assert!(e.scene.objects.iter().all(|o| o.visible));
+        // A part that was hidden on its own stays hidden, also in a project that was saved meanwhile.
+        ok(&mut e, "transform_object", json!({"object_id": 3, "visible": false}));
+        ok(&mut e, "transform_object", json!({"object_id": 1, "visible": false}));
+        e.scene.objects = serde_json::from_value(json!(e.scene.objects)).unwrap();
+        ok(&mut e, "transform_object", json!({"object_id": 1, "visible": true}));
+        assert_eq!(e.scene.objects.iter().map(|o| o.visible).collect::<Vec<_>>(), [true, true, false, true]);
+        // One that is shown while its parent is hidden has nothing to come back from.
+        ok(&mut e, "transform_object", json!({"object_id": 1, "visible": false}));
+        ok(&mut e, "transform_object", json!({"object_id": 2, "visible": true}));
+        ok(&mut e, "transform_object", json!({"object_id": 2, "visible": false}));
+        ok(&mut e, "transform_object", json!({"object_id": 1, "visible": true}));
+        assert!(!part(&e, 2).visible);
     }
 
     #[test]

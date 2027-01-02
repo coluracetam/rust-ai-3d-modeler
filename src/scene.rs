@@ -223,6 +223,9 @@ pub struct SceneObject {
     /// The part it moves with (see `links`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<u64>,
+    /// It is hidden because that part is, and comes back with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_with_parent: bool,
     /// The first of the linked copies that share one shape, for the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_of: Option<u64>,
@@ -304,6 +307,7 @@ impl SceneObject {
             modifiers: Vec::new(),
             made: Default::default(),
             parent_id: None,
+            hidden_with_parent: false,
             instance_of: None,
             seen: Default::default(),
         }
@@ -335,6 +339,7 @@ impl SceneObject {
             modifiers: Vec::new(),
             made: Default::default(),
             parent_id: None,
+            hidden_with_parent: false,
             instance_of: None,
             seen: Default::default(),
         }
