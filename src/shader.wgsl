@@ -1,7 +1,16 @@
 struct GlobalUniforms {
     view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     clip_plane: vec4<f32>,
+    // xyz = normalized direction toward key light, w = key_intensity
+    key_light: vec4<f32>,
+    // xyz = key linear RGB, w = fill_intensity
+    key_color: vec4<f32>,
+    // xyz = fill linear RGB, w = ambient_intensity
+    fill_color: vec4<f32>,
+    // x = shadow_strength (0 disables), y = exposure, z = show_backfaces (0 or 1), w = shadow world texel size
+    lighting_params: vec4<f32>,
 };
 
 struct ObjectUniforms {
@@ -35,6 +44,12 @@ struct ImageLayer {
 
 @group(0) @binding(0)
 var<uniform> global: GlobalUniforms;
+
+@group(0) @binding(1)
+var shadow_map: texture_depth_2d;
+
+@group(0) @binding(2)
+var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(0)
 var<uniform> object: ObjectUniforms;
@@ -71,6 +86,43 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.color = in.color;
     out.local_normal = in.normal;
     return out;
+}
+
+@vertex
+fn vs_shadow(in: VertexInput) -> @builtin(position) vec4<f32> {
+    let world_p = object.model * vec4<f32>(in.position, 1.0);
+    return global.light_view_proj * world_p;
+}
+
+const SHADOW_TEXEL: f32 = 1.0 / 1024.0;
+
+// 3x3 hardware PCF directional shadow factor (1.0 = lit, 1.0 - strength = fully shadowed).
+fn sample_shadow(world_pos: vec3<f32>, N: vec3<f32>, key_dir: vec3<f32>) -> f32 {
+    let strength = global.lighting_params.x;
+    let offset_pos = world_pos + N * (global.lighting_params.w * 2.5);
+    let light_clip = global.light_view_proj * vec4<f32>(offset_pos, 1.0);
+    let ndc = light_clip.xyz / light_clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
+    let bias = max(0.0020 * (1.0 - max(dot(N, key_dir), 0.0)), 0.0005);
+    var sum = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let sample_uv = clamp(uv + vec2<f32>(f32(dx), f32(dy)) * SHADOW_TEXEL, vec2<f32>(0.0), vec2<f32>(1.0));
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, sample_uv, ndc.z - bias);
+        }
+    }
+    let lit = mix(1.0, sum / 9.0, strength);
+    return select(1.0, lit, strength > 0.001 && in_bounds);
+}
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Keep the pattern functions in sync with the GLB baker in bake/pattern.rs.
@@ -233,7 +285,7 @@ fn evaluate_procedural_pattern(
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     if (dot(global.clip_plane.xyz, in.world_pos) + global.clip_plane.w < 0.0) { discard; }
     let mode = i32(round(object.params.z));
     if (mode == 3) {
@@ -289,32 +341,42 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let spec = pow(max(dot(N, H), 0.0), 28.0) * 0.18;
         let ambient = mix(vec3<f32>(0.18, 0.14, 0.13), vec3<f32>(0.34, 0.28, 0.25), N.y * 0.5 + 0.5);
         let col = clay_base * (ambient + vec3<f32>(0.85, 0.82, 0.78) * ndotl + fill) + vec3<f32>(spec + rim) + emissive;
-        return vec4<f32>(selection_glow(col, N, V), object.inspection.x);
+        let tinted = select(col, mix(col, vec3<f32>(0.95, 0.16, 0.14), 0.72), global.lighting_params.z > 0.5 && !front_facing);
+        return vec4<f32>(selection_glow(tinted, N, V), object.inspection.x);
     }
 
-    // Mode 0: Studio 3-Point PBR-inspired lighting + Procedural Texture + Emissive Glow
+    // Mode 0: Studio 3-Point PBR-inspired lighting + Shadow Map + ACES Tone Mapping + Emissive Glow
     let roughness = clamp(object.params.x, 0.05, 1.0);
     let metallic = clamp(object.params.y, 0.0, 1.0);
 
-    let key_dir = normalize(vec3<f32>(0.6, 0.85, 0.5));
+    let key_dir = normalize(global.key_light.xyz);
+    let key_intensity = global.key_light.w;
+    let key_col = global.key_color.xyz;
+    let fill_intensity = global.key_color.w;
+    let fill_col = global.fill_color.xyz;
+    let ambient_intensity = global.fill_color.w;
+    let exposure = global.lighting_params.y;
     let fill_dir = normalize(vec3<f32>(-0.75, 0.25, 0.4));
     let back_dir = normalize(vec3<f32>(0.1, 0.4, -0.9));
 
-    let k_diff = max(dot(N, key_dir), 0.0);
-    let f_diff = max(dot(N, fill_dir), 0.0) * 0.35;
+    let shadow = sample_shadow(in.world_pos, N, key_dir);
+    let k_diff = max(dot(N, key_dir), 0.0) * key_intensity * shadow;
+    let f_diff = max(dot(N, fill_dir), 0.0) * fill_intensity;
     let b_diff = max(dot(N, back_dir), 0.0) * 0.25;
 
     let H = normalize(key_dir + V);
     let shininess = mix(96.0, 8.0, roughness);
     let spec_strength = mix(0.08, 0.65, 1.0 - roughness) + metallic * 0.35;
-    let spec = pow(max(dot(N, H), 0.0), shininess) * spec_strength;
+    let spec = pow(max(dot(N, H), 0.0), shininess) * spec_strength * key_intensity * shadow;
 
-    let hemi = mix(vec3<f32>(0.14, 0.15, 0.18), vec3<f32>(0.30, 0.32, 0.36), N.y * 0.5 + 0.5);
-    let diffuse_light = hemi + vec3<f32>(0.92, 0.90, 0.86) * k_diff + vec3<f32>(0.65, 0.75, 0.90) * f_diff + vec3<f32>(0.8, 0.8, 0.9) * b_diff;
+    let hemi = mix(vec3<f32>(0.14, 0.15, 0.18), vec3<f32>(0.30, 0.32, 0.36), N.y * 0.5 + 0.5) * ambient_intensity;
+    let diffuse_light = hemi + key_col * k_diff + fill_col * f_diff + vec3<f32>(0.8, 0.8, 0.9) * b_diff;
     let spec_color = mix(vec3<f32>(1.0), surface_color, metallic);
 
-    let final_rgb = surface_color * diffuse_light * (1.0 - metallic * 0.45) + spec_color * spec + emissive;
-    return vec4<f32>(selection_glow(final_rgb, N, V), object.inspection.x);
+    let raw_rgb = surface_color * diffuse_light * (1.0 - metallic * 0.45) + spec_color * spec + emissive;
+    let mapped_rgb = aces_tonemap(raw_rgb * exposure);
+    let tinted = select(mapped_rgb, mix(mapped_rgb, vec3<f32>(0.95, 0.16, 0.14), 0.72), global.lighting_params.z > 0.5 && !front_facing);
+    return vec4<f32>(selection_glow(tinted, N, V), object.inspection.x);
 }
 
 // Whole-part selection: a teal tint plus a fresnel rim so the part reads at any distance.

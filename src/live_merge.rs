@@ -100,6 +100,7 @@ pub fn merge(live: &mut Scene, base: &Scene, mut result: Scene) -> bool {
         library_asset,
         library_place,
         units,
+        lighting,
         mode,
         selection_volume,
         active_comment_id,

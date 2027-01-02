@@ -401,6 +401,7 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
         }
         "add_mesh" | "add_extrude" | "add_loft" | "add_sdf_mesh" | "add_lathe" | "add_sweep" => (Building, format!("Adding {}", new("a part"))),
         "library_insert_asset" => (Building, "Adding a part from the library".into()),
+        "set_lighting" => (Building, "Adjusting the lighting".into()),
         "edit_mesh" => (Building, format!("Shaping {}", part())),
         "deform_object" => (Building, format!("Bending {} into shape", part())),
         "sculpt_stroke" | "voxel_brush" | "voxel_remesh" => (Building, format!("Sculpting {}", part())),

@@ -1851,3 +1851,30 @@ fn a_tool_that_crashes_answers_and_changes_nothing() {
     }
     assert!(e.call("add_primitive", json!({"shape": "cube"})).ok);
 }
+
+#[test]
+fn set_lighting_applies_presets_overrides_and_merges_live() {
+    let mut e = Editor::new();
+    let default_lighting = e.scene.lighting.clone();
+    let base = e.scene.clone();
+
+    let r = e.call("set_lighting", json!({ "preset": "warm", "exposure": 1.3, "show_backfaces": true }));
+    assert!(r.ok, "{}", r.message);
+    assert!(e.scene.lighting.show_backfaces);
+    assert!((e.scene.lighting.exposure - 1.3).abs() < 1e-4);
+    assert!(e.scene.lighting.key_color[0] > e.scene.lighting.key_color[2]);
+
+    // live_merge propagates lighting changes from background/batch commands.
+    let mut live = base.clone();
+    crate::live_merge::merge(&mut live, &base, e.scene.clone());
+    assert_eq!(live.lighting, e.scene.lighting);
+
+    // Invalid preset, zero direction, and empty call are rejected.
+    assert!(!e.call("set_lighting", json!({ "preset": "neon" })).ok);
+    assert!(!e.call("set_lighting", json!({ "key_direction": [0, 0, 0] })).ok);
+    assert!(!e.call("set_lighting", json!({})).ok);
+
+    // Undo restores previous lighting.
+    assert!(e.history.undo(&mut e.scene).is_some());
+    assert_eq!(e.scene.lighting, default_lighting);
+}

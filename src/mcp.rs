@@ -541,6 +541,26 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "set_lighting",
+            "description": "Adjust the scene's studio lighting, directional shadows, ACES tone-mapping exposure, or backface inspection tint. Pass a preset and/or override individual properties.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["studio", "warm", "cool", "dramatic", "flat"], "description": "Named lighting preset applied before any explicit overrides." },
+                    "key_direction": { "type": "array", "items": { "type": "number" }, "description": "Direction [x, y, z] toward the key light (must be non-zero)." },
+                    "key_color": { "type": "array", "items": { "type": "number" }, "description": "Key light RGB color [r, g, b] in 0.0..1.0." },
+                    "key_intensity": { "type": "number", "description": "Key light intensity in 0.0..4.0." },
+                    "fill_color": { "type": "array", "items": { "type": "number" }, "description": "Fill light RGB color [r, g, b] in 0.0..1.0." },
+                    "fill_intensity": { "type": "number", "description": "Fill light intensity in 0.0..2.0." },
+                    "ambient_intensity": { "type": "number", "description": "Hemisphere ambient intensity in 0.0..2.0." },
+                    "exposure": { "type": "number", "description": "ACES tone-mapping exposure in 0.25..4.0 (default 1.0)." },
+                    "shadows": { "type": "boolean", "description": "Enable or disable directional key-light shadow mapping." },
+                    "shadow_strength": { "type": "number", "description": "Shadow darkness in 0.0..1.0 (default 0.65)." },
+                    "show_backfaces": { "type": "boolean", "description": "Tint back-facing triangles coral-red to inspect flipped normals." }
+                }
+            }
+        },
+        {
             "name": "undo",
             "description": "Undo the last modeling/sculpting action. A whole batch counts as one.",
             "inputSchema": { "type": "object", "properties": {} }
