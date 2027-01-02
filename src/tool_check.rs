@@ -252,7 +252,7 @@ fn show(value: &Value) -> String {
 
 /// The candidate a misspelt word most likely stands for: few letters off, or a longer or shorter
 /// form of it (`pos` for `position`, `id` for `object_id`).
-fn closest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub fn closest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let word = word.to_lowercase();
     let length = word.chars().count();
     candidates
@@ -372,6 +372,7 @@ mod tests {
             "align_object" => json!({"target_object_id": other}),
             "deform_object" => json!({"mode": "bend"}),
             "add_extrude" | "add_lathe" | "add_sweep" => json!({"profile": [[0, 0], [1, 0], [1, 1]]}),
+            "run_geometry_script" => json!({"code": "return cube(1)"}),
             "select_faces" => json!({"mode": "all"}),
             "set_texture" => json!({"text": "A", "side": "front"}),
             "sculpt_stroke" => json!({"point": [1, 1, 1]}),

@@ -18,6 +18,7 @@ For full architectural details, module layout, and the AI-driven spatial comment
 - `select_faces`: Select faces by `box`, `sphere`, `connected`, `surface`, `normal`, `similar`, `path`, `invert`, `grow` or `shrink`, with `op` replace/add/subtract.
 - `add_mesh` / `add_extrude` / `add_loft`: Create a part from raw vertices and faces, from a 2D outline (points, a shape or path commands, with `holes`) raised into a solid, or by skinning through cross-sections.
 - `deform_object` / `align_object` / `scatter_object`: Bend, twist, taper, roughen or lattice-deform a part; line parts up or stack them; spread copies over a surface.
+- `run_geometry_script`: Make parts with a small script (loops, formulas, chance), as one part with changeable parameters or as a group that can be made again.
 - `update_part_recipe`: Change the sizes of a part made by a generator without building it again.
 - `set_modifiers` / `add_modifier` / `remove_modifier` / `apply_modifiers`: Bevels, arrays, mirrors, deformers and live holes on top of a part, which can be changed until its mesh is edited or they are applied.
 - `join_objects` / `separate_object`: Make one part out of several, or take loose pieces or the selected faces apart.

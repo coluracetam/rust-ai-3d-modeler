@@ -418,6 +418,7 @@ fn describe(tool: &str, args: &Value, scene: &Scene) -> (Option<Phase>, String) 
         "update_part_recipe" | "set_modifiers" | "add_modifier" | "remove_modifier" | "apply_modifiers" => {
             (Building, format!("Shaping {}", part()))
         }
+        "run_geometry_script" => (Building, "Running a geometry script".into()),
         "join_objects" => (Building, "Joining parts into one".into()),
         "separate_object" => (Building, format!("Taking {} apart", part())),
         "delete_object" => (Building, format!("Removing {}", part())),

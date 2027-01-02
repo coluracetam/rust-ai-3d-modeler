@@ -215,7 +215,7 @@ fn comment_for_agent(scene: &Scene, c: &SpatialComment) -> Value {
 }
 
 /// A part of the scene for an agent, with all there is to know about it.
-fn every_detail(scene: &Scene, idx: usize) -> Value {
+fn every_detail(scene: &Scene, idx: usize, alone: bool) -> Value {
     let obj = &scene.objects[idx];
     let mut min_p = Vec3::splat(f32::MAX);
     let mut max_p = Vec3::splat(f32::MIN);
@@ -259,7 +259,7 @@ fn every_detail(scene: &Scene, idx: usize) -> Value {
         "local_bounds_min": min_p.to_array(),
         "local_bounds_max": max_p.to_array(),
     });
-    crate::parametric::describe(obj, &mut facts);
+    crate::parametric::describe(obj, &mut facts, alone);
     facts
 }
 
@@ -329,8 +329,8 @@ pub fn summarize_scene(
     show_grid: bool,
 ) -> Value {
     let brief = parts.len() > DETAILED_PARTS;
-    let describe = if brief { main_facts } else { every_detail };
-    let objects: Vec<Value> = parts.iter().skip(offset).take(LISTED_PARTS).map(|&idx| describe(scene, idx)).collect();
+    let describe = |&idx: &usize| if brief { main_facts(scene, idx) } else { every_detail(scene, idx, parts.len() == 1) };
+    let objects: Vec<Value> = parts.iter().skip(offset).take(LISTED_PARTS).map(describe).collect();
     let next = offset + objects.len();
 
     let unresolved_comments: Vec<Value> = scene
@@ -546,7 +546,7 @@ pub fn is_read_only(tool: &str) -> bool {
 }
 
 /// Changes the material and painted colours of a part as `set_material` asks.
-fn change_look(obj: &mut crate::scene::SceneObject, args: &Value) -> Result<(), String> {
+pub(crate) fn change_look(obj: &mut crate::scene::SceneObject, args: &Value) -> Result<(), String> {
     if !args["color"].is_null() {
         obj.color = parse_color(&args["color"], obj.color);
     }

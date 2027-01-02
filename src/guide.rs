@@ -29,8 +29,8 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "scatter_object", "delete_object", "clear_scene",
     ]),
     ("Change a shape", "", &["edit_mesh", "boolean", "deform_object", "join_objects", "separate_object", "sculpt_stroke", "voxel_brush", "voxel_remesh"]),
-    ("Change how a part is made", "Parts remember how they were made, until their mesh is edited.", &[
-        "update_part_recipe", "set_modifiers", "add_modifier", "remove_modifier", "apply_modifiers",
+    ("Change how a part is made", "Make parts with a script, and change parts that remember how they were made. They do until their mesh is edited.", &[
+        "run_geometry_script", "update_part_recipe", "set_modifiers", "add_modifier", "remove_modifier", "apply_modifiers",
     ]),
     ("Colour and texture", "", &["set_material", "paint_faces", "set_texture"]),
     ("Select", "", &["select_object", "select_faces", "clear_selection"]),
@@ -134,6 +134,9 @@ fn meaning(tool: &str, argument: &str) -> &'static str {
         ("add_loft", "closed") => "Join the last ring to the first.",
         ("add_mesh", "fix_winding") => "Turn a closed shape that is inside out. On by default.",
         ("add_mesh", "flat_shading") => "Show every face flat instead of rounding the light over them. On by default.",
+        ("run_geometry_script", "position") => "Where to put everything the script makes.",
+        ("run_geometry_script", "rotation_deg") => "How to turn everything the script makes.",
+        ("run_geometry_script", "scale") => "How to stretch everything the script makes.",
         ("add_modifier", "name") => "The part, by its name. Give this or its number.",
         ("align_object", "gap") => "Space to leave, 0 by default.",
         ("align_object", "target_object_id") => "The part to line up with, by its number. Not needed for <code>ground</code>.",

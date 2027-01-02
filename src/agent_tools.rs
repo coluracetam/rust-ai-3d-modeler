@@ -32,6 +32,7 @@ pub const GEOMETRY: &[&str] = &[
     "add_modifier",
     "remove_modifier",
     "apply_modifiers",
+    "run_geometry_script",
 ];
 /// `edit_mesh` operations with lengths or angles. They run on the part at the size it has in the
 /// scene, so a cube stretched into a board is edited like a real board.
@@ -64,6 +65,7 @@ pub const HEAVY: &[&str] = &[
     "set_modifiers",
     "add_modifier",
     "remove_modifier",
+    "run_geometry_script",
     "capture_views",
     "check_mesh",
     "batch",
@@ -393,12 +395,6 @@ fn selection_op(args: &Value) -> Result<(bool, bool), String> {
         "subtract" | "remove" => Ok((false, true)),
         other => Err(format!("Unknown op '{other}'. Use replace, add or subtract.")),
     }
-}
-
-fn points3(v: &Value) -> Vec<Vec3> {
-    v.as_array()
-        .map(|a| a.iter().map(|p| parse_vec3(p, Vec3::NAN)).collect())
-        .unwrap_or_default()
 }
 
 fn place_new_object(scene: &mut Scene, idx: usize, args: &Value) -> Value {
@@ -1045,47 +1041,7 @@ pub fn dispatch(
 
         // --------------------------------------------------------------- generators
         "add_mesh" => {
-            let positions = points3(&args["vertices"]);
-            if positions.len() < 3 || positions.iter().any(|p| !p.is_finite()) {
-                return Some(IpcResponse::error("vertices needs at least 3 finite [x, y, z] entries"));
-            }
-            if positions.len() > 2_000_000 {
-                return Some(IpcResponse::error("too many vertices (limit 2,000,000)"));
-            }
-            let mut faces: Vec<Vec<usize>> = Vec::new();
-            for (i, f) in args["faces"].as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
-                let Some(list) = f.as_array() else {
-                    return Some(IpcResponse::error(format!("faces[{i}] must be a list of vertex indices")));
-                };
-                let face: Vec<usize> = list.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
-                if face.len() != list.len() || face.len() < 3 {
-                    return Some(IpcResponse::error(format!("faces[{i}] needs at least 3 non-negative integer indices")));
-                }
-                if let Some(bad) = face.iter().find(|&&v| v >= positions.len()) {
-                    return Some(IpcResponse::error(format!(
-                        "faces[{i}] uses vertex {bad}, but there are only {} vertices (indices start at 0)",
-                        positions.len()
-                    )));
-                }
-                faces.push(face);
-            }
-            if faces.is_empty() {
-                return Some(IpcResponse::error("faces must list at least one polygon"));
-            }
-            let mut mesh = Mesh::new(positions, faces);
-            if let Some(cols) = args.get("vertex_colors").and_then(|v| v.as_array()) {
-                if cols.len() != mesh.positions.len() {
-                    return Some(IpcResponse::error("vertex_colors must have one [r, g, b] per vertex"));
-                }
-                mesh.colors = cols.iter().map(|c| parse_color(c, [1.0; 3])).collect();
-            }
-            let report = ops::check_mesh(&mesh);
-            if report.inside_out && bool_arg(args, "fix_winding", true) {
-                for f in &mut mesh.faces {
-                    f.reverse();
-                }
-            }
-            mesh.recalculate_normals();
+            let (mesh, report, winding_fixed) = tri!(crate::generators::polygons(args));
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
             history.record("MCP: add_mesh", scene);
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Mesh");
@@ -1093,7 +1049,7 @@ pub fn dispatch(
             scene.objects[idx].flat_shading = true;
             let mut data = place_new_object(scene, idx, args);
             data["watertight"] = json!(report.watertight);
-            data["winding_fixed"] = json!(report.inside_out && bool_arg(args, "fix_winding", true));
+            data["winding_fixed"] = json!(winding_fixed);
             data["boundary_edges"] = json!(report.boundary_edges);
             IpcResponse::success(
                 format!("Added mesh '{}' (object_id={})", data["name"].as_str().unwrap_or(""), data["object_id"]),
@@ -1162,6 +1118,12 @@ pub fn dispatch(
 
         "update_part_recipe" | "set_modifiers" | "add_modifier" | "remove_modifier" | "apply_modifiers" => {
             let answer = tri!(crate::parametric::run(&req.tool, scene, history, args));
+            ui_state.status_message = answer.message.clone();
+            answer
+        }
+
+        "run_geometry_script" => {
+            let answer = tri!(crate::script::run(scene, history, args));
             ui_state.status_message = answer.message.clone();
             answer
         }

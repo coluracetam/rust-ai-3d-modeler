@@ -45,6 +45,7 @@ mod comment_loop_tests;
 #[cfg(test)]
 mod stretched_tests;
 pub mod scene;
+mod script;
 mod solids;
 pub mod texture;
 mod tool_check;

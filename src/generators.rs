@@ -1,5 +1,6 @@
-//! Turns the arguments of `add_primitive`, `add_extrude`, `add_lathe`, `add_sweep` and `add_loft` into a mesh.
+//! Turns the arguments of `add_primitive`, `add_mesh`, `add_extrude`, `add_lathe`, `add_sweep` and `add_loft` into a mesh.
 use crate::curves::{self, CurveMode};
+use crate::ipc::parse_color;
 use crate::mesh::Mesh;
 use crate::modeling;
 use crate::modeling_ops as ops;
@@ -74,6 +75,53 @@ pub fn primitive(args: &Value) -> Result<Mesh, String> {
             ));
         }
     })
+}
+
+/// The mesh of `add_mesh`, what there is to say about it, and whether it was turned inside out.
+pub fn polygons(args: &Value) -> Result<(Mesh, ops::MeshReport, bool), String> {
+    let positions = points3("vertices", &args["vertices"])?;
+    if positions.len() < 3 || positions.iter().any(|p| !p.is_finite()) {
+        return Err("vertices needs at least 3 finite [x, y, z] entries".into());
+    }
+    if positions.len() > 2_000_000 {
+        return Err("too many vertices (limit 2,000,000)".into());
+    }
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    for (i, f) in args["faces"].as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
+        let Some(list) = f.as_array() else {
+            return Err(format!("faces[{i}] must be a list of vertex indices"));
+        };
+        let face: Vec<usize> = list.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+        if face.len() != list.len() || face.len() < 3 {
+            return Err(format!("faces[{i}] needs at least 3 non-negative integer indices"));
+        }
+        if let Some(bad) = face.iter().find(|&&v| v >= positions.len()) {
+            return Err(format!(
+                "faces[{i}] uses vertex {bad}, but there are only {} vertices (indices start at 0)",
+                positions.len()
+            ));
+        }
+        faces.push(face);
+    }
+    if faces.is_empty() {
+        return Err("faces must list at least one polygon".into());
+    }
+    let mut mesh = Mesh::new(positions, faces);
+    if let Some(cols) = args.get("vertex_colors").and_then(|v| v.as_array()) {
+        if cols.len() != mesh.positions.len() {
+            return Err("vertex_colors must have one [r, g, b] per vertex".into());
+        }
+        mesh.colors = cols.iter().map(|c| parse_color(c, [1.0; 3])).collect();
+    }
+    let report = ops::check_mesh(&mesh);
+    let winding_fixed = report.inside_out && args["fix_winding"].as_bool().unwrap_or(true);
+    if winding_fixed {
+        for f in &mut mesh.faces {
+            f.reverse();
+        }
+    }
+    mesh.recalculate_normals();
+    Ok((mesh, report, winding_fixed))
 }
 
 pub fn extrude(args: &Value) -> Result<Mesh, String> {

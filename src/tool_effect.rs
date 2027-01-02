@@ -24,6 +24,7 @@ const MODIFYING: &[(&str, &str, &[&str])] = &[
     ("add_extrude", "curve", &["profile", "holes"]),
     ("add_lathe", "curve", &["profile"]),
     ("add_sweep", "profile_curve", &["profile"]),
+    ("run_geometry_script", "clear_group", &["group"]),
 ];
 
 /// Colours that are tints: they multiply the part's colour, and above 1 they lighten it.

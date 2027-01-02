@@ -78,7 +78,7 @@ fn base_centre(scene: &Scene, parts: &[usize]) -> Result<Vec3, String> {
 
 /// `transform` after the space around it was stretched by `factor` and then turned by `turn_deg`,
 /// both about the origin. `None` when that would skew the part, which a transform cannot hold.
-fn turned(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> Option<Transform> {
+pub fn turned(transform: &Transform, turn_deg: Vec3, factor: Vec3) -> Option<Transform> {
     let quat = |deg: Vec3| {
         let r = deg.as_dvec3() * (std::f64::consts::PI / 180.0);
         DQuat::from_euler(EulerRot::XYZ, r.x, r.y, r.z)

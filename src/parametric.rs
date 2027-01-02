@@ -12,7 +12,7 @@ use crate::ipc::{IpcResponse, resolve_object_index};
 use crate::mesh::Mesh;
 use crate::modeling::{self, BooleanOp, axis_index};
 use crate::scene::{Scene, SceneObject};
-use crate::{generators, modeling_ops, tool_check, tool_effect};
+use crate::{generators, modeling_ops, script, tool_check, tool_effect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,8 @@ pub enum PartRecipe {
     Generator { kind: String, params: Value },
     /// A mesh from elsewhere, such as an import or an edited part.
     BaseMesh { mesh: Box<Mesh> },
+    /// A geometry script that makes one mesh, and its parameters.
+    Script { code: String, params: Value },
 }
 
 /// The generators a recipe can use, with the tools whose arguments they take.
@@ -49,30 +51,40 @@ impl PartRecipe {
     }
 
     /// The same recipe with other values. `null` takes one out.
-    fn changed(&self, patch: &Map<String, Value>, replace: bool) -> Option<Self> {
-        let Self::Generator { kind, params } = self else { return None };
+    fn changed(&self, patch: &Map<String, Value>, replace: bool, code: Option<&str>) -> Option<Self> {
+        let (Self::Generator { params, .. } | Self::Script { params, .. }) = self else { return None };
         let mut params = if replace { Map::new() } else { params.as_object().cloned().unwrap_or_default() };
         for (key, value) in patch {
             if value.is_null() { params.remove(key) } else { params.insert(key.clone(), value.clone()) };
         }
-        Some(Self::Generator { kind: kind.clone(), params: params.into() })
+        let params = params.into();
+        Some(match self {
+            Self::Script { code: old, .. } => Self::Script { code: code.unwrap_or(old).into(), params },
+            Self::Generator { kind, .. } => Self::Generator { kind: kind.clone(), params },
+            Self::BaseMesh { .. } => return None,
+        })
     }
 
     /// Refuses what the tool would refuse too.
-    fn check(&self) -> Result<(), String> {
-        let Self::Generator { kind, params } = self else { return Ok(()) };
+    pub fn check(&self) -> Result<(), String> {
+        let (kind, params) = match self {
+            Self::Generator { kind, params } => (kind, params),
+            Self::Script { code, params } => return script::check(code, params),
+            Self::BaseMesh { .. } => return Ok(()),
+        };
         let names = || GENERATORS.iter().map(|g| g.0).collect::<Vec<_>>().join(", ");
         let (_, tool) = GENERATORS.iter().find(|g| g.0 == kind).ok_or_else(|| format!("No recipe kind '{kind}'. Use {}", names()))?;
         if let Some(key) = NOT_SHAPE.iter().find(|key| !params[**key].is_null()) {
-            return Err(format!("`{key}` is not part of the shape; change it with transform_object or set_material"));
+            return Err(format!("`{key}` is not part of the shape; it belongs to the part"));
         }
         tool_check::check_args(tool, params)?;
         tool_effect::check(tool, params, &Scene::empty())
     }
 
-    fn mesh(&self) -> Result<Mesh, String> {
+    pub fn mesh(&self) -> Result<Mesh, String> {
         match self {
             Self::BaseMesh { mesh } => Ok((**mesh).clone()),
+            Self::Script { code, params } => script::mesh(code, params),
             Self::Generator { kind, params } => match kind.as_str() {
                 "primitive" => generators::primitive(params),
                 "extrude" => generators::extrude(params),
@@ -84,9 +96,11 @@ impl PartRecipe {
         }
     }
 
-    /// For answers, without long lists.
-    pub fn summary(&self) -> Value {
+    /// For answers, without long lists. Scripts only when asked for.
+    fn summary(&self, with_code: bool) -> Value {
         match self {
+            Self::Script { code, params } if with_code => json!({ "kind": "script", "params": shortened(params), "code": code }),
+            Self::Script { params, .. } => json!({ "kind": "script", "params": shortened(params) }),
             Self::Generator { kind, params } => json!({ "kind": kind, "params": shortened(params) }),
             Self::BaseMesh { mesh } => json!({ "kind": "mesh", "faces": mesh.faces.len() }),
         }
@@ -152,7 +166,7 @@ pub fn modifier_options() -> String {
 
 impl Modifier {
     /// Reads a modifier from a tool call and refuses what its tool would refuse.
-    fn read(value: &Value) -> Result<Self, String> {
+    pub fn read(value: &Value) -> Result<Self, String> {
         let mut modifier: Self = serde_json::from_value(value.clone()).map_err(|e| format!("A modifier is an object with a `type`: {e}"))?;
         modifier.options.retain(|_, value| !value.is_null());
         let names = || modifier_kinds().join(", ");
@@ -178,6 +192,14 @@ impl Modifier {
         tool_check::check_args(tool, &args).map_err(refused)?;
         tool_effect::check(tool, &args, &Scene::empty()).map_err(refused)?;
         Ok(modifier)
+    }
+
+    /// Changes a mesh that is not part of a scene, at the size it has.
+    pub fn apply_once(&self, mesh: &mut Mesh) -> Result<(), String> {
+        let part = SceneObject::new_mesh(0, "", Mesh::default(), [1.0; 3]);
+        self.apply(mesh, &part, &[])?;
+        mesh.recalculate_normals();
+        Ok(())
     }
 
     /// The part a live boolean works with.
@@ -238,7 +260,7 @@ impl PartRecipe {
     pub fn base_mesh(&self) -> Option<&Mesh> {
         match self {
             Self::BaseMesh { mesh } => Some(mesh),
-            Self::Generator { .. } => None,
+            Self::Generator { .. } | Self::Script { .. } => None,
         }
     }
 }
@@ -254,6 +276,9 @@ pub struct Made {
     /// Changes whenever one of these may have changed, and is quick to compare.
     #[serde(skip)]
     stamp: u64,
+    /// What the recipe gave, to do only the modifiers again when something else has changed.
+    #[serde(skip)]
+    base: Option<Mesh>,
 }
 
 /// Sums numbers up in one. Written to project files, so it must not depend on the version of the
@@ -322,12 +347,14 @@ fn stamp(part: &SceneObject, objects: &[SceneObject]) -> u64 {
 
 /// Notes that the mesh of a part is what its recipe and modifiers give.
 fn note_made(scene: &mut Scene, idx: usize) {
+    let base = scene.objects[idx].made.base.take();
     let part = &scene.objects[idx];
     let made = Made {
         part: part.id,
         inputs: inputs(part, &scene.objects, mesh_hash),
         mesh: mesh_hash(&part.mesh),
         stamp: stamp(part, &scene.objects),
+        base,
     };
     scene.objects[idx].made = made;
 }
@@ -338,6 +365,12 @@ pub fn remember(scene: &mut Scene, idx: usize, kind: &str, args: &Value) {
     note_made(scene, idx);
 }
 
+/// `remember` for a part that is made by a script.
+pub fn remember_script(scene: &mut Scene, idx: usize, code: &str, params: &Value) {
+    scene.objects[idx].recipe = Some(PartRecipe::Script { code: code.into(), params: params.clone() });
+    note_made(scene, idx);
+}
+
 /// Leaves only the mesh.
 fn let_go(part: &mut SceneObject) {
     part.recipe = None;
@@ -345,11 +378,20 @@ fn let_go(part: &mut SceneObject) {
     part.made = Made::default();
 }
 
-/// The mesh that the recipe and modifiers of a part give, and the modifiers that did nothing.
-fn make(part: &SceneObject, objects: &[SceneObject]) -> Result<(Mesh, Vec<usize>), String> {
+struct Built {
+    mesh: Mesh,
+    /// What the recipe gave before the modifiers.
+    base: Mesh,
+    /// The modifiers that did nothing.
+    idle: Vec<usize>,
+}
+
+/// The mesh that the recipe and modifiers of a part give.
+fn make(part: &SceneObject, objects: &[SceneObject]) -> Result<Built, String> {
     let build = || {
-        let mut mesh = part.recipe.as_ref().ok_or("The part has no recipe")?.mesh()?;
-        let mut idle = Vec::new();
+        let recipe = part.recipe.as_ref().ok_or("The part has no recipe")?;
+        let base = part.made.base.clone().map_or_else(|| recipe.mesh(), Ok)?;
+        let (mut mesh, mut idle) = (base.clone(), Vec::new());
         for (i, modifier) in part.modifiers.iter().enumerate().filter(|(_, m)| m.enabled) {
             let done = modifier.apply(&mut mesh, part, objects);
             if !done.map_err(|e| format!("Modifier {i} ({}): {e}", modifier.kind))? {
@@ -359,7 +401,7 @@ fn make(part: &SceneObject, objects: &[SceneObject]) -> Result<(Mesh, Vec<usize>
         mesh.clear_selection();
         mesh.recalculate_normals();
         mesh.bump_version();
-        Ok((mesh, idle))
+        Ok(Built { mesh, base, idle })
     };
     // This also runs outside tool calls, where a mistake would close the window.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
@@ -424,9 +466,10 @@ fn refresh_part(
         }
         if inputs(part, &scene.objects, mesh_hash) != part.made.inputs {
             match make(part, &scene.objects) {
-                Ok((mesh, _)) => {
+                Ok(built) => {
                     let part = &mut scene.objects[idx];
-                    part.mesh = mesh;
+                    part.mesh = built.mesh;
+                    part.made.base = Some(built.base);
                     part.voxel_grid = None;
                 }
                 Err(e) => notes.push(format!("'{name}' keeps the shape it had, because it could not be made again. {e}")),
@@ -481,6 +524,7 @@ pub fn cutters(parts: &[SceneObject]) -> HashSet<u64> {
 pub fn hash_recipe(part: &SceneObject, hasher: &mut impl Hasher) {
     match &part.recipe {
         Some(PartRecipe::Generator { kind, params }) => (kind, params.to_string()).hash(hasher),
+        Some(PartRecipe::Script { code, params }) => (code, params.to_string()).hash(hasher),
         Some(PartRecipe::BaseMesh { mesh }) => mesh_hash(mesh).hash(hasher),
         None => {}
     }
@@ -489,10 +533,11 @@ pub fn hash_recipe(part: &SceneObject, hasher: &mut impl Hasher) {
     }
 }
 
-/// What `get_scene_info` says about how a part is made.
-pub fn describe(part: &SceneObject, facts: &mut Value) {
+/// What `get_scene_info` says about how a part is made. The code of a script is only in what it says
+/// about a single part.
+pub fn describe(part: &SceneObject, facts: &mut Value, with_code: bool) {
     if let Some(recipe) = &part.recipe {
-        facts["recipe"] = recipe.summary();
+        facts["recipe"] = recipe.summary(with_code);
     }
     if !part.modifiers.is_empty() {
         facts["modifiers"] = shortened(&json!(part.modifiers));
@@ -535,17 +580,28 @@ pub fn run(tool: &str, scene: &mut Scene, history: &mut UndoHistory, args: &Valu
     }
     let done = match tool {
         "update_part_recipe" => {
-            let patch = args["params"].as_object().ok_or("update_part_recipe needs `params`")?;
-            let changed = match (args["kind"].as_str(), &part.recipe) {
-                (Some(kind), Some(PartRecipe::Generator { kind: now, .. })) if kind == now => part.recipe.as_ref(),
-                (Some(kind), _) => Some(&PartRecipe::Generator { kind: kind.into(), params: json!({}) }),
-                (None, recipe) => recipe.as_ref(),
+            let none = Map::new();
+            let (patch, code) = (args["params"].as_object().unwrap_or(&none), args["code"].as_str());
+            let now = part.recipe.take();
+            let recipe = match (args["kind"].as_str(), now) {
+                (Some("script"), Some(script @ PartRecipe::Script { .. })) => Some(script),
+                (Some("script"), _) if code.is_none() => return Err("kind: script needs `code`".into()),
+                (Some("script"), _) => Some(PartRecipe::Script { code: String::new(), params: json!({}) }),
+                (Some(kind), Some(PartRecipe::Generator { kind: now, params })) if kind == now => {
+                    Some(PartRecipe::Generator { kind: now, params })
+                }
+                (Some(kind), _) => Some(PartRecipe::Generator { kind: kind.into(), params: json!({}) }),
+                (None, now) => now,
             };
-            let recipe = changed.and_then(|recipe| recipe.changed(patch, args["replace"] == true)).ok_or_else(|| {
+            if code.is_some() && !matches!(recipe, Some(PartRecipe::Script { .. })) {
+                return Err("`code` is for parts that a script makes. Pass kind: script to make this one with it".into());
+            }
+            let recipe = recipe.and_then(|recipe| recipe.changed(patch, args["replace"] == true, code)).ok_or_else(|| {
                 format!("'{}' has no recipe, because it was not made by a generator or its mesh was edited since. Pass `kind` and all `params` to make it anew", part.name)
             })?;
             recipe.check()?;
             part.recipe = Some(recipe);
+            part.made.base = None;
             "Changed the recipe of"
         }
         "set_modifiers" => {
@@ -593,8 +649,9 @@ pub fn run(tool: &str, scene: &mut Scene, history: &mut UndoHistory, args: &Valu
         return Err(format!("Nothing would change: '{}' is made this way already", part.name));
     }
     check_cutters(scene, part.id, &part.modifiers)?;
-    let (mesh, idle) = make(&part, &scene.objects)?;
+    let Built { mesh, base, idle } = make(&part, &scene.objects)?;
     part.mesh = mesh;
+    part.made.base = Some(base);
     part.voxel_grid = None;
     history.record(format!("MCP: {tool}"), scene);
     scene.objects[idx] = part;
@@ -614,7 +671,7 @@ pub fn run(tool: &str, scene: &mut Scene, history: &mut UndoHistory, args: &Valu
         data["world_bounds_min"] = json!(crate::agent_tools::round3(low));
         data["world_bounds_max"] = json!(crate::agent_tools::round3(high));
     }
-    describe(part, &mut data);
+    describe(part, &mut data, false);
     if !idle.is_empty() {
         let cutters: Vec<u64> = idle.iter().filter_map(|&i| part.modifiers.get(i)?.cutter()).collect();
         data["warnings"] = json!([format!(

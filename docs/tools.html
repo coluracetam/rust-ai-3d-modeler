@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Every agent tool · Anima Engine</title>
-<meta name="description" content="All 80 tools that Anima Engine gives an AI agent, with everything each one accepts.">
+<meta name="description" content="All 81 tools that Anima Engine gives an AI agent, with everything each one accepts.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="guide/icon.svg" type="image/svg+xml">
 <link rel="preload" href="guide/fonts/FiraSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
@@ -94,6 +94,7 @@
     </ul>
     <p>Change how a part is made</p>
     <ul>
+      <li><a href="#run_geometry_script">run_geometry_script</a></li>
       <li><a href="#update_part_recipe">update_part_recipe</a></li>
       <li><a href="#set_modifiers">set_modifiers</a></li>
       <li><a href="#add_modifier">add_modifier</a></li>
@@ -148,7 +149,7 @@
 
 <main id="content">
 <h1>Every agent tool</h1>
-<p>These are the 80 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
+<p>These are the 81 tools the app gives your agent, in the words the agent reads. You don't need them to work with the app: say what you want, and the agent picks the tools. This page is for when you want to know what is possible, or write a script.</p>
 <ul>
   <li><b>Lengths</b> are in metres, and Y points up. Angles are in degrees.</li>
   <li><b>Colours</b> are red, green and blue, each from 0 to 1.</li>
@@ -776,16 +777,33 @@
 
 <section id="change-how-a-part-is-made">
 <h2>Change how a part is made</h2>
-<p>Parts remember how they were made, until their mesh is edited.</p>
-<h3 id="update_part_recipe"><code>update_part_recipe</code></h3>
-<p>Change the sizes of a part made by add_primitive, add_extrude, add_lathe, add_sweep or add_loft without building it again: <code>params</code> are the arguments of that tool, and only the ones you pass change. Its modifiers are applied again. get_scene_info shows the recipe of every part that still has one; editing, painting or sculpting a mesh ends it.</p>
+<p>Make parts with a script, and change parts that remember how they were made. They do until their mesh is edited.</p>
+<h3 id="run_geometry_script"><code>run_geometry_script</code></h3>
+<p>Make one or many parts with a small script, for what needs loops, formulas or chance: spiral stairs, fences, gear trains, shelves, cables. <code>return</code> a mesh for one part, or <code>emit(name, mesh, {color, metallic, position, ...})</code> every part of a model; with <code>group</code> they are one undo step and one group. A script that makes one part is its recipe: update_part_recipe changes its <code>params</code> or <code>code</code>. A script only sees its parameters, never files or the scene.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>params</code> <b>needed</b></td><td>group of values</td><td>The arguments to change, such as {height: 2}. null takes one out.</td></tr>
-<tr><td><code>kind</code></td><td><code>primitive</code>, <code>extrude</code>, <code>lathe</code>, <code>sweep</code>, <code>loft</code></td><td>Make the part with another generator. <code>params</code> then needs everything that one needs.</td></tr>
+<tr><td><code>code</code> <b>needed</b></td><td>text</td><td>The script. <code>let a = 1</code> (then <code>a = 2</code>, <code>a += 1</code>), <code>fn leg(x) { return ... }</code>, <code>if/else</code>, <code>for i in 0..5</code>, <code>for p in list</code>, <code>while</code>, <code>break</code>, lists <code>[1, 2]</code> with <code>.push(v)</code>, maps <code>{a: 1}</code>, <code>+ - * / %</code> also for vectors, <code>// comment</code>, PI, TAU. Meshes never change: write <code>m = m.rotate(0, 45, 0)</code>. Lengths are in metres and Y is up; extrude takes [x, z] points and goes up from 0, lathe takes [radius, y]. Numbers (angles of sin, cos and tan in radians): sin(x), cos(x), tan(x), asin(x), acos(x), atan(x), atan2(y, x), sqrt(x), pow(x, power), abs(x), floor(x), ceil(x), round(x), min(...), max(...), clamp(x, low, high), lerp(a, b, t), deg(radians), rad(degrees), noise3d(x, y, z, octaves = 3, seed = 1), rand(seed?). Lists and vectors: len(list), vec2(x, y), vec3(x, y, z), dot(a, b), cross(a, b), norm(v), dist(a, b). Lists of points: circle_points(radius = 0.5, segments = 24), rounded_rect_points(width = 1, height = 1, radius = 0.1, segments = 5), star_points(points = 5, outer = 0.5, inner?), gear_points(teeth = 12, outer = 0.5, inner?), arch_points(width = 1, height = 1.5, arch_height?, segments = 12), sample_spline(points, steps = 8, closed = false), sample_bezier(points, steps = 8, closed = false). Meshes, around the origin: cube(size = 1), box(x = 1, y?, z?), sphere(radius = 0.5, rings = 12, segments = 18), cylinder(radius = 0.5, height = 1, segments = 16), cone(bottom = 0.5, top = 0, height = 1, segments = 16), plane(size = 2, segments = 1), torus(radius = 0.6, tube = 0.2, segments = 20, sides = 12). Meshes with the options of add_extrude, add_lathe, add_sweep, add_loft and add_mesh, as in {twist_deg: 90}: extrude(profile, height = 1, options?), lathe(profile, segments = 24, angle_deg = 360, cap = true, options?), sweep(path, radius_or_profile = 0.1, options?), loft(sections, cap = true, closed = false, options?), mesh_from(vertices, faces). The script: param(name, default?), emit(name, mesh, options?), log(...). Methods of a mesh, which give a new one: Move (degrees, about the origin; a vector works too): translate(x, y, z), rotate(x, y, z), scale(x, y?, z?). Put together: merge(mesh), union(mesh), subtract(mesh), intersect(mesh). Change, with the options of the modifiers: bevel(width?, segments?, angle_deg?, options?), solidify(thickness?, offset?, options?), bisect(plane_point, plane_normal, clear_inner?, clear_outer?, fill?, options?), smooth(strength?, iterations?, options?), subdivide_smooth(levels?, options?), decimate(ratio?, options?), bend(axis?, angle_deg?, toward?, options?), twist(axis?, angle_deg?, options?), taper(axis?, factor?, options?), displace(amplitude?, frequency?, octaves?, seed?, options?), lattice(resolution?, points?, offsets?, options?), mirror(axis?, options?), array(count?, offset?, rotation_deg?, scale?, options?), weld(tolerance?). Other: paint(r, g, b), bounds().</td></tr>
+<tr><td><code>clear_group</code></td><td>true or false</td><td>Make the group again: parts with the same name keep their id, comments and material, and parts that the script no longer makes are removed. They go back to where the script puts them, so pass <code>position</code> again.</td></tr>
+<tr><td><code>color</code></td><td>3 numbers</td><td>The colour of the mesh that the script returns. emit has options for this.</td></tr>
+<tr><td><code>group</code></td><td>text</td><td>Put all parts in this group, such as 'Stairs'.</td></tr>
+<tr><td><code>name</code></td><td>text</td><td>A name for the mesh that the script returns.</td></tr>
+<tr><td><code>parametric</code></td><td>true or false</td><td>Keep the script as the recipe of the part. True by default if it makes one part.</td></tr>
+<tr><td><code>params</code></td><td>group of values</td><td>Values for the script, which reads them with <code>param("width", 2)</code> or <code>params.width</code>.</td></tr>
+<tr><td><code>position</code></td><td>3 numbers</td><td>Where to put everything the script makes.</td></tr>
+<tr><td><code>rotation_deg</code></td><td>3 numbers</td><td>How to turn everything the script makes.</td></tr>
+<tr><td><code>scale</code></td><td>3 numbers</td><td>How to stretch everything the script makes.</td></tr>
+</tbody></table></div>
+<h3 id="update_part_recipe"><code>update_part_recipe</code></h3>
+<p>Change the sizes of a part made by add_primitive, add_extrude, add_lathe, add_sweep, add_loft or a script without building it again: <code>params</code> are the arguments of that tool or the parameters of the script, and only the ones you pass change. Its modifiers are applied again. get_scene_info shows the recipe of every part that still has one (the code of a script when you ask for that part alone); editing, painting or sculpting a mesh ends it.</p>
+<div class="wide"><table class="arguments">
+<thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>code</code></td><td>text</td><td>Another script, for a part that a script makes (see run_geometry_script). It keeps the parameters.</td></tr>
+<tr><td><code>kind</code></td><td><code>primitive</code>, <code>extrude</code>, <code>lathe</code>, <code>sweep</code>, <code>loft</code>, <code>script</code></td><td>Make the part with another generator. <code>params</code> then needs everything that one needs.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
+<tr><td><code>params</code></td><td>group of values</td><td>The arguments to change, such as {height: 2}. null takes one out.</td></tr>
 <tr><td><code>replace</code></td><td>true or false</td><td>Forget the arguments that are not in <code>params</code> (default false).</td></tr>
 </tbody></table></div>
 <h3 id="set_modifiers"><code>set_modifiers</code></h3>
