@@ -259,6 +259,18 @@ fn every_detail(scene: &Scene, idx: usize, alone: bool) -> Value {
         "local_bounds_min": min_p.to_array(),
         "local_bounds_max": max_p.to_array(),
     });
+    if obj.alpha_mode != crate::scene::AlphaMode::Opaque {
+        facts["alpha_mode"] = json!(obj.alpha_mode.as_str());
+    }
+    if obj.opacity < 0.999 {
+        facts["opacity"] = json!(obj.opacity);
+    }
+    if obj.alpha_mode == crate::scene::AlphaMode::Mask {
+        facts["alpha_cutoff"] = json!(obj.alpha_cutoff);
+    }
+    if obj.double_sided {
+        facts["double_sided"] = json!(true);
+    }
     crate::parametric::describe(obj, &mut facts, alone);
     crate::links::describe(scene, idx, true, &mut facts);
     facts
@@ -578,6 +590,26 @@ pub(crate) fn change_look(obj: &mut crate::scene::SceneObject, args: &Value) -> 
     }
     if let Some(em_s) = args.get("emission_strength").and_then(|v| v.as_f64()) {
         obj.emission_strength = (em_s as f32).clamp(0.0, 5.0);
+    }
+    if let Some(mode_str) = args.get("alpha_mode").and_then(|v| v.as_str()) {
+        obj.alpha_mode = crate::scene::AlphaMode::parse(mode_str)?;
+    }
+    if let Some(op) = args.get("opacity").and_then(|v| v.as_f64()) {
+        let op = (op as f32).clamp(0.0, 1.0);
+        obj.opacity = op;
+        if args.get("alpha_mode").is_none_or(|v| v.is_null()) {
+            if op < 0.999 && obj.alpha_mode == crate::scene::AlphaMode::Opaque {
+                obj.alpha_mode = crate::scene::AlphaMode::Blend;
+            } else if op >= 0.999 && obj.alpha_mode == crate::scene::AlphaMode::Blend {
+                obj.alpha_mode = crate::scene::AlphaMode::Opaque;
+            }
+        }
+    }
+    if let Some(cutoff) = args.get("alpha_cutoff").and_then(|v| v.as_f64()) {
+        obj.alpha_cutoff = (cutoff as f32).clamp(0.0, 1.0);
+    }
+    if let Some(ds) = args.get("double_sided").and_then(|v| v.as_bool()) {
+        obj.double_sided = ds;
     }
 
     let model = obj.transform.matrix();
@@ -1706,6 +1738,10 @@ fn dispatch(
                     "texture_scale": obj.texture_scale,
                     "emission_color": obj.emission_color,
                     "emission_strength": obj.emission_strength,
+                    "opacity": obj.opacity,
+                    "alpha_mode": obj.alpha_mode.as_str(),
+                    "alpha_cutoff": obj.alpha_cutoff,
+                    "double_sided": obj.double_sided,
                 }),
             )
         }

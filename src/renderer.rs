@@ -874,6 +874,8 @@ impl Renderer3D {
         emission_strength: f32,
         opacity: f32,
         glow: f32,
+        alpha_cutoff: f32,
+        double_sided: bool,
         layers: Option<(&wgpu::TextureView, [f32; 4], [[f32; 4]; 20])>,
     ) -> wgpu::BindGroup {
         let normal_mat = model.inverse().transpose();
@@ -887,7 +889,7 @@ impl Renderer3D {
             model: model.to_cols_array_2d(),
             normal_mat: normal_mat.to_cols_array_2d(),
             params: [roughness, metallic, shading_mode, pattern_id],
-            inspection: [opacity, glow, 0.0, 0.0],
+            inspection: [opacity, glow, alpha_cutoff, if double_sided { 1.0 } else { 0.0 }],
             tex_params: [
                 secondary_color[0],
                 secondary_color[1],
@@ -995,6 +997,8 @@ impl Renderer3D {
             0.0,
             1.0,
             0.0,
+            0.0,
+            false,
             None,
         )
     }
@@ -1188,6 +1192,19 @@ impl Renderer3D {
                     let (info, rows) = layer_uniforms(&obj.textures, &atlas.rects);
                     (&atlas.view, info, rows)
                 });
+                let transparent = ghost || obj.is_transparent();
+                let draw_opacity = if ghost {
+                    0.16 * obj.opacity.clamp(0.0, 1.0)
+                } else if obj.alpha_mode == crate::scene::AlphaMode::Opaque && !obj.is_transparent() {
+                    1.0
+                } else {
+                    obj.opacity.clamp(0.0, 1.0)
+                };
+                let alpha_cutoff = if !ghost && obj.alpha_mode == crate::scene::AlphaMode::Mask {
+                    obj.alpha_cutoff.clamp(0.001, 1.0)
+                } else {
+                    0.0
+                };
                 let bg = self.create_object_bind_group(
                     device,
                     model,
@@ -1199,11 +1216,13 @@ impl Renderer3D {
                     obj.texture_scale,
                     obj.emission_color,
                     obj.emission_strength,
-                    if ghost { 0.16 } else { 1.0 },
+                    draw_opacity,
                     glow,
+                    alpha_cutoff,
+                    obj.double_sided,
                     layers,
                 );
-                if ghost {
+                if transparent {
                     draws.ghost.push((
                         cache_key,
                         bg,
@@ -1327,6 +1346,8 @@ impl Renderer3D {
             0.0,
             1.0,
             0.0,
+            0.0,
+            false,
             None,
         ))
     }
@@ -2365,5 +2386,61 @@ mod tests {
             submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
         }
         assert!(painter.texture(&id).is_none(), "it is released in the end");
+    }
+
+    #[test]
+    fn transparent_blend_and_alpha_mask_render_correctly() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 3.5;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        // Bright red emissive cube behind the blue pane.
+        let back = scene.add_mesh_object("RedBack", crate::mesh::Mesh::cube(1.4), [1.0, 0.0, 0.0]);
+        scene.objects[back].transform.translation = Vec3::new(0.0, 0.0, -1.0);
+        scene.objects[back].emission_color = [1.0, 0.0, 0.0];
+        scene.objects[back].emission_strength = 2.0;
+
+        // Blue pane in front of the red cube (matte so specular doesn't skew red).
+        let front = scene.add_mesh_object("BluePane", crate::mesh::Mesh::cube(1.8), [0.0, 0.2, 1.0]);
+        scene.objects[front].roughness = 1.0;
+        scene.objects[front].metallic = 0.0;
+        scene.objects[front].transform.scale = Vec3::new(1.0, 1.0, 0.05);
+        scene.objects[front].transform.translation = Vec3::new(0.0, 0.0, 1.0);
+
+        let render = |s: &Scene| {
+            render_views_headless(&[cam.clone()], s, ViewportShading::StudioLit, false, false, 64, 64).unwrap()[0]
+                .get_pixel(32, 32)
+                .0
+        };
+
+        let opaque_px = render(&scene);
+        assert!(
+            opaque_px[2] > opaque_px[0].saturating_add(100),
+            "expected opaque blue pane, got {opaque_px:?}"
+        );
+
+        scene.objects[front].opacity = 0.3;
+        scene.objects[front].alpha_mode = crate::scene::AlphaMode::Blend;
+        let blend_px = render(&scene);
+        assert!(
+            blend_px[0] > opaque_px[0].saturating_add(80) && blend_px[2] > 60,
+            "expected blended blue over red, opaque={opaque_px:?}, blend={blend_px:?}"
+        );
+
+        scene.objects[front].opacity = 0.2;
+        scene.objects[front].alpha_mode = crate::scene::AlphaMode::Mask;
+        scene.objects[front].alpha_cutoff = 0.5;
+        let mask_px = render(&scene);
+        assert!(
+            mask_px[0] > 200 && mask_px[2] < 80,
+            "expected masked pane to discard and reveal red cube, got {mask_px:?}"
+        );
     }
 }

@@ -1851,3 +1851,39 @@ fn a_tool_that_crashes_answers_and_changes_nothing() {
     }
     assert!(e.call("add_primitive", json!({"shape": "cube"})).ok);
 }
+
+#[test]
+fn set_material_handles_transparency_alpha_modes_and_hashes_them() {
+    let mut e = Editor::new();
+    let id = e.scene.objects[0].id;
+    let h0 = crate::review::object_hash(&e.scene.objects[0]);
+
+    // Lowering opacity automatically switches opaque -> blend.
+    let r = e.call("set_material", json!({ "object_id": id, "opacity": 0.4 }));
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(e.scene.objects[0].alpha_mode, crate::scene::AlphaMode::Blend);
+    assert!((e.scene.objects[0].opacity - 0.4).abs() < 1e-4);
+    let h1 = crate::review::object_hash(&e.scene.objects[0]);
+    assert_ne!(h0, h1);
+
+    // Restoring opacity = 1.0 switches blend -> opaque.
+    let r = e.call("set_material", json!({ "object_id": id, "opacity": 1.0 }));
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(e.scene.objects[0].alpha_mode, crate::scene::AlphaMode::Opaque);
+
+    // Mask + alpha_cutoff + double_sided.
+    let r = e.call(
+        "set_material",
+        json!({ "object_id": id, "alpha_mode": "mask", "alpha_cutoff": 0.3, "double_sided": true }),
+    );
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(e.scene.objects[0].alpha_mode, crate::scene::AlphaMode::Mask);
+    assert!((e.scene.objects[0].alpha_cutoff - 0.3).abs() < 1e-4);
+    assert!(e.scene.objects[0].double_sided);
+    let h2 = crate::review::object_hash(&e.scene.objects[0]);
+    assert_ne!(h0, h2);
+
+    // Unknown alpha_mode is rejected.
+    let bad = e.call("set_material", json!({ "object_id": id, "alpha_mode": "additive" }));
+    assert!(!bad.ok);
+}
