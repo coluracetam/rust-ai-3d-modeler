@@ -493,10 +493,15 @@ pub fn suggested_path(title: &str) -> PathBuf {
 }
 
 fn stable_path_hash(path: &Path) -> u64 {
-    let normalized = fs::canonicalize(path)
-        .ok()
-        .or_else(|| std::path::absolute(path).ok().map(|p| lexical_normalize(&p)))
-        .unwrap_or_else(|| lexical_normalize(path));
+    let normalized = fs::canonicalize(path).unwrap_or_else(|_| {
+        // The file is not there (yet). Folder links above it still count, such as /var on a Mac.
+        let path = lexical_normalize(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        let found = path.ancestors().skip(1).find_map(|above| Some((above, fs::canonicalize(above).ok()?)));
+        match found {
+            Some((above, real)) => real.join(path.strip_prefix(above).unwrap_or(&path)),
+            None => path,
+        }
+    });
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in normalized.to_string_lossy().as_bytes() {
         hash ^= *byte as u64;
@@ -872,6 +877,25 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(load(Path::new(&first)).unwrap().scene.project_name, "First");
         assert_eq!(load(Path::new(&second)).unwrap().scene.project_name, "Second");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_in_a_linked_folder_has_one_picture() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_proj_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let picture = |path: &str| thumbnail_path_in(&dir, &dir.join(path));
+        // Before the file is there, through a folder that is missing, and after it was saved.
+        let before = picture("link/chair.spatial.json");
+        assert_eq!(before, picture("real/chair.spatial.json"));
+        assert_eq!(before, picture("link/missing/../chair.spatial.json"));
+        assert_ne!(before, picture("link/table.spatial.json"));
+        fs::write(dir.join("real/chair.spatial.json"), b"{}").unwrap();
+        assert_eq!(before, picture("link/chair.spatial.json"));
+        assert_eq!(before, picture("link/missing/../chair.spatial.json"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
