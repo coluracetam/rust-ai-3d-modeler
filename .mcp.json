@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "rust-modeler": {
-      "command": "cargo",
-      "args": ["run", "--quiet", "--", "--mcp"]
+      "command": "sh",
+      "args": ["scripts/mcp.sh"]
     }
   }
 }

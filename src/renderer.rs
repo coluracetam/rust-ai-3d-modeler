@@ -7,6 +7,39 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
+/// Draws the interface over what `encoder` drew into `view`, and sends the frame. Pictures the
+/// interface let go of are released after that: the same frame can still show them, and wgpu stops
+/// the program when it gets a frame with a picture that is gone.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_ui(
+    painter: &mut egui_wgpu::Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    triangles: &[egui::ClippedPrimitive],
+    screen: &egui_wgpu::ScreenDescriptor,
+    free: &[egui::TextureId],
+) {
+    painter.update_buffers(device, queue, &mut encoder, triangles, screen);
+    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Egui Render Pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    painter.render(&mut pass.forget_lifetime(), triangles, screen);
+    queue.submit(std::iter::once(encoder.finish()));
+    for id in free {
+        painter.free_texture(id);
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GlobalUniforms {
@@ -72,11 +105,38 @@ pub enum ViewportShading {
 struct MeshCacheKey {
     mesh_version: u64,
     color_bits: [u32; 3],
-    flat_shading: bool,
+    /// Bits of the sharp edge angle; None for flat shading.
+    smoothing: Option<u32>,
     is_selected: bool,
+    has_selected_faces: bool,
     is_edit_mode: bool,
     /// The full wireframe is only built while it is shown; it is costly on dense meshes.
     wire: bool,
+}
+
+/// Clamp a viewport rectangle to exact integer pixel bounds inside `target`.
+/// Returns `None` when the visible area collapses below 1x1 pixel.
+fn clamped_viewport(viewport: Option<[f32; 4]>, target: (u32, u32)) -> Option<[f32; 4]> {
+    let tw = target.0 as f32;
+    let th = target.1 as f32;
+    if tw < 1.0 || th < 1.0 {
+        return None;
+    }
+    match viewport {
+        None => Some([0.0, 0.0, tw, th]),
+        Some([x, y, w, h]) => {
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return None;
+            }
+            let x0 = x.round().clamp(0.0, tw);
+            let y0 = y.round().clamp(0.0, th);
+            let x1 = (x + w.max(0.0)).round().clamp(x0, tw);
+            let y1 = (y + h.max(0.0)).round().clamp(y0, th);
+            let cw = x1 - x0;
+            let ch = y1 - y0;
+            (cw >= 1.0 && ch >= 1.0).then_some([x0, y0, cw, ch])
+        }
+    }
 }
 
 struct CachedGpuMesh {
@@ -164,7 +224,7 @@ struct HoverKey {
 }
 
 impl HoverKey {
-    fn new(obj: &crate::scene::SceneObject, faces: &std::collections::HashSet<usize>, model: Mat4) -> Self {
+    fn new(obj: &crate::scene::SceneObject, faces: &std::collections::HashSet<usize>) -> Self {
         // Order-independent hash of the face set.
         let face_hash = faces.iter().fold(0u64, |acc, &f| {
             let mut z = (f as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -177,7 +237,7 @@ impl HoverKey {
             mesh_version: obj.mesh.version,
             face_count: faces.len(),
             face_hash,
-            model_bits: model.to_cols_array().map(f32::to_bits),
+            model_bits: obj.transform.matrix().to_cols_array().map(f32::to_bits),
         }
     }
 }
@@ -200,7 +260,7 @@ impl Renderer3D {
         height: u32,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("3D Studio Shader"),
+            label: Some("Anima Engine Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 
@@ -957,6 +1017,7 @@ impl Renderer3D {
                 continue;
             }
             let is_selected = scene.selected_object == Some(i);
+            let has_selected_faces = !obj.mesh.selected_faces.is_empty();
             let key = MeshCacheKey {
                 mesh_version: obj.mesh.version,
                 color_bits: [
@@ -964,9 +1025,10 @@ impl Renderer3D {
                     obj.color[1].to_bits(),
                     obj.color[2].to_bits(),
                 ],
-                flat_shading: obj.flat_shading,
+                smoothing: obj.smoothing().map(f32::to_bits),
                 is_selected,
-                is_edit_mode: !obj.mesh.selected_faces.is_empty() || (is_selected && is_edit_mode),
+                has_selected_faces,
+                is_edit_mode: has_selected_faces || (is_selected && is_edit_mode),
                 wire: want_wire,
             };
             let cache_key = (obj.id, variant);
@@ -984,7 +1046,7 @@ impl Renderer3D {
 
         type Built = [Vec<GpuVertex>; 3];
         let build = |&(_, key, obj): &(DrawKey, MeshCacheKey, &crate::scene::SceneObject)| -> Built {
-            let tris = obj.mesh.build_gpu_triangles(obj.color, obj.flat_shading);
+            let tris = obj.mesh.build_gpu_triangles(obj.color, obj.smoothing());
             let wire_col = if key.is_selected {
                 [0.40, 0.89, 0.76]
             } else {
@@ -1102,7 +1164,7 @@ impl Renderer3D {
             self.shading == ViewportShading::WireframeOnly || self.show_wireframe_overlay;
         self.refresh_mesh_cache(device, scene, variant, is_edit_mode, want_wire);
         for (i, obj) in scene.objects.iter().enumerate() {
-            if !scene.is_effectively_visible(obj) {
+            if !obj.visible {
                 continue;
             }
             let is_selected = scene.selected_object == Some(i);
@@ -1110,7 +1172,7 @@ impl Renderer3D {
                 !obj.mesh.selected_faces.is_empty() || (is_selected && is_edit_mode);
             let cache_key = (obj.id, variant);
 
-            let model = scene.world_matrix_of(obj);
+            let model = obj.transform.matrix();
             let ghost = self.ghost_unselected && any_selection && !is_selected && !has_face_sel;
             if self.shading != ViewportShading::WireframeOnly {
                 // Whole-part selections glow; face selections are tinted and outlined.
@@ -1291,17 +1353,41 @@ impl Renderer3D {
         queue.write_buffer(&self.global_buffer, 0, bytemuck::cast_slice(&[global_u]));
 
         // Split comparison: "before" on the left of the divider, "after" on the right.
+        let Some([vx, vy, vw, vh]) = clamped_viewport(self.viewport, self.depth_size) else {
+            let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("3D Viewport Clear Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.msaa_view,
+                    resolve_target: Some(color_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.020,
+                            g: 0.026,
+                            b: 0.038,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            return;
+        };
+
         let split = scene
             .preview_revision
             .and(self.compare_split)
             .map(|s| s.clamp(0.0, 1.0));
         let mut passes: Vec<(ObjectDraws, Option<[u32; 4]>)> = Vec::new();
-        let [vx, vy, vw, vh] = self.viewport.unwrap_or([
-            0.0,
-            0.0,
-            self.depth_size.0 as f32,
-            self.depth_size.1 as f32,
-        ]);
         let scissor = |from: f32, to: f32, size: (u32, u32)| -> [u32; 4] {
             let x0 = (vx + vw * from).round().clamp(0.0, size.0 as f32) as u32;
             let x1 = (vx + vw * to).round().clamp(0.0, size.0 as f32) as u32;
@@ -1309,21 +1395,43 @@ impl Renderer3D {
             let y1 = (vy + vh).round().clamp(0.0, size.1 as f32) as u32;
             [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
         };
-        let display = scene.display_scene();
+        let mut active_mesh_keys = std::collections::HashSet::new();
+        let mut active_atlas_keys = std::collections::HashSet::new();
+        let mut track_scene = |s: &Scene, variant: u8| {
+            for obj in &s.objects {
+                let key = (obj.id, variant);
+                active_mesh_keys.insert(key);
+                if !obj.textures.is_empty() {
+                    active_atlas_keys.insert(key);
+                }
+            }
+        };
+        let mut split_display: Option<Scene> = None;
         if let (Some(s), Some((rid, _))) = (split, scene.preview_revision) {
             let before = scene.revision_view(rid, true);
             let after = scene.revision_view(rid, false);
             if let (Some(before), Some(after)) = (before, after) {
+                track_scene(&before, 1);
+                track_scene(&after, 0);
                 let left = self.prepare_objects(device, queue, &before, 1, eye);
                 passes.push((left, Some(scissor(0.0, s, self.depth_size))));
                 let right = self.prepare_objects(device, queue, &after, 0, eye);
                 passes.push((right, Some(scissor(s, 1.0, self.depth_size))));
+                split_display = Some(after);
             }
         }
-        if passes.is_empty() {
-            let draws = self.prepare_objects(device, queue, display.as_ref(), 0, eye);
-            passes.push((draws, None));
-        }
+        let display = match split_display {
+            Some(after) => std::borrow::Cow::Owned(after),
+            None => {
+                let d = scene.display_scene();
+                track_scene(d.as_ref(), 0);
+                let draws = self.prepare_objects(device, queue, d.as_ref(), 0, eye);
+                passes.push((draws, None));
+                d
+            }
+        };
+        prune_cache(&mut self.mesh_cache, &active_mesh_keys);
+        prune_cache(&mut self.layer_atlases, &active_atlas_keys);
         let scene = display.as_ref();
         let mut bounds_min = Vec3::splat(f32::MAX);
         let mut bounds_max = Vec3::splat(f32::MIN);
@@ -1336,14 +1444,14 @@ impl Renderer3D {
         let mut overlay_line_draws: Vec<PreparedDrawCall> = Vec::new();
         let is_edit_mode = matches!(scene.mode, InteractionMode::EditMesh(_));
         for (i, obj) in scene.objects.iter().enumerate() {
-            if !scene.is_effectively_visible(obj)
+            if !obj.visible
                 || scene.selected_object != Some(i)
                 || !matches!(scene.mode, InteractionMode::EditMesh(EditElementMode::Vertex))
             {
                 continue;
             }
             let _ = is_edit_mode;
-            let model = scene.world_matrix_of(obj);
+            let model = obj.transform.matrix();
             let mut v_lines = Vec::new();
             let r = 0.035;
             for (vi, &p) in obj.mesh.positions.iter().enumerate() {
@@ -1382,14 +1490,13 @@ impl Renderer3D {
                 if let Some(obj) = scene
                     .objects
                     .iter()
-                    .find(|o| o.id == hover_obj_id && scene.is_effectively_visible(o))
+                    .find(|o| o.id == hover_obj_id && o.visible)
                 {
-                    let model = scene.world_matrix_of(obj);
-                    let key = HoverKey::new(obj, hover_faces, model);
+                    let key = HoverKey::new(obj, hover_faces);
                     if self.hover_lines.as_ref().is_none_or(|(k, _, _)| *k != key) {
                         let preview_lines = obj.mesh.build_face_subset_lines(
                             hover_faces,
-                            model,
+                            obj.transform.matrix(),
                             [0.15, 0.94, 1.0],
                         );
                         self.hover_lines = (!preview_lines.is_empty()).then(|| {
@@ -1491,8 +1598,8 @@ impl Renderer3D {
             occlusion_query_set: None,
         });
 
-        if let Some([x, y, w, h]) = self.viewport {
-            rpass.set_viewport(x, y, w.max(1.0), h.max(1.0), 0.0, 1.0);
+        if self.viewport.is_some() {
+            rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
         }
         // 0. Studio backdrop gradient.
         rpass.set_pipeline(&self.background_pipeline);
@@ -1687,8 +1794,10 @@ impl Renderer3D {
         lines
     }
 
-    /// Renders the current 3D scene to an offscreen texture and saves it as a PNG file.
-    pub fn render_to_png_file(
+    /// Renders the current 3D scene to an offscreen RGBA image, reusing this renderer's GPU
+    /// pipelines and mesh caches when its format and size already match.
+    #[allow(clippy::too_many_arguments)]
+    fn render_offscreen_rgba(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1697,35 +1806,43 @@ impl Renderer3D {
         gizmo: &GizmoState,
         width: u32,
         height: u32,
-        path: &std::path::Path,
         studio: Option<usize>,
-    ) -> Result<(), String> {
+    ) -> Result<image::RgbaImage, String> {
         let w = width.clamp(64, 4096);
         let h = height.clamp(64, 4096);
-
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let mut offscreen_renderer = Self::new(device, format, w, h);
-        offscreen_renderer.shading = self.shading;
-        offscreen_renderer.ghost_unselected = self.ghost_unselected;
-        offscreen_renderer.xray_selection = self.xray_selection;
-        offscreen_renderer.show_wireframe_overlay = self.show_wireframe_overlay;
-        offscreen_renderer.show_grid = self.show_grid;
-        offscreen_renderer.compare_split = self.compare_split;
 
-        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Offscreen Screenshot Texture"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let mut temp_renderer;
+        let target: &mut Self = if self.surface_format == format && self.depth_size == (w, h) {
+            self
+        } else {
+            temp_renderer = Self::new(device, format, w, h);
+            temp_renderer.shading = self.shading;
+            temp_renderer.ghost_unselected = self.ghost_unselected;
+            temp_renderer.xray_selection = self.xray_selection;
+            temp_renderer.show_wireframe_overlay = self.show_wireframe_overlay;
+            temp_renderer.show_grid = self.show_grid;
+            temp_renderer.compare_split = self.compare_split;
+            &mut temp_renderer
+        };
+
+        let color_tex = create_offscreen_color_texture(device, format, w, h);
+        target.render_into_texture_rgba(device, queue, &color_tex, camera, scene, gizmo, studio)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_into_texture_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_tex: &wgpu::Texture,
+        camera: &OrbitCamera,
+        scene: &Scene,
+        gizmo: &GizmoState,
+        studio: Option<usize>,
+    ) -> Result<image::RgbaImage, String> {
+        let (w, h) = (color_tex.width(), color_tex.height());
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut cam = camera.clone();
@@ -1735,11 +1852,13 @@ impl Renderer3D {
         let mut ui_renderer = egui_wgpu::Renderer::new(device, format, None, 1, false);
         let mut ui_output = None;
         let ctx = egui::Context::default();
+        let saved_viewport = self.viewport;
         if let Some(tab) = studio {
             crate::ui::apply_theme(&ctx);
             let mut state = crate::ui::UiState::default();
             state.review_tab = tab;
             state.compare_split = self.compare_split;
+            state.adopt_section_plane(ui_scene.clip_plane);
             let mut history = crate::history::UndoHistory::default();
             let mut ui_gizmo = GizmoState::default();
             // Step time generously so egui's area fade-in animations finish before capture.
@@ -1758,7 +1877,7 @@ impl Renderer3D {
                         &mut ui_scene,
                         &mut cam,
                         &mut ui_gizmo,
-                        &mut offscreen_renderer,
+                        self,
                         &mut history,
                         &mut state,
                         None,
@@ -1769,7 +1888,7 @@ impl Renderer3D {
                 }
                 let r = state.viewport_rect;
                 cam.aspect = r.width() / r.height().max(1.0);
-                offscreen_renderer.viewport = Some([r.left(), r.top(), r.width(), r.height()]);
+                self.viewport = Some([r.left(), r.top(), r.width(), r.height()]);
                 ui_output = Some(output);
             }
         }
@@ -1777,7 +1896,7 @@ impl Renderer3D {
             label: Some("Screenshot Command Encoder"),
         });
 
-        offscreen_renderer.render_scene(
+        self.render_scene(
             device,
             queue,
             &mut encoder,
@@ -1788,6 +1907,7 @@ impl Renderer3D {
             None,
             None,
         );
+        self.viewport = saved_viewport;
         if let Some(output) = ui_output {
             let triangles = ctx.tessellate(output.shapes, output.pixels_per_point);
             let descriptor = egui_wgpu::ScreenDescriptor {
@@ -1812,68 +1932,147 @@ impl Renderer3D {
             ui_renderer.render(&mut pass.forget_lifetime(), &triangles, &descriptor);
         }
 
-        let unpadded_bytes_per_row = w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = (padded_bytes_per_row * h) as wgpu::BufferAddress;
-
-        let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Screenshot Staging Buffer"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = staging_buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| format!("Failed to receive buffer map signal: {e}"))?
-            .map_err(|e| format!("Failed to map staging buffer: {e}"))?;
-
-        let data = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for row in 0..h {
-            let start = (row * padded_bytes_per_row) as usize;
-            let end = start + (unpadded_bytes_per_row as usize);
-            rgba.extend_from_slice(&data[start..end]);
-        }
-        drop(data);
-        staging_buffer.unmap();
-
-        let img = image::RgbaImage::from_raw(w, h, rgba)
-            .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())?;
-        img.save(path)
-            .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))?;
-        Ok(())
+        read_texture_rgba(device, queue, encoder, color_tex)
     }
+
+    /// Renders the current 3D scene to an offscreen texture and saves it as a PNG file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_png_file(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &OrbitCamera,
+        scene: &Scene,
+        gizmo: &GizmoState,
+        width: u32,
+        height: u32,
+        path: &std::path::Path,
+        studio: Option<usize>,
+    ) -> Result<(), String> {
+        let img = self.render_offscreen_rgba(device, queue, camera, scene, gizmo, width, height, studio)?;
+        save_rgba_image(&img, path)
+    }
+}
+
+fn prune_cache<V>(cache: &mut HashMap<DrawKey, V>, live: &std::collections::HashSet<DrawKey>) {
+    if cache.len() > live.len() || cache.keys().any(|k| !live.contains(k)) {
+        cache.retain(|k, _| live.contains(k));
+    }
+}
+
+fn create_offscreen_color_texture(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Offscreen Screenshot Texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Submit `encoder` and read back what it drew into `texture` (RGBA8) as an in-memory image.
+pub fn read_texture_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+) -> Result<image::RgbaImage, String> {
+    let (w, h) = (texture.width(), texture.height());
+    let unpadded_bytes_per_row = w * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+    let buffer_size = (padded_bytes_per_row * h) as wgpu::BufferAddress;
+
+    let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Screenshot Staging Buffer"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging_buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = staging_buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| format!("Failed to receive buffer map signal: {e}"))?
+        .map_err(|e| format!("Failed to map staging buffer: {e}"))?;
+
+    let data = slice.get_mapped_range();
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        let start = (row * padded_bytes_per_row) as usize;
+        let end = start + (unpadded_bytes_per_row as usize);
+        rgba.extend_from_slice(&data[start..end]);
+    }
+    drop(data);
+    staging_buffer.unmap();
+
+    image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "Failed to construct RGBA image buffer".to_string())
+}
+
+/// Save an RGBA image as a PNG file atomically, creating missing parent folders if needed.
+pub fn save_rgba_image(img: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create folder {}: {e}", parent.display()))?;
+    }
+    let mut bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode PNG screenshot for {}: {e}", path.display()))?;
+    crate::project::atomic_write(path, &bytes, false)
+        .map_err(|e| format!("Failed to save PNG screenshot to {}: {e}", path.display()))
+}
+
+/// Submit `encoder` and write what it drew into `texture` (RGBA8) to a PNG file.
+pub fn save_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let img = read_texture_rgba(device, queue, encoder, texture)?;
+    save_rgba_image(&img, path)
 }
 
 /// Standalone headless renderer that initializes a wgpu device and renders the scene to a PNG file.
@@ -1902,6 +2101,39 @@ pub fn render_scene_headless_to_png(
     )
 }
 
+/// A GPU device without a window. Falls back to a software adapter (such as WARP or lavapipe)
+/// when no hardware GPU is available.
+pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .or_else(|| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+    })
+    .ok_or_else(|| "Failed to find GPU adapter for headless screenshot".to_string())?;
+
+    pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("Headless Screenshot Device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        },
+        None,
+    ))
+    .map_err(|e| format!("Failed to create headless wgpu device: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_headless(
     camera: &OrbitCamera,
@@ -1915,34 +2147,10 @@ pub fn render_headless(
     studio: Option<usize>,
     compare_split: Option<f32>,
 ) -> Result<(), String> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok_or_else(|| "Failed to find GPU adapter for headless screenshot".to_string())?;
-
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("Headless Screenshot Device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-        },
-        None,
-    ))
-    .map_err(|e| format!("Failed to create headless wgpu device: {e}"))?;
-
-    let mut renderer = Renderer3D::new(
-        &device,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        width.max(64),
-        height.max(64),
-    );
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
+    let (device, queue) = headless_device()?;
+    let mut renderer = Renderer3D::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, w, h);
     renderer.shading = shading;
     renderer.show_wireframe_overlay = show_wireframe;
     renderer.show_grid = show_grid;
@@ -1950,6 +2158,212 @@ pub fn render_headless(
 
     let gizmo = GizmoState::default();
     renderer.render_to_png_file(
-        &device, &queue, camera, scene, &gizmo, width, height, path, studio,
+        &device, &queue, camera, scene, &gizmo, w, h, path, studio,
     )
+}
+
+/// Render several camera angles of `scene` on a single headless GPU device and `Renderer3D`,
+/// reusing compiled pipelines, cached mesh buffers, and texture atlases across every view.
+#[allow(clippy::too_many_arguments)]
+pub fn render_views_headless(
+    cameras: &[OrbitCamera],
+    scene: &Scene,
+    shading: ViewportShading,
+    show_wireframe: bool,
+    show_grid: bool,
+    width: u32,
+    height: u32,
+) -> Result<Vec<image::RgbaImage>, String> {
+    let w = width.clamp(64, 4096);
+    let h = height.clamp(64, 4096);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let (device, queue) = headless_device()?;
+    let mut renderer = Renderer3D::new(&device, format, w, h);
+    renderer.shading = shading;
+    renderer.show_wireframe_overlay = show_wireframe;
+    renderer.show_grid = show_grid;
+
+    let color_tex = create_offscreen_color_texture(&device, format, w, h);
+    let gizmo = GizmoState::default();
+    let mut images = Vec::with_capacity(cameras.len());
+    for camera in cameras {
+        images.push(renderer.render_into_texture_rgba(
+            &device, &queue, &color_tex, camera, scene, &gizmo, None,
+        )?);
+    }
+    Ok(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_cache_drops_deleted_parts_and_inactive_compare_side() {
+        let mut cache: HashMap<DrawKey, &'static str> = HashMap::from([
+            ((1, 0), "kept"),
+            ((2, 0), "deleted"),
+            ((1, 1), "old_compare_before"),
+        ]);
+        let live: std::collections::HashSet<DrawKey> = [(1, 0)].into_iter().collect();
+        prune_cache(&mut cache, &live);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&(1, 0)), Some(&"kept"));
+    }
+
+    #[test]
+    fn save_rgba_image_creates_missing_parent_folders() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_shot_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/view.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 80, 255]));
+        save_rgba_image(&img, &path).unwrap();
+        assert!(path.is_file());
+        let loaded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!((loaded.width(), loaded.height()), (4, 4));
+        // Overwriting an existing screenshot replaces it atomically.
+        let img2 = image::RgbaImage::from_pixel(6, 6, image::Rgba([90, 120, 150, 255]));
+        save_rgba_image(&img2, &path).unwrap();
+        let loaded2 = image::open(&path).unwrap().to_rgba8();
+        assert_eq!((loaded2.width(), loaded2.height()), (6, 6));
+        assert_eq!(loaded2.get_pixel(0, 0).0, [90, 120, 150, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamped_viewport_stays_inside_target_and_handles_collapsed_rects() {
+        // Full target when viewport is None.
+        assert_eq!(clamped_viewport(None, (1280, 800)), Some([0.0, 0.0, 1280.0, 800.0]));
+        assert_eq!(clamped_viewport(None, (0, 800)), None);
+
+        // Collapsed CentralPanel (zero width/height) returns None instead of forcing 1px past edge.
+        assert_eq!(clamped_viewport(Some([0.0, 0.0, 0.0, 0.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([550.0, 0.0, 0.0, 700.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([1100.0, 0.0, 0.4, 700.0]), (1100, 700)), None);
+
+        // Stale maximized viewport after shrinking the window clamps cleanly inside target.
+        let r = clamped_viewport(Some([300.0, 60.0, 1500.0, 900.0]), (1100, 700)).unwrap();
+        assert_eq!(r, [300.0, 60.0, 800.0, 640.0]);
+        assert!(r[0] + r[2] <= 1100.0 && r[1] + r[3] <= 700.0);
+
+        // Fractional HiDPI coordinates near target edge never overflow x + w > target.
+        let hi = clamped_viewport(Some([200.4, 50.6, 899.7, 649.6]), (1100, 700)).unwrap();
+        assert!(hi[0] >= 0.0 && hi[1] >= 0.0 && hi[2] >= 1.0 && hi[3] >= 1.0);
+        assert!(hi[0] + hi[2] <= 1100.0 && hi[1] + hi[3] <= 700.0);
+
+        // Completely outside or non-finite returns None.
+        assert_eq!(clamped_viewport(Some([1200.0, 0.0, 200.0, 200.0]), (1100, 700)), None);
+        assert_eq!(clamped_viewport(Some([f32::NAN, 0.0, 100.0, 100.0]), (1100, 700)), None);
+    }
+
+    #[test]
+    fn revision_view_keeps_stable_mesh_version_for_gpu_cache() {
+        let mut scene = Scene::empty();
+        let idx = scene.add_mesh_object("Wall", crate::mesh::Mesh::cube(1.0), [0.8, 0.8, 0.8]);
+        let id = scene.objects[idx].id;
+        scene.objects[idx].mesh.selected_faces.insert(0);
+        scene.objects[idx].mesh.bump_version();
+        let before_version = scene.objects[idx].mesh.version;
+
+        let rid = scene.begin_revision("Tweak".into(), std::iter::empty()).unwrap();
+        scene.objects[idx].color = [0.6, 0.7, 0.8];
+        scene.finish_revision(rid, "Changed colour".into(), Vec::new()).unwrap();
+        let after_version = scene.objects[idx].mesh.version;
+
+        let b1 = scene.revision_view(rid, true).unwrap();
+        let b2 = scene.revision_view(rid, true).unwrap();
+        assert!(b1.objects[0].mesh.selected_faces.is_empty());
+        assert_eq!(b1.objects[0].mesh.version, before_version);
+        assert_eq!(b2.objects[0].mesh.version, before_version);
+
+        let a1 = scene.revision_view(rid, false).unwrap();
+        let a2 = scene.revision_view(rid, false).unwrap();
+        assert!(a1.objects[0].mesh.selected_faces.is_empty());
+        assert_eq!(a1.objects[0].mesh.version, after_version);
+        assert_eq!(a2.objects[0].mesh.version, after_version);
+        assert_eq!(b1.objects[0].id, id);
+    }
+
+    #[test]
+    fn rotated_triplanar_procedural_pattern_does_not_smear() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("BrickWall", crate::mesh::Mesh::cube(2.0), [0.85, 0.35, 0.25]);
+        let obj = &mut scene.objects[0];
+        obj.transform.rotation_deg = Vec3::new(0.0, 90.0, 0.0);
+        obj.pattern = crate::scene::ProceduralPattern::Bricks;
+        obj.secondary_color = [0.1, 0.1, 0.1];
+        obj.texture_scale = 3.0;
+
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = std::f32::consts::FRAC_PI_2;
+        cam.pitch = 0.0;
+        cam.distance = 3.2;
+        cam.aspect = 1.0;
+
+        let imgs = render_views_headless(&[cam], &scene, ViewportShading::StudioLit, false, false, 128, 128).unwrap();
+        let img = &imgs[0];
+        // Sample a horizontal row across the middle of the rotated +X face (local +Z).
+        // With world_normal passed to triplanar_uv, uv.x was constant across the face so mortar
+        // joints vanished along X; with local_normal, bricks and mortar alternate horizontally.
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        for x in 32..96 {
+            let r = img.get_pixel(x, 64)[0];
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+        assert!(
+            max_r.saturating_sub(min_r) > 40,
+            "expected brick/mortar variation across rotated face, got red range {min_r}..{max_r}"
+        );
+    }
+
+    /// "Update in library" replaces the picture that its own list still shows in that frame.
+    #[test]
+    fn a_picture_let_go_of_in_the_frame_that_shows_it_does_not_stop_the_program() {
+        let Ok((device, queue)) = headless_device() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut painter = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::new([4, 4], egui::Color32::RED);
+        let mut picture = Some(ctx.load_texture("picture", image, Default::default()));
+        let id = picture.as_ref().unwrap().id();
+        for last in [false, true] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                ctx.debug_painter().image(id, ctx.screen_rect(), whole, egui::Color32::WHITE);
+                if last {
+                    picture = None;
+                }
+            });
+            assert_eq!(output.textures_delta.free.contains(&id), last);
+            for (id, delta) in &output.textures_delta.set {
+                painter.update_texture(&device, &queue, *id, delta);
+            }
+            let triangles = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: output.pixels_per_point };
+            let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
+        }
+        assert!(painter.texture(&id).is_none(), "it is released in the end");
+    }
 }

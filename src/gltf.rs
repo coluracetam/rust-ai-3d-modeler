@@ -246,7 +246,7 @@ impl Geometry {
 }
 
 /// A part's triangles in its local space, with the colours the viewport shows (vertex
-/// colour times part colour) and flat or smooth normals.
+/// colour times part colour) and normals (smooth, with sharp edges, or flat).
 fn part_geometry(obj: &SceneObject) -> Geometry {
     let mesh = &obj.mesh;
     let mut out = Geometry::default();
@@ -254,36 +254,46 @@ fn part_geometry(obj: &SceneObject) -> Geometry {
         let vc = mesh.colors.get(vi).copied().unwrap_or([1.0; 3]);
         [0, 1, 2].map(|i| (vc[i] * obj.color[i]).clamp(0.0, 1.0))
     };
-    // Smooth parts share vertices between faces; only the ones a face uses are written.
-    let mut remap: Vec<u32> = vec![u32::MAX; if obj.flat_shading { 0 } else { mesh.positions.len() }];
+    // Faces share a vertex where they agree on its normal; only the ones a face uses are
+    // written. `remap` holds the first one written for a vertex, `more` those with other normals.
+    let normals = obj.smoothing().map(|angle| mesh.corner_normals(angle));
+    let mut remap: Vec<u32> = vec![u32::MAX; if normals.is_some() { mesh.positions.len() } else { 0 }];
+    let mut more: HashMap<(usize, [u32; 3]), u32> = HashMap::new();
+    let mut next_slot = 0;
     for (fi, face) in mesh.faces.iter().enumerate() {
+        let slot = next_slot;
+        next_slot += face.len();
         if face.len() < 3 || face.iter().any(|&v| v >= mesh.positions.len()) {
             continue;
         }
         let face_normal = mesh.face_normal(fi).try_normalize().unwrap_or(Vec3::Y);
         let corners: Vec<u32> = face
             .iter()
-            .map(|&vi| {
-                if !obj.flat_shading && remap[vi] != u32::MAX {
-                    return remap[vi];
-                }
+            .enumerate()
+            .map(|(corner, &vi)| {
+                let smooth = normals.as_ref().map(|n| n[slot + corner].try_normalize().unwrap_or(face_normal));
+                let normal = smooth.unwrap_or(face_normal).to_array();
                 let index = out.positions.len() as u32;
-                out.positions.push(mesh.positions[vi].to_array());
-                let normal = if obj.flat_shading {
-                    face_normal
-                } else {
-                    mesh.normals.get(vi).and_then(|n| n.try_normalize()).unwrap_or(face_normal)
-                };
-                out.normals.push(normal.to_array());
-                out.colors.push(color(vi));
-                if !obj.flat_shading {
-                    remap[vi] = index;
+                if smooth.is_some() {
+                    if remap[vi] == u32::MAX {
+                        remap[vi] = index;
+                    } else if out.normals[remap[vi] as usize] == normal {
+                        return remap[vi];
+                    } else {
+                        let shared = *more.entry((vi, normal.map(f32::to_bits))).or_insert(index);
+                        if shared != index {
+                            return shared;
+                        }
+                    }
                 }
+                out.positions.push(mesh.positions[vi].to_array());
+                out.normals.push(normal);
+                out.colors.push(color(vi));
                 index
             })
             .collect();
-        for i in 1..corners.len() - 1 {
-            out.indices.extend([corners[0], corners[i], corners[i + 1]]);
+        for triangle in mesh.face_triangles(face) {
+            out.indices.extend(triangle.map(|c| corners[c]));
         }
     }
     out
@@ -345,6 +355,7 @@ impl MaterialKey {
     }
 }
 
+#[derive(Default)]
 struct Writer {
     bin: Vec<u8>,
     views: Vec<Value>,
@@ -390,6 +401,24 @@ impl Writer {
             accessor["max"] = json!(max.to_array());
         }
         self.accessors.push(accessor);
+        self.accessors.len() - 1
+    }
+
+    fn index_accessor(&mut self, indices: &[u32]) -> usize {
+        // glTF reserves the largest value of each index type for primitive restart.
+        // Check the actual references: a mesh can have many more indices than vertices.
+        let (view, component) = if indices.iter().all(|&i| i < u16::MAX as u32) {
+            let short: Vec<u16> = indices.iter().map(|&i| (i as u16).to_le()).collect();
+            (self.view(bytemuck::cast_slice(&short), 34963), 5123)
+        } else {
+            (self.view(bytemuck::cast_slice(indices), 34963), 5125)
+        };
+        self.accessors.push(json!({
+            "bufferView": view,
+            "componentType": component,
+            "count": indices.len(),
+            "type": "SCALAR",
+        }));
         self.accessors.len() - 1
     }
 
@@ -491,14 +520,7 @@ impl Writer {
             self.report.vertices += geometry.positions.len();
             self.report.triangles += indices.len() / 3;
         }
-        let view = self.view(bytemuck::cast_slice(indices), 34963);
-        self.accessors.push(json!({
-            "bufferView": view,
-            "componentType": 5125,
-            "count": indices.len(),
-            "type": "SCALAR",
-        }));
-        primitive["indices"] = json!(self.accessors.len() - 1);
+        primitive["indices"] = json!(self.index_accessor(indices));
         primitive["attributes"] = attributes;
         primitive
     }
@@ -542,7 +564,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     };
     let source_triangles: usize = objects.iter().map(|o| triangles(o)).sum();
     // Fit the triangle budget by simplifying the dense parts; small parts are left alone
-    // because clustering would only wreck their shape for a handful of triangles.
+    // because it would change their shape for a handful of triangles.
     const KEEP_BELOW: usize = 300;
     let mut simplified: Vec<SceneObject> = Vec::new();
     // Baking simplifies by edge collapse itself and keeps the colours in a texture.
@@ -561,7 +583,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             .map(|obj| {
                 let mut copy = (*obj).clone();
                 if triangles(obj) >= KEEP_BELOW {
-                    crate::modeling_ops::decimate(&mut copy.mesh, ratio);
+                    crate::modeling_ops::decimate(&mut copy.mesh, (triangles(obj) as f32 * ratio) as usize);
                 }
                 copy
             })
@@ -598,10 +620,9 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
 
     // World placement of every part: scale, then (optionally) the base centre at the origin.
     let scale = Mat4::from_scale(Vec3::splat(options.scale));
-    let obj_world = |obj: &SceneObject| crate::scene::world_matrix_in_refs(&objects, obj);
     let world_points = |placement: Mat4| {
         parts.iter().flat_map(move |(obj, geometry)| {
-            let matrix = placement * obj_world(obj);
+            let matrix = placement * obj.transform.matrix();
             geometry.positions.iter().map(move |&p| matrix.transform_point3(p.into()))
         })
     };
@@ -614,14 +635,6 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
     let (min, max) = bounds(world_points(placement)).unwrap();
 
     let mut w = Writer {
-        bin: Vec::new(),
-        views: Vec::new(),
-        accessors: Vec::new(),
-        materials: Vec::new(),
-        material_index: HashMap::new(),
-        meshes: Vec::new(),
-        nodes: Vec::new(),
-        emissive_strength: false,
         report: ExportReport {
             parts: parts.len(),
             source_triangles,
@@ -632,6 +645,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             texels_per_metre: baked.as_ref().map_or(0.0, |b| b.texels_per_unit * b.painted as u8 as f32 / options.scale),
             ..Default::default()
         },
+        ..Default::default()
     };
     let textured = baked.is_some();
     if let Some(baked) = baked.as_ref().filter(|b| b.detail < 0.75) {
@@ -648,9 +662,9 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         ));
     }
     let patterned = parts.iter().filter(|(obj, _)| obj.pattern != ProceduralPattern::None).count();
-    if patterned > 0 {
+    if patterned > 0 && !textured {
         w.report.warnings.push(format!(
-            "{patterned} part(s) use a procedural pattern (bricks, wood grain…). Patterns are viewport shaders and are not exported; those parts keep their base colour."
+            "{patterned} part(s) lost their procedural pattern. Use bake_texture: true to keep patterns such as bricks and wood grain."
         ));
     }
 
@@ -667,7 +681,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
                 groups.push((key, Geometry::default()));
                 groups.len() - 1
             });
-            groups[index].1.append(geometry, placement * obj_world(obj));
+            groups[index].1.append(geometry, placement * obj.transform.matrix());
         }
         let groups: Vec<(MaterialKey, &Geometry, bool)> =
             groups.iter().map(|(key, geometry)| (*key, geometry, !textured)).collect();
@@ -678,7 +692,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         // Every part keeps its name and transform; "Group/Part" names become a parent node.
         let mut group_nodes: Vec<(String, Vec<usize>)> = Vec::new();
         for (obj, geometry) in &parts {
-            let matrix = placement * obj_world(obj);
+            let matrix = placement * obj.transform.matrix();
             let uniform = if textured { None } else { geometry.uniform_color() };
             let key = MaterialKey { textured, ..MaterialKey::of(obj, uniform, 0.001) };
             let colored = uniform.is_none() && !textured;
@@ -726,7 +740,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         Collision::Convex | Collision::Mesh => {
             let mut all = Geometry::default();
             for (obj, geometry) in collision_parts {
-                all.append(geometry, placement * obj_world(obj));
+                all.append(geometry, placement * obj.transform.matrix());
             }
             all.normals.clear();
             all.colors.clear();
@@ -743,12 +757,19 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
             for (obj, geometry) in collision_parts {
                 let (min, max) = bounds(geometry.positions.iter().map(|&p| p.into())).unwrap();
                 let name = obj.name.rsplit('/').next().unwrap_or("Part").trim();
-                let matrix = placement * obj_world(obj);
-                boxes.push(w.collision_node(
-                    &format!("{name}-convcolonly"),
-                    &box_geometry(min, max),
-                    Some(matrix),
-                ));
+                let matrix = placement * obj.transform.matrix();
+                let box_geo = box_geometry(min, max);
+                if matrix.determinant() < 0.0 {
+                    let mut baked = Geometry::default();
+                    baked.append(&box_geo, matrix);
+                    boxes.push(w.collision_node(&format!("{name}-convcolonly"), &baked, None));
+                } else {
+                    boxes.push(w.collision_node(
+                        &format!("{name}-convcolonly"),
+                        &box_geo,
+                        Some(matrix),
+                    ));
+                }
             }
             children.push(w.node(json!({ "name": "Collision", "children": boxes })));
         }
@@ -776,7 +797,7 @@ pub fn build_glb(objects: &[&SceneObject], options: &GltfOptions) -> Result<(Vec
         w.bin.push(0);
     }
     let mut document = json!({
-        "asset": { "version": "2.0", "generator": "Rust 3D Modeler" },
+        "asset": { "version": "2.0", "generator": "Anima Engine" },
         "scene": 0,
         "scenes": [{ "name": options.root_name, "nodes": [0] }],
         "nodes": w.nodes,
@@ -886,6 +907,46 @@ mod tests {
     }
 
     #[test]
+    fn index_width_follows_the_largest_reference_in_each_primitive() {
+        let mut w = Writer::default();
+        let short = w.index_accessor(&[0, 65534, 1]);
+        let wide = w.index_accessor(&[65535, 2, 0]);
+        assert_eq!(w.accessors[short]["componentType"], 5123);
+        assert_eq!(w.views[0]["byteLength"], 6);
+        assert_eq!(&w.bin[..6], &[0, 0, 254, 255, 1, 0]);
+        // Padding belongs to neither view. A 32-bit index must start on a word boundary.
+        assert_eq!(w.accessors[wide]["componentType"], 5125);
+        assert_eq!(w.views[1]["byteOffset"], 8);
+        assert_eq!(w.views[1]["byteLength"], 12);
+        assert_eq!(&w.bin[8..], &[255, 255, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let many = w.index_accessor(&[0, 1, 2].repeat(22_000));
+        assert_eq!(w.accessors[many]["componentType"], 5123);
+        assert_eq!(w.accessors[many]["count"], 66_000);
+        assert_eq!(w.views[2]["byteLength"], 132_000);
+    }
+
+    /// Vertices are only repeated where a sharp edge needs two normals.
+    #[test]
+    fn sharp_edges_are_exported_and_gentle_ones_stay_shared() {
+        let part = |mesh: Mesh, angle: f32| {
+            let mut scene = Scene::empty();
+            scene.add_mesh_object("Part", mesh, [0.5; 3]);
+            scene.objects[0].sharp_angle = angle;
+            part_geometry(&scene.objects[0])
+        };
+        let cube = part(Mesh::cube(1.0), 40.0);
+        assert_eq!(cube.positions.len(), 24);
+        assert!(cube.normals.iter().all(|n| n.iter().filter(|v| v.abs() == 1.0).count() == 1));
+        assert_eq!(part(Mesh::cube(1.0), 180.0).positions.len(), 8);
+        let ball = Mesh::sphere(1.0, 24, 32);
+        let used: std::collections::HashSet<usize> = ball.faces.iter().flatten().copied().collect();
+        let smooth = part(ball, 40.0);
+        assert!(smooth.positions.len() <= used.len(), "{} from {}", smooth.positions.len(), used.len());
+        assert!(smooth.positions.iter().zip(&smooth.normals).all(|(p, n)| Vec3::from(*p).distance(Vec3::from(*n)) < 0.05));
+    }
+
+    #[test]
     fn separate_parts_keep_names_groups_and_materials() {
         let scene = shelf();
         let parts: Vec<&SceneObject> = scene.objects.iter().collect();
@@ -898,7 +959,7 @@ mod tests {
         assert_eq!(doc["scenes"][0]["nodes"], json!([0]));
         assert_eq!(doc["nodes"][2]["translation"], json!([0.0, 2.0, 0.0]));
         assert_eq!((report.parts, report.meshes, report.materials, report.triangles), (3, 3, 3, 36));
-        // Flat shading unshares vertices (4 per quad); smooth parts keep theirs.
+        // Flat shading unshares vertices (4 per quad).
         assert_eq!(doc["accessors"][0]["count"], 24);
         // Uniform parts carry their colour in the material, not per vertex.
         assert!(doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"].is_null());
@@ -1062,15 +1123,16 @@ mod tests {
         let uvs = floats(&glb, &doc, attributes["TEXCOORD_0"].as_u64().unwrap(), 2);
         assert_eq!(positions.len(), uvs.len());
         assert_eq!(positions.len(), 24, "four corners per side: hard edges and chart seams");
+        let indices = &doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize];
+        assert_eq!(indices["componentType"], 5123);
+        let count = indices["count"].as_u64().unwrap();
+        let index_view = &doc["bufferViews"][indices["bufferView"].as_u64().unwrap() as usize];
+        let at = index_view["byteOffset"].as_u64().unwrap() as usize;
         let texel = |point: Vec3| {
-            let count = doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize]["count"].as_u64().unwrap();
-            let index_view = &doc["bufferViews"]
-                [doc["accessors"][primitives[0]["indices"].as_u64().unwrap() as usize]["bufferView"].as_u64().unwrap() as usize];
-            let at = index_view["byteOffset"].as_u64().unwrap() as usize;
             for t in 0..count as usize / 3 {
                 let corner = |k: usize| {
-                    let i = at + (t * 3 + k) * 4;
-                    u32::from_le_bytes(bin[i..i + 4].try_into().unwrap()) as usize
+                    let i = at + (t * 3 + k) * 2;
+                    u16::from_le_bytes(bin[i..i + 2].try_into().unwrap()) as usize
                 };
                 let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_slice(&positions[corner(k)]));
                 let normal = (b - a).cross(c - a);
@@ -1115,6 +1177,55 @@ mod tests {
         assert!(doc["meshes"][1]["primitives"][0]["attributes"]["TEXCOORD_0"].is_u64());
     }
 
+    fn embedded_png<'a>(glb: &'a [u8], doc: &Value) -> &'a [u8] {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin = &glb[20 + json_len + 8..];
+        let view = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
+        let start = view["byteOffset"].as_u64().unwrap() as usize;
+        &bin[start..start + view["byteLength"].as_u64().unwrap() as usize]
+    }
+
+    #[test]
+    fn procedural_patterns_reach_the_embedded_png_without_extra_triangles() {
+        let mut scene = Scene::empty();
+        for &pattern in ProceduralPattern::all() {
+            if pattern == ProceduralPattern::None {
+                continue;
+            }
+            let i = scene.add_mesh_object(pattern.label(), Mesh::plane(1.0, 1), [0.85, 0.35, 0.1]);
+            let part = &mut scene.objects[i];
+            part.pattern = pattern;
+            part.secondary_color = [0.02, 0.04, 0.1];
+            part.transform.translation.x = i as f32 * 1.5;
+        }
+        let parts: Vec<_> = scene.objects.iter().collect();
+        let (_, plain) = build_glb(&parts, &GltfOptions::default()).unwrap();
+        assert!(plain.warnings.iter().any(|w| w.contains("procedural pattern") && w.contains("bake_texture")));
+
+        let options = GltfOptions { bake_texture: Some(512), ..Default::default() };
+        let (glb, report) = build_glb(&parts, &options).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.triangles, 2 * parts.len());
+        let doc = document(&glb);
+        let png = embedded_png(&glb, &doc);
+        if let Ok(path) = std::env::var("PATTERN_PREVIEW") {
+            std::fs::write(path, png).unwrap();
+        }
+        let image = image::load_from_memory(png).unwrap().to_rgb8();
+        for (i, part) in parts.iter().enumerate() {
+            let attrs = &doc["meshes"][i]["primitives"][0]["attributes"];
+            let uvs = floats(&glb, &doc, attrs["TEXCOORD_0"].as_u64().unwrap(), 2);
+            let range = |axis: usize| {
+                let pixels = uvs.iter().map(|uv| (uv[axis] * report.texture_size as f32).round() as u32);
+                pixels.clone().min().unwrap()..pixels.max().unwrap()
+            };
+            let (xs, ys) = (range(0), range(1));
+            assert!(xs.len() >= 100 && ys.len() >= 100, "{}", part.name);
+            let red = ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| image.get_pixel(x, y)[0]);
+            assert!(red.clone().max().unwrap() - red.min().unwrap() > 80, "{}", part.name);
+        }
+    }
+
     /// A 12-triangle book whose title is an image layer: the bake keeps the title, and an
     /// unbaked export says that it cannot.
     #[test]
@@ -1148,11 +1259,7 @@ mod tests {
         assert_eq!((report.triangles, report.textures), (12, 1));
         assert!(!report.warnings.iter().any(|w| w.contains("image layers")));
         let doc = document(&glb);
-        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-        let bin = &glb[20 + json_len + 8..];
-        let view = &doc["bufferViews"][doc["images"][0]["bufferView"].as_u64().unwrap() as usize];
-        let start = view["byteOffset"].as_u64().unwrap() as usize;
-        let png = &bin[start..start + view["byteLength"].as_u64().unwrap() as usize];
+        let png = embedded_png(&glb, &doc);
         if let Ok(path) = std::env::var("BAKE_PREVIEW") {
             std::fs::write(path, png).unwrap();
         }
@@ -1185,6 +1292,7 @@ mod tests {
         let indices = collision["indices"].as_u64().unwrap() as usize;
         assert_eq!(report.triangles, 20);
         assert_eq!(doc["accessors"][indices]["count"], 72);
+        assert_eq!(doc["accessors"][indices]["componentType"], 5123);
         assert!(collision["attributes"]["TEXCOORD_0"].is_null());
     }
 
@@ -1258,7 +1366,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("rust-modeler-invalid-{}.glb", std::process::id()));
         std::fs::write(&path, invalid).unwrap();
-        let result = crate::io::import_glb_file(&path);
+        let result = crate::io::import_file(&path);
         let _ = std::fs::remove_file(path);
         let Err(error) = result else { panic!("Invalid GLB should fail to import") };
         assert!(error.contains("accessor reads past its buffer view"), "{error}");
@@ -1276,5 +1384,26 @@ mod tests {
         assert_eq!(root, project);
         assert_eq!(res, "res://assets/furniture/chair.glb");
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn part_boxes_collision_bakes_mirrored_parts_without_negative_node_scale() {
+        let mut mirrored = SceneObject::new_mesh(1, "Wing", Mesh::cube(1.0), [0.8; 3]);
+        mirrored.transform.scale = Vec3::new(-1.0, 2.0, 1.0);
+        mirrored.transform.translation = Vec3::new(3.0, 0.0, 0.0);
+        let options = GltfOptions {
+            collision: Collision::PartBoxes,
+            ..Default::default()
+        };
+        let (glb, report) = build_glb(&[&mirrored], &options).unwrap();
+        assert_eq!(report.collision_shapes, 1);
+        let doc = document(&glb);
+        let col_node = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"].as_str() == Some("Wing-convcolonly"))
+            .expect("Wing-convcolonly node");
+        assert!(col_node.get("scale").is_none(), "mirrored collision box should be baked without negative scale: {col_node}");
     }
 }

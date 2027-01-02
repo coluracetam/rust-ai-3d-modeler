@@ -23,14 +23,19 @@ impl InteractionMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
+    /// Where the pivot is in the world.
     pub translation: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
-    /// Local-space pivot point around which rotation and scale occur.
-    #[serde(default)]
+    /// The point of the part, in its own space, that it turns and scales around.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub pivot: Vec3,
+}
+
+fn is_zero(v: &Vec3) -> bool {
+    *v == Vec3::ZERO
 }
 
 impl Default for Transform {
@@ -55,12 +60,8 @@ impl Transform {
     }
 
     pub fn matrix(&self) -> Mat4 {
-        let base = Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation);
-        if self.pivot == Vec3::ZERO {
-            base
-        } else {
-            base * Mat4::from_translation(-self.pivot)
-        }
+        let matrix = Mat4::from_scale_rotation_translation(self.scale, self.rotation_quat(), self.translation);
+        if self.pivot == Vec3::ZERO { matrix } else { matrix * Mat4::from_translation(-self.pivot) }
     }
 
     pub fn inverse_matrix(&self) -> Mat4 {
@@ -72,23 +73,6 @@ impl Transform {
         let local_origin = inv.transform_point3(world_ray.origin);
         let local_dir = inv.transform_vector3(world_ray.direction);
         Ray::new(local_origin, local_dir)
-    }
-
-    /// Reconstruct a `Transform` from a matrix `m` while preserving the given `pivot`.
-    pub fn from_matrix_with_pivot(m: Mat4, pivot: Vec3) -> Self {
-        let adjusted = if pivot == Vec3::ZERO {
-            m
-        } else {
-            m * Mat4::from_translation(pivot)
-        };
-        let (scale, rot, translation) = adjusted.to_scale_rotation_translation();
-        let (rx, ry, rz) = rot.to_euler(EulerRot::XYZ);
-        Self {
-            translation,
-            rotation_deg: Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees()),
-            scale,
-            pivot,
-        }
     }
 }
 
@@ -132,8 +116,9 @@ impl ProceduralPattern {
         }
     }
 
-    pub fn from_name(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s.trim().to_lowercase().as_str() {
+            "" | "none" | "solid" | "plain" => ProceduralPattern::None,
             "checker" | "tiles" | "checkerboard" => ProceduralPattern::Checker,
             "brick" | "bricks" | "masonry" => ProceduralPattern::Bricks,
             "stone" | "stone_blocks" | "ashlar" | "cobble" => ProceduralPattern::StoneBlocks,
@@ -141,8 +126,12 @@ impl ProceduralPattern {
             "marble" | "marble_veins" | "veins" => ProceduralPattern::MarbleVeins,
             "hex" | "hex_grid" | "hexagon" => ProceduralPattern::HexGrid,
             "rune" | "circuit" | "rune_circuit" | "tech" => ProceduralPattern::RuneCircuit,
-            _ => ProceduralPattern::None,
-        }
+            other => {
+                return Err(format!(
+                    "Unknown pattern '{other}'. Use none, checker, bricks, stone_blocks, wood_grain, marble, hex_grid or rune_circuit."
+                ));
+            }
+        })
     }
 
     pub fn all() -> &'static [ProceduralPattern] {
@@ -163,8 +152,33 @@ fn default_secondary_color() -> [f32; 3] {
     [0.25, 0.25, 0.28]
 }
 
+fn default_sharp_angle() -> f32 {
+    crate::mesh::DEFAULT_SHARP_ANGLE
+}
+
 fn default_texture_scale() -> f32 {
     2.5
+}
+
+/// Ties a part to the library asset it is a copy of, or was last saved as.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssetLink {
+    /// The asset's id, which stays the same when it is renamed or moved.
+    pub asset: String,
+    /// The same number on every part of one copy, so two copies of an asset are told apart.
+    pub copy: u64,
+    /// Parts added to the copy's group belong to it too.
+    #[serde(default)]
+    pub whole_group: bool,
+    /// The part's rotation in the asset, which tells how far the copy has been turned since.
+    #[serde(default)]
+    pub rotation_deg: Vec3,
+}
+
+impl AssetLink {
+    pub fn same_copy(&self, other: &AssetLink) -> bool {
+        self.copy == other.copy && self.asset == other.asset
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,6 +194,10 @@ pub struct SceneObject {
     pub roughness: f32,
     pub metallic: f32,
     pub flat_shading: bool,
+    /// Edges where the surface turns by more than this many degrees are drawn sharp; at 180 the
+    /// whole part is smooth.
+    #[serde(default = "default_sharp_angle")]
+    pub sharp_angle: f32,
     #[serde(default)]
     pub pattern: ProceduralPattern,
     #[serde(default = "default_secondary_color")]
@@ -193,109 +211,74 @@ pub struct SceneObject {
     /// Images projected onto the part (titles, labels, signs), lowest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<crate::texture::TextureLayer>,
-    /// Optional parent object ID for hierarchical transforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<AssetLink>,
+    /// How the mesh is made, for parts whose sizes can still be changed (see `parametric`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<crate::parametric::PartRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<crate::parametric::Modifier>,
+    #[serde(default, skip_serializing_if = "crate::parametric::Made::is_empty")]
+    pub made: crate::parametric::Made,
+    /// The part it moves with (see `links`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<u64>,
-    /// Optional master object ID when this part is a linked mesh instance.
+    /// The first of the linked copies that share one shape, for the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_of: Option<u64>,
+    #[serde(skip)]
+    pub seen: crate::links::Seen,
 }
 
-/// Compute the world transform matrix of `obj` within `objects`, walking its `parent_id` chain
-/// safely (cycle-guarded). Fast path when `parent_id` is `None`.
-pub fn world_matrix_in(objects: &[SceneObject], obj: &SceneObject) -> Mat4 {
-    let Some(mut pid) = obj.parent_id else {
-        return obj.transform.matrix();
-    };
-    let mut chain = vec![obj.transform.matrix()];
-    let mut visited = [0u64; 64];
-    visited[0] = obj.id;
-    let mut depth = 1usize;
-    while depth < 64 {
-        if visited[..depth].contains(&pid) {
-            break;
-        }
-        let Some(parent) = objects.iter().find(|o| o.id == pid) else {
-            break;
-        };
-        chain.push(parent.transform.matrix());
-        visited[depth] = parent.id;
-        depth += 1;
-        match parent.parent_id {
-            Some(next) => pid = next,
-            None => break,
-        }
-    }
-    let mut acc = Mat4::IDENTITY;
-    for m in chain.into_iter().rev() {
-        acc *= m;
-    }
-    acc
-}
-
-/// Same as `world_matrix_in`, for slices of `&SceneObject` (used by glTF export & baking).
-pub fn world_matrix_in_refs(objects: &[&SceneObject], obj: &SceneObject) -> Mat4 {
-    let Some(mut pid) = obj.parent_id else {
-        return obj.transform.matrix();
-    };
-    let mut chain = vec![obj.transform.matrix()];
-    let mut visited = [0u64; 64];
-    visited[0] = obj.id;
-    let mut depth = 1usize;
-    while depth < 64 {
-        if visited[..depth].contains(&pid) {
-            break;
-        }
-        let Some(parent) = objects.iter().copied().find(|o| o.id == pid) else {
-            break;
-        };
-        chain.push(parent.transform.matrix());
-        visited[depth] = parent.id;
-        depth += 1;
-        match parent.parent_id {
-            Some(next) => pid = next,
-            None => break,
-        }
-    }
-    let mut acc = Mat4::IDENTITY;
-    for m in chain.into_iter().rev() {
-        acc *= m;
-    }
-    acc
-}
-
-/// Whether `obj` and all of its ancestors are visible.
-pub fn is_visible_in(objects: &[SceneObject], obj: &SceneObject) -> bool {
-    if !obj.visible {
-        return false;
-    }
-    let Some(mut pid) = obj.parent_id else {
-        return true;
-    };
-    let mut visited = [0u64; 64];
-    visited[0] = obj.id;
-    let mut depth = 1usize;
-    while depth < 64 {
-        if visited[..depth].contains(&pid) {
-            break;
-        }
-        let Some(parent) = objects.iter().find(|o| o.id == pid) else {
-            break;
-        };
-        if !parent.visible {
-            return false;
-        }
-        visited[depth] = parent.id;
-        depth += 1;
-        match parent.parent_id {
-            Some(next) => pid = next,
-            None => break,
-        }
-    }
-    true
-}
+/// Smallest scale a part can have on an axis; below it the part cannot be placed or picked.
+const MIN_SCALE: f32 = 1e-8;
+/// What a scale of 0 becomes when an older file is opened: thin enough to look flat.
+const FLAT_SCALE: f32 = 0.001;
 
 impl SceneObject {
+    /// The vertex colour that shows as `color`: vertex colours multiply the part's own colour.
+    pub fn vertex_color(&self, color: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|i| color[i] / self.color[i].max(0.02))
+    }
+
+    /// Whether the position, rotation and scale can be saved and opened again.
+    pub fn check_placement(&self) -> Result<(), String> {
+        let t = &self.transform;
+        if !t.rotation_deg.is_finite() || !t.translation.is_finite() || !t.scale.is_finite() || !t.pivot.is_finite() {
+            return Err(format!("The position, rotation or scale of '{}' is not a finite number", self.name));
+        }
+        if t.scale.abs().min_element() < MIN_SCALE {
+            return Err(format!(
+                "The scale of '{}' is 0 on an axis, which leaves no shape. Use a small value such as {FLAT_SCALE} to flatten it",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds the layers of a part that was joined to this one. Returns the names of those that do
+    /// not fit; layers in the same place as one already here are not needed.
+    pub fn add_layers(&mut self, layers: Vec<crate::texture::TextureLayer>) -> Vec<String> {
+        let mut left_out = Vec::new();
+        for mut layer in layers {
+            if self.textures.iter().any(|t| t.same_place(&layer)) {
+                continue;
+            }
+            if self.textures.len() >= crate::texture::MAX_LAYERS {
+                left_out.push(layer.name);
+                continue;
+            }
+            let base = layer.name.clone();
+            let mut number = 1;
+            while self.textures.iter().any(|t| t.name.eq_ignore_ascii_case(&layer.name)) {
+                number += 1;
+                layer.name = format!("{base} {number}");
+            }
+            self.textures.push(layer);
+        }
+        left_out
+    }
+
     pub fn new_mesh(id: u64, name: impl Into<String>, mesh: Mesh, color: [f32; 3]) -> Self {
         Self {
             id,
@@ -309,14 +292,20 @@ impl SceneObject {
             roughness: 0.45,
             metallic: 0.05,
             flat_shading: false,
+            sharp_angle: default_sharp_angle(),
             pattern: ProceduralPattern::None,
             secondary_color: [color[0] * 0.45, color[1] * 0.45, color[2] * 0.48],
             texture_scale: 2.5,
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            library: None,
+            recipe: None,
+            modifiers: Vec::new(),
+            made: Default::default(),
             parent_id: None,
             instance_of: None,
+            seen: Default::default(),
         }
     }
 
@@ -334,15 +323,31 @@ impl SceneObject {
             roughness: 0.55,
             metallic: 0.0,
             flat_shading: false,
+            sharp_angle: default_sharp_angle(),
             pattern: ProceduralPattern::None,
             secondary_color: [color[0] * 0.45, color[1] * 0.45, color[2] * 0.48],
             texture_scale: 2.5,
             emission_color: color,
             emission_strength: 0.0,
             textures: Vec::new(),
+            library: None,
+            recipe: None,
+            modifiers: Vec::new(),
+            made: Default::default(),
             parent_id: None,
             instance_of: None,
+            seen: Default::default(),
         }
+    }
+
+    /// How to shade the part: the angle beyond which its edges are sharp, or None for flat faces.
+    /// Smooth voxel surfaces have no edges of their own, only the grid's, so they stay smooth.
+    pub fn smoothing(&self) -> Option<f32> {
+        let voxels = self
+            .voxel_grid
+            .as_ref()
+            .is_some_and(|g| g.meshing_mode == crate::voxel::VoxelMeshingMode::SmoothSurfaceNets);
+        (!self.flat_shading).then_some(if voxels { 180.0 } else { self.sharp_angle })
     }
 
     pub fn rebuild_voxel_mesh(&mut self) {
@@ -369,6 +374,10 @@ pub struct SelectionVolume {
     pub half_extents: Vec3,
     #[serde(default)]
     pub label: String,
+    /// On a comment's box: parts that were inside it but not picked when the comment was written,
+    /// so they are not taken for something new later. `None` in projects from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<Vec<u64>>,
 }
 
 impl SelectionVolume {
@@ -379,6 +388,7 @@ impl SelectionVolume {
             center,
             half_extents: half_extents.abs().max(Vec3::splat(Self::MIN_HALF)),
             label: String::new(),
+            left_out: None,
         }
     }
 
@@ -440,7 +450,7 @@ impl SelectionVolume {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommentTargetSection {
     /// Name the user gave this region (e.g. "left tower roof"); empty when unnamed.
     #[serde(default)]
@@ -479,11 +489,104 @@ impl CommentStatus {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommentReply {
     pub author: String,
     pub text: String,
+    /// When it was written, in seconds since 1970 (0 in older projects).
+    #[serde(default)]
+    pub at: u64,
 }
+
+impl CommentReply {
+    pub fn new(author: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { author: author.into(), text: text.into(), at: now_seconds() }
+    }
+
+    pub fn by_user(&self) -> bool {
+        is_user(&self.author)
+    }
+}
+
+impl SpatialComment {
+    /// A comment without a place in the scene.
+    pub fn general(id: u64, text: impl Into<String>) -> Self {
+        Self {
+            status: CommentStatus::Open,
+            replies: Vec::new(),
+            id,
+            is_general: true,
+            object_id: 0,
+            object_name: "General Scene".to_string(),
+            world_anchor: Vec3::ZERO,
+            local_anchor: Vec3::ZERO,
+            surface_normal: Vec3::Y,
+            selection_radius: 0.0,
+            selected_faces: Vec::new(),
+            local_bounds_min: Vec3::ZERO,
+            local_bounds_max: Vec3::ZERO,
+            targets: Shared::default(),
+            volume: None,
+            comment: text.into(),
+            resolved: false,
+            agent_reply: None,
+            draft: false,
+            at: now_seconds(),
+            attachments: Vec::new(),
+            library: None,
+        }
+    }
+
+    pub fn set_status(&mut self, status: CommentStatus) {
+        self.status = status;
+        self.resolved = status == CommentStatus::Accepted;
+    }
+
+    /// Adds a message to the thread. What the user writes reopens a comment that was already done.
+    /// Says whether an agent has to hear of it.
+    pub fn reply(&mut self, author: &str, text: &str) -> bool {
+        self.replies.push(CommentReply::new(author, text));
+        if !is_user(author) {
+            return false;
+        }
+        if self.resolved {
+            self.set_status(CommentStatus::Open);
+        }
+        !self.draft
+    }
+
+    /// The next move is the agent's: this was sent, and the last word in it is the user's.
+    pub fn awaits_agent(&self) -> bool {
+        !self.draft
+            && !self.resolved
+            && self.replies.last().map_or(self.agent_reply.is_none(), CommentReply::by_user)
+    }
+
+    /// When the last message was written or sent (0 in older projects).
+    pub fn last_word_at(&self) -> u64 {
+        self.replies.last().map_or(0, |r| r.at).max(self.at)
+    }
+
+    /// Add the agent's account of its work to the thread. `agent_reply` keeps the latest one.
+    pub fn answer(&mut self, text: &str) {
+        self.agent_reply = Some(text.to_string());
+        if !text.trim().is_empty() {
+            self.replies.push(CommentReply::new("Agent", text));
+        }
+    }
+}
+
+/// Whether a message was written by the person at the window rather than by an agent.
+pub fn is_user(author: &str) -> bool {
+    author.eq_ignore_ascii_case("user") || author.eq_ignore_ascii_case("you")
+}
+
+pub fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSelection {
     pub name: String,
@@ -494,6 +597,18 @@ pub struct SavedView {
     pub name: String,
     pub camera: crate::camera::OrbitCamera,
 }
+/// 'Leg 12' as 'Leg' and 12. Longer numbers belong to the name.
+pub(crate) fn split_number(name: &str) -> (&str, Option<u32>) {
+    match name.rsplit_once(' ') {
+        Some((stem, digits))
+            if !stem.trim().is_empty() && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (stem, digits.parse().ok())
+        }
+        _ => (name, None),
+    }
+}
+
 fn default_project_name() -> String {
     "Untitled project".into()
 }
@@ -501,7 +616,7 @@ fn default_units() -> String {
     "m".into()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpatialComment {
     #[serde(default)]
     pub status: CommentStatus,
@@ -531,9 +646,15 @@ pub struct SpatialComment {
     /// Still being written by the user; hidden from agents until sent.
     #[serde(default)]
     pub draft: bool,
+    /// When it was written, in seconds since 1970 (0 in older projects).
+    #[serde(default)]
+    pub at: u64,
     /// Reference images (absolute paths) the user attached for the agent.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// The place in the asset library it is about. These comments are kept with the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<crate::library_feedback::LibraryPlace>,
 }
 
 fn default_next_comment_id() -> u64 {
@@ -550,6 +671,13 @@ pub struct Scene {
     pub last_camera: Option<crate::camera::OrbitCamera>,
     #[serde(default = "default_units")]
     pub units: String,
+    /// The id of the library asset that this whole model is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_asset: Option<String>,
+    /// The collection or folder (`Collection/Folder`) a new project goes to when it is first saved to
+    /// the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_place: Option<String>,
     #[serde(default)]
     pub revisions: Vec<crate::review::Revision>,
     #[serde(default = "default_next_comment_id")]
@@ -561,6 +689,9 @@ pub struct Scene {
     /// Incremented each time the user sends comments to the agent (`wait_for_feedback`).
     #[serde(default)]
     pub feedback_batch: u64,
+    /// The comments on the asset library, which belong to no project.
+    #[serde(skip)]
+    pub library: crate::library_feedback::LibraryFeedback,
     #[serde(skip)]
     pub preview_revision: Option<(u64, bool)>,
     #[serde(skip)]
@@ -570,7 +701,7 @@ pub struct Scene {
     /// Identifies which project this in-memory scene belongs to. Bumped whenever a different
     /// project replaces the scene, so undo can tell "same project, earlier state" apart from
     /// "a different project" even when neither has a file path yet.
-    #[serde(skip)]
+    #[serde(default)]
     pub project_generation: u64,
     pub objects: Vec<SceneObject>,
     pub selected_object: Option<usize>,
@@ -629,11 +760,14 @@ impl Default for Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            library_asset: None,
+            library_place: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),
             saved_views: Vec::new(),
             feedback_batch: 0,
+            library: Default::default(),
             preview_revision: None,
             highlight_changes: false,
             clip_plane: None,
@@ -669,6 +803,15 @@ impl Scene {
         fresh
     }
 
+    /// Nothing in it that leaving it could lose.
+    pub fn is_blank(&self) -> bool {
+        self.objects.is_empty()
+            && self.comments.is_empty()
+            && self.revisions.is_empty()
+            && self.saved_selections.is_empty()
+            && self.saved_views.is_empty()
+    }
+
     pub fn empty() -> Self {
         // Avoid constructing the default voxel object for display snapshots.
         Self {
@@ -676,11 +819,14 @@ impl Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            library_asset: None,
+            library_place: None,
             revisions: Vec::new(),
             next_revision_id: 1,
             saved_selections: Vec::new(),
             saved_views: Vec::new(),
             feedback_batch: 0,
+            library: Default::default(),
             preview_revision: None,
             highlight_changes: false,
             clip_plane: None,
@@ -699,20 +845,41 @@ impl Scene {
         }
     }
 
+    /// Older versions saved parts scaled to nothing on an axis and then refused to open the file.
+    fn unflatten_parts(&mut self) {
+        let revisions = self.revisions.iter_mut();
+        let snapshots = revisions.flat_map(|r| std::iter::once(&mut r.before).chain(r.after.as_mut()));
+        for o in std::iter::once(&mut self.objects).chain(snapshots).flatten() {
+            let scale = &mut o.transform.scale;
+            for axis in 0..3 {
+                if scale[axis].abs() < MIN_SCALE {
+                    scale[axis] = FLAT_SCALE;
+                }
+            }
+        }
+    }
+
+    /// Checks a scene read from a file and repairs what can be repaired.
     pub fn validate(&mut self) -> Result<(), String> {
+        self.unflatten_parts();
         fn check(objects: &[SceneObject]) -> Result<(), String> {
             let mut ids = std::collections::HashSet::new();
             for o in objects {
                 if !ids.insert(o.id) {
                     return Err("Duplicate object IDs in project".into());
                 }
-                if o.mesh.positions.iter().any(|p| !p.is_finite())
-                    || o.mesh
-                        .faces
-                        .iter()
-                        .any(|f| f.len() < 3 || f.iter().any(|&v| v >= o.mesh.positions.len()))
-                {
-                    return Err(format!("Invalid mesh in '{}'", o.name));
+                let base = o.recipe.as_ref().and_then(|recipe| recipe.base_mesh());
+                for mesh in std::iter::once(&o.mesh).chain(base) {
+                    if mesh.positions.iter().any(|p| !p.is_finite())
+                        || mesh.faces.iter().any(|f| f.len() < 3 || f.iter().any(|&v| v >= mesh.positions.len()))
+                    {
+                        return Err(format!("Invalid mesh in '{}'", o.name));
+                    }
+                    if mesh.colors.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+                        || (!mesh.colors.is_empty() && mesh.colors.len() != mesh.positions.len())
+                    {
+                        return Err(format!("Invalid vertex colors in '{}'", o.name));
+                    }
                 }
                 if let Some(grid) = &o.voxel_grid {
                     let count = grid.dims.iter().try_fold(1usize, |n, &d| {
@@ -726,6 +893,7 @@ impl Scene {
                         || grid.sdf.len() != grid.colors.len()
                         || !grid.voxel_size.is_finite()
                         || grid.voxel_size <= 0.0
+                        || !grid.center.is_finite()
                     {
                         return Err("Invalid voxel grid".into());
                     }
@@ -739,6 +907,7 @@ impl Scene {
                 if !o.transform.rotation_deg.is_finite()
                     || !o.transform.translation.is_finite()
                     || !o.transform.scale.is_finite()
+                    || !o.transform.pivot.is_finite()
                     || o.transform.scale.abs().min_element() < 1e-8
                 {
                     return Err("Invalid object transform".into());
@@ -779,8 +948,27 @@ impl Scene {
                 .saturating_add(1),
         );
         for o in &mut self.objects {
+            if o.mesh.colors.len() != o.mesh.positions.len() {
+                o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+            }
             o.mesh.selected_faces.retain(|&i| i < o.mesh.faces.len());
             o.mesh.recalculate_normals();
+        }
+        for r in &mut self.revisions {
+            for o in &mut r.before {
+                if o.mesh.colors.len() != o.mesh.positions.len() {
+                    o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+                }
+                o.mesh.recalculate_normals();
+            }
+            if let Some(after) = &mut r.after {
+                for o in after {
+                    if o.mesh.colors.len() != o.mesh.positions.len() {
+                        o.mesh.colors = vec![[1.0; 3]; o.mesh.positions.len()].into();
+                    }
+                    o.mesh.recalculate_normals();
+                }
+            }
         }
         for c in &mut self.comments {
             if c.resolved {
@@ -788,14 +976,27 @@ impl Scene {
             }
         }
         // Migrates full-scene revision snapshots from older projects.
-        self.sync_instances();
         self.prune_revision_geometry();
         Ok(())
     }
 
-    /// Unsent comments the user is still writing.
+    /// The comments of this project, then those on the library.
+    pub fn every_comment(&self) -> impl DoubleEndedIterator<Item = &SpatialComment> {
+        self.comments.iter().chain(&self.library.comments)
+    }
+
+    pub fn comment(&self, id: u64) -> Option<&SpatialComment> {
+        self.every_comment().find(|c| c.id == id)
+    }
+
+    /// Grows with everything the user sends, here or about the library.
+    pub fn batch(&self) -> u64 {
+        self.feedback_batch + self.library.batch
+    }
+
+    /// Unsent comments the user is still writing, those on the library included.
     pub fn draft_count(&self) -> usize {
-        self.comments.iter().filter(|c| c.draft && !c.resolved).count()
+        self.every_comment().filter(|c| c.draft && !c.resolved).count()
     }
 
     /// Release all draft comments to the agent as one batch. Returns how many were sent.
@@ -813,6 +1014,7 @@ impl Scene {
         for c in &mut self.comments {
             if c.draft && !c.resolved && only.is_none_or(|id| id == c.id) {
                 c.draft = false;
+                c.at = now_seconds();
                 sent += 1;
             }
         }
@@ -822,14 +1024,28 @@ impl Scene {
         sent
     }
 
+    /// Tell agents waiting in `wait_for_feedback` that the user has answered.
+    pub fn wake_agent(&mut self) {
+        self.feedback_batch += 1;
+    }
+
+    /// Add a message to a thread. What the user writes goes to the agent at once, and reopens a
+    /// comment that was already done.
+    pub fn add_reply(&mut self, id: u64, author: &str, text: &str) -> Result<(), String> {
+        let c = self.comments.iter_mut().find(|c| c.id == id).ok_or("Comment not found")?;
+        if c.reply(author, text) {
+            self.wake_agent();
+        }
+        Ok(())
+    }
+
     pub fn set_comment_status(&mut self, id: u64, status: CommentStatus) -> Result<(), String> {
         let c = self
             .comments
             .iter_mut()
             .find(|c| c.id == id)
             .ok_or("Comment not found")?;
-        c.status = status;
-        c.resolved = status == CommentStatus::Accepted;
+        c.set_status(status);
         Ok(())
     }
 
@@ -885,7 +1101,7 @@ impl Scene {
         for o in &self.objects {
             o.id.hash(&mut h);
             o.mesh.geometry_stamp().hash(&mut h);
-            self.world_matrix_of(o).to_cols_array().map(f32::to_bits).hash(&mut h);
+            o.transform.matrix().to_cols_array().map(f32::to_bits).hash(&mut h);
         }
         let stamp = h.finish();
 
@@ -904,6 +1120,13 @@ impl Scene {
     }
 
     fn compute_comment_geometry(&self, comment: &SpatialComment) -> CommentGeometry {
+        if let Some(volume) = &comment.volume {
+            return CommentGeometry {
+                needs_reattachment: false,
+                anchor: volume.center,
+                pins: vec![(volume.center, Vec3::Y)],
+            };
+        }
         let by_id: std::collections::HashMap<u64, &SceneObject> =
             self.objects.iter().map(|o| (o.id, o)).collect();
         let mut missing = false;
@@ -919,7 +1142,7 @@ impl Scene {
                 pins.push((t.world_anchor, t.surface_normal));
                 continue;
             };
-            let model = self.world_matrix_of(obj);
+            let model = obj.transform.matrix();
             let (local, normal) = if faces.is_empty() {
                 (t.local_anchor, t.surface_normal)
             } else {
@@ -1005,38 +1228,86 @@ impl Scene {
     }
 
     pub fn reattach_comment(&mut self, id: u64, radius: f32) -> Result<(), String> {
+        if !self.comments.iter().any(|c| c.id == id) {
+            return Err("Comment not found".into());
+        }
+        let has_faces = self.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
+        if let (false, Some(volume)) = (has_faces, self.comment_volume()) {
+            let c = self.comments.iter_mut().find(|c| c.id == id).unwrap();
+            c.is_general = false;
+            c.object_id = 0;
+            c.object_name = if volume.label.is_empty() {
+                "Empty space".to_string()
+            } else {
+                volume.label.clone()
+            };
+            c.local_anchor = volume.center;
+            c.world_anchor = volume.center;
+            c.surface_normal = Vec3::Y;
+            c.selected_faces.clear();
+            c.local_bounds_min = volume.min();
+            c.local_bounds_max = volume.max();
+            c.targets = Shared::default();
+            c.volume = Some(volume);
+            return Ok(());
+        }
         let targets = self.collect_current_target_sections(radius);
         let first = targets
             .first()
             .ok_or("Select a replacement region first")?
             .clone();
-        let c = self
-            .comments
-            .iter_mut()
-            .find(|c| c.id == id)
-            .ok_or("Comment not found")?;
+        let (obj_name, world_anchor, surface_normal) = Self::summarize_targets(&targets);
+        let volume = self.comment_volume();
+        let c = self.comments.iter_mut().find(|c| c.id == id).unwrap();
         c.is_general = false;
         c.object_id = first.object_id;
-        c.object_name = first.object_name.clone();
+        c.object_name = obj_name;
         c.local_anchor = first.local_anchor;
-        c.world_anchor = first.world_anchor;
-        c.surface_normal = first.surface_normal;
+        c.world_anchor = world_anchor;
+        c.surface_normal = surface_normal;
         c.selected_faces = first.selected_faces.clone();
         c.local_bounds_min = first.local_bounds_min;
         c.local_bounds_max = first.local_bounds_max;
         c.targets = targets.into();
+        c.volume = volume;
         Ok(())
     }
 
+    fn summarize_targets(targets: &[CommentTargetSection]) -> (String, Vec3, Vec3) {
+        let first = &targets[0];
+        if targets.len() == 1 {
+            return (first.object_name.clone(), first.world_anchor, first.surface_normal);
+        }
+        let names: Vec<&str> = targets.iter().map(|t| t.object_name.as_str()).collect();
+        let combined_name = format!("{} Parts ({})", targets.len(), names.join(", "));
+        let avg_world =
+            targets.iter().fold(Vec3::ZERO, |acc, t| acc + t.world_anchor) / (targets.len() as f32);
+        let avg_norm = targets
+            .iter()
+            .fold(Vec3::ZERO, |acc, t| acc + t.surface_normal)
+            .normalize_or_zero();
+        (
+            combined_name,
+            avg_world,
+            if avg_norm.length_squared() > 1e-4 { avg_norm } else { Vec3::Y },
+        )
+    }
+
     pub fn current_comment_anchor(&self, comment: &SpatialComment) -> Vec3 {
+        if let Some(volume) = &comment.volume {
+            return volume.center;
+        }
         if comment.targets.is_empty() {
-            comment.volume.as_ref().map_or(comment.world_anchor, |v| v.center)
+            comment.world_anchor
         } else {
             self.comment_geometry(comment).anchor
         }
     }
 
     pub fn restore_targets(&mut self, targets: &[CommentTargetSection]) -> Result<(), String> {
+        if targets.is_empty() {
+            return Err("Geometry changed: select the intended region and reattach this comment".into());
+        }
         let selections: Option<Vec<_>> = targets
             .iter()
             .map(|t| self.target_faces(t).map(|faces| (t.object_id, faces)))
@@ -1098,16 +1369,44 @@ impl Scene {
         self.selected_object.and_then(|i| self.objects.get_mut(i))
     }
 
+    /// Numbers a part's name when another part already has it: 'Leg', 'Leg 2', 'Leg 3'. Tools can
+    /// only find a part by a name that no other part has.
+    pub fn make_name_free(&mut self, idx: usize) {
+        let others = self.objects.iter().enumerate().filter(|(i, _)| *i != idx);
+        let taken: std::collections::HashSet<String> = others.map(|(_, o)| o.name.to_lowercase()).collect();
+        let name = &self.objects[idx].name;
+        if taken.contains(&name.to_lowercase()) {
+            let (stem, number) = split_number(name);
+            let numbered = (number.unwrap_or(1) + 1..).map(|n| format!("{stem} {n}"));
+            if let Some(free) = numbered.into_iter().find(|name| !taken.contains(&name.to_lowercase())) {
+                self.objects[idx].name = free;
+            }
+        }
+    }
+
     pub fn duplicate_selected(&mut self) -> Option<usize> {
-        let idx = self.selected_object?;
-        let mut clone = self.objects.get(idx)?.clone();
-        clone.id = self.alloc_id();
-        clone.name = format!("{} Copy", clone.name);
-        clone.transform.translation += Vec3::new(0.6, 0.0, 0.6);
-        self.objects.push(clone);
-        let new_idx = self.objects.len() - 1;
+        let idx = self.selected_object.filter(|&idx| idx < self.objects.len())?;
+        let new_idx = self.add_copy(idx, Vec3::new(0.6, 0.0, 0.6));
         self.selected_object = Some(new_idx);
         Some(new_idx)
+    }
+
+    /// Adds a copy of a part, moved by `offset`, with a name of its own. Returns its index.
+    pub fn add_copy(&mut self, idx: usize, offset: Vec3) -> usize {
+        let mut clone = self.objects[idx].clone();
+        clone.id = self.alloc_id();
+        // A copy of 'Leg Copy' is 'Leg Copy 2'.
+        let is_copy = |name: &str| name.ends_with(" Copy") || split_number(name).0.ends_with(" Copy");
+        if !is_copy(&clone.name) {
+            clone.name = format!("{} Copy", clone.name);
+        }
+        clone.transform.translation += offset;
+        self.objects.push(clone);
+        let new_idx = self.objects.len() - 1;
+        self.make_name_free(new_idx);
+        crate::library::relink_copies(self, &[(idx, new_idx)]);
+        crate::links::relink_copies(self, &[(idx, new_idx)]);
+        new_idx
     }
 
     pub fn delete_selected_object(&mut self) -> bool {
@@ -1117,9 +1416,7 @@ impl Scene {
         if idx >= self.objects.len() {
             return false;
         }
-        let id = self.objects[idx].id;
-        let remove: std::collections::HashSet<u64> = [id].into_iter().collect();
-        self.detach_before_delete(&remove);
+        crate::links::before_removal(self, &[self.objects[idx].id].into());
         self.objects.remove(idx);
         if self.objects.is_empty() {
             self.selected_object = None;
@@ -1129,223 +1426,24 @@ impl Scene {
         true
     }
 
-    /// World transform matrix for an object (incorporating parent hierarchy and pivot).
-    pub fn world_matrix_of(&self, obj: &SceneObject) -> Mat4 {
-        world_matrix_in(&self.objects, obj)
-    }
-
-    pub fn world_matrix(&self, id: u64) -> Mat4 {
-        self.objects
-            .iter()
-            .find(|o| o.id == id)
-            .map(|o| self.world_matrix_of(o))
-            .unwrap_or(Mat4::IDENTITY)
-    }
-
-    pub fn world_inverse_matrix_of(&self, obj: &SceneObject) -> Mat4 {
-        self.world_matrix_of(obj).inverse()
-    }
-
-    pub fn transform_ray_to_object(&self, obj: &SceneObject, world_ray: &Ray) -> Ray {
-        let inv = self.world_inverse_matrix_of(obj);
-        Ray::new(
-            inv.transform_point3(world_ray.origin),
-            inv.transform_vector3(world_ray.direction),
-        )
-    }
-
-    pub fn is_effectively_visible(&self, obj: &SceneObject) -> bool {
-        is_visible_in(&self.objects, obj)
-    }
-
-    /// Returns true if `candidate_id` is `ancestor_id` or a descendant of `ancestor_id`.
-    pub fn is_descendant(&self, candidate_id: u64, ancestor_id: u64) -> bool {
-        let mut cur = Some(candidate_id);
-        for _ in 0..64 {
-            let Some(id) = cur else { return false };
-            if id == ancestor_id {
-                return true;
-            }
-            cur = self.objects.iter().find(|o| o.id == id).and_then(|o| o.parent_id);
-        }
-        false
-    }
-
-    /// Attach `child_id` to `parent_id` (or `None` to unparent). Rejects cycles.
-    /// When `keep_world_transform` is true, updates the child's local transform so it does not move.
-    pub fn set_parent(
-        &mut self,
-        child_id: u64,
-        parent_id: Option<u64>,
-        keep_world_transform: bool,
-    ) -> Result<(), String> {
-        let Some(cidx) = self.objects.iter().position(|o| o.id == child_id) else {
-            return Err(format!("Object {child_id} not found"));
-        };
-        if let Some(pid) = parent_id {
-            if !self.objects.iter().any(|o| o.id == pid) {
-                return Err(format!("Parent object {pid} not found"));
-            }
-            if self.is_descendant(pid, child_id) {
-                return Err("Cannot parent an object to itself or one of its descendants".into());
-            }
-        }
-        if keep_world_transform {
-            let old_world = self.world_matrix_of(&self.objects[cidx]);
-            let parent_world = parent_id
-                .map(|pid| self.world_matrix(pid))
-                .unwrap_or(Mat4::IDENTITY);
-            let local = parent_world.inverse() * old_world;
-            let pivot = self.objects[cidx].transform.pivot;
-            self.objects[cidx].transform = Transform::from_matrix_with_pivot(local, pivot);
-        }
-        self.objects[cidx].parent_id = parent_id;
-        Ok(())
-    }
-
-    /// Set an object's local-space pivot. When `keep_world_position` is true, shifts `translation`
-    /// so the part stays visually in the same place while rotating/scaling about the new pivot.
-    pub fn set_pivot(
-        &mut self,
-        object_id: u64,
-        new_pivot: Vec3,
-        keep_world_position: bool,
-    ) -> Result<(), String> {
-        if !new_pivot.is_finite() {
-            return Err("pivot must be a finite [x, y, z] triple".into());
-        }
-        let Some(idx) = self.objects.iter().position(|o| o.id == object_id) else {
-            return Err(format!("Object {object_id} not found"));
-        };
-        let obj = &mut self.objects[idx];
-        if keep_world_position {
-            let old_local = obj.transform.matrix();
-            obj.transform = Transform::from_matrix_with_pivot(old_local, new_pivot);
-        } else {
-            obj.transform.pivot = new_pivot;
-        }
-        Ok(())
-    }
-
-    /// Synchronize every linked mesh instance (`instance_of: Some(master_id)`) with its master's
-    /// `Arc`-backed geometry buffers (zero-copy!). Clears dangling links if a master is missing.
-    pub fn sync_instances(&mut self) {
-        let mut updates: Vec<(usize, Option<Mesh>)> = Vec::new();
-        for (i, obj) in self.objects.iter().enumerate() {
-            let Some(mid) = obj.instance_of else { continue };
-            if mid == obj.id {
-                updates.push((i, None));
-                continue;
-            }
-            let Some(master) = self.objects.iter().find(|o| o.id == mid) else {
-                updates.push((i, None));
-                continue;
-            };
-            if obj.mesh.geometry_stamp() != master.mesh.geometry_stamp()
-                || obj.mesh.faces.len() != master.mesh.faces.len()
-                || obj.mesh.positions.len() != master.mesh.positions.len()
-            {
-                updates.push((i, Some(master.mesh.clone())));
-            }
-        }
-        for (i, mesh_opt) in updates {
-            let obj = &mut self.objects[i];
-            match mesh_opt {
-                Some(mut m) => {
-                    if m.faces.len() == obj.mesh.faces.len() {
-                        m.selected_faces = obj.mesh.selected_faces.clone();
-                    } else {
-                        m.selected_faces.clear();
-                    }
-                    m.selected_vertices.clear();
-                    m.selected_edges.clear();
-                    obj.mesh = m;
-                    obj.mesh.bump_version();
-                    obj.voxel_grid = None;
-                }
-                None => {
-                    obj.instance_of = None;
-                }
-            }
-        }
-    }
-
-    /// Cleanly detach hierarchy children and promote linked instances before deleting `remove_ids`.
-    pub fn detach_before_delete(&mut self, remove_ids: &std::collections::HashSet<u64>) {
-        let mut reparents: Vec<(u64, Option<u64>)> = Vec::new();
-        for o in &self.objects {
-            if remove_ids.contains(&o.id) {
-                continue;
-            }
-            if let Some(mut pid) = o.parent_id {
-                if remove_ids.contains(&pid) {
-                    let mut next_parent = None;
-                    for _ in 0..64 {
-                        let Some(p) = self.objects.iter().find(|x| x.id == pid) else {
-                            break;
-                        };
-                        if !remove_ids.contains(&p.id) {
-                            next_parent = Some(p.id);
-                            break;
-                        }
-                        match p.parent_id {
-                            Some(gp) => pid = gp,
-                            None => break,
-                        }
-                    }
-                    reparents.push((o.id, next_parent));
-                }
-            }
-        }
-        for (cid, new_pid) in reparents {
-            let _ = self.set_parent(cid, new_pid, true);
-        }
-
-        let mut promotions: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-        for o in &self.objects {
-            if remove_ids.contains(&o.id) {
-                continue;
-            }
-            if let Some(mid) = o.instance_of {
-                if remove_ids.contains(&mid) {
-                    promotions.entry(mid).or_insert(o.id);
-                }
-            }
-        }
-        for o in &mut self.objects {
-            if remove_ids.contains(&o.id) {
-                continue;
-            }
-            if let Some(mid) = o.instance_of {
-                if let Some(&promoted) = promotions.get(&mid) {
-                    o.instance_of = if o.id == promoted { None } else { Some(promoted) };
-                }
-            }
-        }
-    }
-
     /// Raycast against all visible objects in the scene and return the closest hit in world space.
     pub fn raycast(&self, world_ray: &Ray) -> Option<WorldRayHit> {
         let mut best: Option<WorldRayHit> = None;
 
         for (i, obj) in self.objects.iter().enumerate() {
-            if !self.is_effectively_visible(obj) {
+            if !obj.visible {
                 continue;
             }
-            let model = self.world_matrix_of(obj);
-            let inv = model.inverse();
-            let local_ray = Ray::new(
-                inv.transform_point3(world_ray.origin),
-                inv.transform_vector3(world_ray.direction),
-            );
+            let local_ray = obj.transform.transform_ray_to_local(world_ray);
             if let Some(local_hit) = obj.mesh.ray_intersect_filtered(&local_ray, |p| {
                 self.clip_plane.is_none_or(|plane| {
-                    let world = model.transform_point3(p);
+                    let world = obj.transform.matrix().transform_point3(p);
                     Vec3::from_array([plane[0], plane[1], plane[2]]).dot(world) + plane[3] >= 0.0
                 })
             }) {
+                let model = obj.transform.matrix();
                 let world_pt = model.transform_point3(local_hit.point);
-                let normal_mat = inv.transpose();
+                let normal_mat = model.inverse().transpose();
                 let world_n = normal_mat
                     .transform_vector3(local_hit.normal)
                     .normalize_or_zero();
@@ -1373,23 +1471,19 @@ impl Scene {
     pub fn raycast_active(&self, world_ray: &Ray) -> Option<WorldRayHit> {
         let idx = self.selected_object?;
         let obj = self.objects.get(idx)?;
-        if !self.is_effectively_visible(obj) {
+        if !obj.visible {
             return None;
         }
-        let model = self.world_matrix_of(obj);
-        let inv = model.inverse();
-        let local_ray = Ray::new(
-            inv.transform_point3(world_ray.origin),
-            inv.transform_vector3(world_ray.direction),
-        );
+        let local_ray = obj.transform.transform_ray_to_local(world_ray);
         let local_hit = obj.mesh.ray_intersect_filtered(&local_ray, |p| {
             self.clip_plane.is_none_or(|plane| {
-                let world = model.transform_point3(p);
+                let world = obj.transform.matrix().transform_point3(p);
                 Vec3::from_array([plane[0], plane[1], plane[2]]).dot(world) + plane[3] >= 0.0
             })
         })?;
+        let model = obj.transform.matrix();
         let world_pt = model.transform_point3(local_hit.point);
-        let normal_mat = inv.transpose();
+        let normal_mat = model.inverse().transpose();
         let world_n = normal_mat
             .transform_vector3(local_hit.normal)
             .normalize_or_zero();
@@ -1411,6 +1505,41 @@ impl Scene {
         }
     }
 
+    /// Keeps the place the user clicked (`pending_anchor`) on its part when the part has moved,
+    /// turned or got another shape since `before`, and forgets it when the part is gone.
+    pub fn carry_anchor(&mut self, before: &[SceneObject]) {
+        let Some((id, _, mut local, normal)) = self.pending_anchor else { return };
+        let Some(now) = self.objects.iter().find(|o| o.id == id) else {
+            self.pending_anchor = None;
+            return;
+        };
+        let Some(then) = before.iter().find(|o| o.id == id) else { return };
+        let (from, to) = (then.transform.matrix(), now.transform.matrix());
+        let reshaped = then.mesh.geometry_stamp() != now.mesh.geometry_stamp();
+        if from == to && !reshaped {
+            return;
+        }
+        let mut own = from.transpose().transform_vector3(normal).normalize_or_zero();
+        if reshaped {
+            let (min, max) = then.mesh.bounds();
+            let on_surface = then
+                .mesh
+                .nearest_surface(local, own)
+                .is_some_and(|(point, _)| point.distance(local) <= 0.01 * min.distance(max));
+            match now.mesh.nearest_surface(local, own).filter(|_| on_surface) {
+                Some(place) => (local, own) = place,
+                // It stood for the part as a whole.
+                None => {
+                    let (min, max) = now.mesh.bounds();
+                    local = (min + max) * 0.5;
+                    own = to.transpose().transform_vector3(Vec3::Y);
+                }
+            }
+        }
+        let normal = to.inverse().transpose().transform_vector3(own).normalize_or_zero();
+        self.pending_anchor = Some((id, to.transform_point3(local), local, normal));
+    }
+
     /// Clears face/vertex/edge selections across all objects in the scene.
     pub fn clear_all_selections(&mut self) {
         for obj in &mut self.objects {
@@ -1426,10 +1555,16 @@ impl Scene {
     }
 
     /// Faces of `obj` whose centre lies inside the world box `min`..`max`, in ascending order.
-    fn object_faces_in_box(obj: &SceneObject, model: Mat4, visible: bool, min: Vec3, max: Vec3) -> Vec<usize> {
-        if !visible {
+    fn object_faces_in_box(obj: &SceneObject, min: Vec3, max: Vec3) -> Vec<usize> {
+        if !obj.visible {
             return Vec::new();
         }
+        Self::any_faces_in_box(obj, min, max)
+    }
+
+    /// Like `object_faces_in_box`, for hidden parts too.
+    fn any_faces_in_box(obj: &SceneObject, min: Vec3, max: Vec3) -> Vec<usize> {
+        let model = obj.transform.matrix();
         let (lo, hi) = obj.mesh.bounds();
         let mut wmin = Vec3::splat(f32::MAX);
         let mut wmax = Vec3::splat(f32::MIN);
@@ -1471,9 +1606,7 @@ impl Scene {
         let (min, max) = (volume.min(), volume.max());
         let mut hits = std::collections::HashMap::new();
         for (oi, obj) in self.objects.iter().enumerate() {
-            let model = self.world_matrix_of(obj);
-            let vis = self.is_effectively_visible(obj);
-            let faces = Self::object_faces_in_box(obj, model, vis, min, max);
+            let faces = Self::object_faces_in_box(obj, min, max);
             if !faces.is_empty() {
                 hits.insert(oi, faces.into_iter().collect());
             }
@@ -1495,13 +1628,8 @@ impl Scene {
         let mut faces = 0;
         let mut parts = 0;
         let mut best: Option<(usize, usize)> = None;
-        let mats: Vec<(Mat4, bool)> = self
-            .objects
-            .iter()
-            .map(|o| (self.world_matrix_of(o), self.is_effectively_visible(o)))
-            .collect();
         for (oi, obj) in self.objects.iter_mut().enumerate() {
-            let inside = Self::object_faces_in_box(obj, mats[oi].0, mats[oi].1, min, max);
+            let inside = Self::object_faces_in_box(obj, min, max);
             let current = &obj.mesh.selected_faces;
             // A part that is already selected whole and still wholly inside needs no lookups.
             let whole = inside.len() == obj.mesh.faces.len();
@@ -1527,32 +1655,78 @@ impl Scene {
         (faces, parts)
     }
 
-    /// Targets of a comment as they stand now: refreshed indices where the stored faces can
-    /// still be found, otherwise (for comments with a box) whatever lies inside the box.
+    /// Targets of a comment as they stand now. The places the user picked keep their names and are
+    /// followed through edits. A 3D box also takes in what was built inside it since.
     pub fn resolved_targets(&self, comment: &SpatialComment) -> Vec<CommentTargetSection> {
-        let refreshed: Option<Vec<_>> = comment
-            .targets
-            .iter()
-            .map(|t| self.refreshed_target(t))
-            .collect();
-        match (refreshed, &comment.volume) {
-            (Some(list), _) => list,
-            (None, Some(volume)) => {
-                let mut out = Vec::new();
-                let mut hits: Vec<_> = self.faces_in_volume(volume).into_iter().collect();
-                hits.sort_by_key(|(oi, _)| *oi);
-                for (oi, faces) in hits {
-                    let obj = &self.objects[oi];
-                    let mut probe = obj.mesh.clone();
-                    probe.selected_faces = faces;
-                    for group in probe.selected_components() {
-                        out.push(self.section_for_faces(obj, group, String::new()));
-                    }
-                }
-                out
-            }
-            (None, None) => comment.targets.to_vec(),
+        let picked = || comment.targets.iter().map(|t| self.refreshed_target(t)).collect::<Option<Vec<_>>>();
+        let Some(volume) = &comment.volume else {
+            return picked().unwrap_or_else(|| comment.targets.to_vec());
+        };
+        if volume.left_out.is_none()
+            && !comment.targets.is_empty()
+            && let Some(places) = picked()
+        {
+            // An older comment does not say which parts were taken out of its box.
+            return places;
         }
+        let left_out = volume.left_out.as_deref().unwrap_or_default();
+        let (min, max) = (volume.min(), volume.max());
+        let mut out = Vec::new();
+        for obj in self.objects.iter().filter(|o| !left_out.contains(&o.id)) {
+            let places: Vec<_> = comment.targets.iter().filter(|t| t.object_id == obj.id).collect();
+            if places.is_empty() {
+                let inside = Self::object_faces_in_box(obj, min, max);
+                out.extend(self.sections_of(obj, inside));
+                continue;
+            }
+            let inside = Self::any_faces_in_box(obj, min, max);
+            let was_inside = |t: &CommentTargetSection| {
+                t.world_anchor.cmpge(min).all() && t.world_anchor.cmple(max).all()
+            };
+            if inside.is_empty() && places.iter().all(|t| was_inside(t)) {
+                continue; // Moved out of the box.
+            }
+            if let Some(found) = places.iter().map(|t| self.refreshed_target(t)).collect::<Option<Vec<_>>>() {
+                out.extend(found);
+                continue;
+            }
+            // Rebuilt: what is in the box now, each name on the piece nearest to where it was.
+            let mut sections = self.sections_of(obj, inside);
+            for place in places.iter().filter(|t| !t.label.is_empty()) {
+                let far = |s: &CommentTargetSection| s.local_anchor.distance_squared(place.local_anchor);
+                if let Some(nearest) = sections
+                    .iter_mut()
+                    .filter(|s| s.label.is_empty())
+                    .min_by(|a, b| far(a).total_cmp(&far(b)))
+                {
+                    nearest.label = place.label.clone();
+                }
+            }
+            out.extend(sections);
+        }
+        out
+    }
+
+    /// `faces` of `obj` as one section per connected piece.
+    fn sections_of(&self, obj: &SceneObject, faces: Vec<usize>) -> Vec<CommentTargetSection> {
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut probe = obj.mesh.clone();
+        probe.selected_faces = faces.into_iter().collect();
+        let pieces = probe.selected_components();
+        pieces.into_iter().map(|piece| self.section_for_faces(obj, piece, String::new())).collect()
+    }
+
+    /// The box as a comment keeps it: with the parts inside it that the user did not pick.
+    fn comment_volume(&self) -> Option<SelectionVolume> {
+        let mut volume = self.selection_volume.clone()?;
+        let (min, max) = (volume.min(), volume.max());
+        let unpicked = |o: &&SceneObject| {
+            o.mesh.selected_faces.is_empty() && !Self::any_faces_in_box(o, min, max).is_empty()
+        };
+        volume.left_out = Some(self.objects.iter().filter(unpicked).map(|o| o.id).collect());
+        Some(volume)
     }
 
     fn section_for_faces(
@@ -1561,7 +1735,7 @@ impl Scene {
         selected_faces: Vec<usize>,
         label: String,
     ) -> CommentTargetSection {
-        let model = self.world_matrix_of(obj);
+        let model = obj.transform.matrix();
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
         let mut center = Vec3::ZERO;
@@ -1618,7 +1792,7 @@ impl Scene {
             if obj.mesh.selected_faces.is_empty() {
                 continue;
             }
-            let model = self.world_matrix_of(obj);
+            let model = obj.transform.matrix();
             let normal_mat = model.inverse().transpose();
             // Hashes the whole mesh, so once per part rather than once per region.
             let topology_hash = Some(obj.mesh.topology_hash());
@@ -1663,7 +1837,7 @@ impl Scene {
 
         if sections.is_empty() {
             if let Some(obj) = self.active_object() {
-                let model = self.world_matrix_of(obj);
+                let model = obj.transform.matrix();
                 let normal_mat = model.inverse().transpose();
                 let (min_p, max_p) = obj.mesh.bounds();
                 let (local_anchor, local_normal, b_min, b_max) =
@@ -1671,8 +1845,8 @@ impl Scene {
                         if anchor_obj_id == obj.id {
                             (
                                 lp,
-                                model
-                                    .inverse()
+                                obj.transform
+                                    .inverse_matrix()
                                     .transform_vector3(wn)
                                     .normalize_or_zero(),
                                 (lp - Vec3::splat(selection_radius)).max(min_p),
@@ -1723,7 +1897,7 @@ impl Scene {
         selection_radius: f32,
     ) -> Option<SpatialComment> {
         let has_faces = self.objects.iter().any(|o| !o.mesh.selected_faces.is_empty());
-        if let (false, Some(volume)) = (has_faces, self.selection_volume.clone()) {
+        if let (false, Some(volume)) = (has_faces, self.comment_volume()) {
             // The box covers no geometry: a comment about that space itself.
             let cid = self.next_comment_id.max(1);
             self.next_comment_id = cid + 1;
@@ -1751,7 +1925,9 @@ impl Scene {
                 resolved: false,
                 agent_reply: None,
                 draft: false,
+                at: now_seconds(),
                 attachments: Vec::new(),
+                library: None,
             };
             self.comments.push(item.clone());
             self.active_comment_id = Some(cid);
@@ -1759,36 +1935,8 @@ impl Scene {
         }
         let targets = self.collect_current_target_sections(selection_radius);
         let first = targets.first()?.clone();
-
-        let (obj_id, obj_name, world_anchor, surface_normal) = if targets.len() == 1 {
-            (
-                first.object_id,
-                first.object_name.clone(),
-                first.world_anchor,
-                first.surface_normal,
-            )
-        } else {
-            let names: Vec<&str> = targets.iter().map(|t| t.object_name.as_str()).collect();
-            let combined_name = format!("{} Parts ({})", targets.len(), names.join(", "));
-            let avg_world = targets
-                .iter()
-                .fold(Vec3::ZERO, |acc, t| acc + t.world_anchor)
-                / (targets.len() as f32);
-            let avg_norm = targets
-                .iter()
-                .fold(Vec3::ZERO, |acc, t| acc + t.surface_normal)
-                .normalize_or_zero();
-            (
-                first.object_id,
-                combined_name,
-                avg_world,
-                if avg_norm.length_squared() > 1e-4 {
-                    avg_norm
-                } else {
-                    Vec3::Y
-                },
-            )
-        };
+        let (obj_name, world_anchor, surface_normal) = Self::summarize_targets(&targets);
+        let obj_id = first.object_id;
 
         let cid = self.next_comment_id.max(1);
         self.next_comment_id = cid + 1;
@@ -1808,12 +1956,14 @@ impl Scene {
             local_bounds_min: first.local_bounds_min,
             local_bounds_max: first.local_bounds_max,
             targets: targets.into(),
-            volume: self.selection_volume.clone(),
+            volume: self.comment_volume(),
             comment: comment_text.into(),
             resolved: false,
             agent_reply: None,
             draft: false,
+            at: now_seconds(),
             attachments: Vec::new(),
+            library: None,
         };
 
         self.comments.push(item.clone());
@@ -1826,28 +1976,7 @@ impl Scene {
         let cid = self.next_comment_id.max(1);
         self.next_comment_id = cid + 1;
 
-        let item = SpatialComment {
-            status: CommentStatus::Open,
-            replies: Vec::new(),
-            id: cid,
-            is_general: true,
-            object_id: 0,
-            object_name: "General Scene".to_string(),
-            world_anchor: Vec3::ZERO,
-            local_anchor: Vec3::ZERO,
-            surface_normal: Vec3::Y,
-            selection_radius: 0.0,
-            selected_faces: Vec::new(),
-            local_bounds_min: Vec3::ZERO,
-            local_bounds_max: Vec3::ZERO,
-            targets: Shared::default(),
-            volume: None,
-            comment: comment_text.into(),
-            resolved: false,
-            agent_reply: None,
-            draft: false,
-            attachments: Vec::new(),
-        };
+        let item = SpatialComment::general(cid, comment_text);
 
         self.comments.push(item.clone());
         self.active_comment_id = Some(cid);
@@ -1858,15 +1987,21 @@ impl Scene {
     pub fn focus_comment(&mut self, comment_id: u64) -> Option<Vec3> {
         let comment = self.comments.iter().find(|c| c.id == comment_id)?.clone();
         if comment.is_general {
+            self.clear_all_selections();
+            self.selection_volume = None;
+            self.selected_object = None;
             self.active_comment_id = Some(comment_id);
             return Some(Vec3::ZERO);
         }
         if let Some(volume) = &comment.volume {
-            // The box is the source of truth: reselect whatever is inside it now.
-            self.selection_volume = Some(volume.clone());
-            if comment.targets.is_empty() || self.restore_targets(&comment.targets).is_err() {
-                self.apply_volume_selection();
+            let places = self.resolved_targets(&comment);
+            if places.is_empty() {
+                self.clear_all_selections();
+                self.selected_object = None;
+            } else {
+                self.restore_targets(&places).ok()?;
             }
+            self.selection_volume = Some(volume.clone());
             self.active_comment_id = Some(comment_id);
             return Some(volume.center);
         }
@@ -1883,5 +2018,48 @@ impl Scene {
             ));
         }
         Some(anchor)
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use crate::mesh::Mesh;
+
+    #[test]
+    fn validate_repairs_empty_colors_and_rejects_corrupt_colors() {
+        // Missing/empty vertex colors are repaired on both live objects and revision snapshots.
+        let mut s = Scene::empty();
+        s.add_mesh_object("Box", Mesh::cube(1.0), [0.8; 3]);
+        let rid = s.begin_revision("Edit".into(), std::iter::empty()).unwrap();
+        s.finish_revision(rid, "Done".into(), Vec::new()).unwrap();
+        s.objects[0].mesh.colors = Vec::new().into();
+        if let Some(b) = s.revisions[0].before.first_mut() {
+            b.mesh.colors = Vec::new().into();
+        }
+        s.validate().unwrap();
+        assert_eq!(s.objects[0].mesh.colors.len(), s.objects[0].mesh.positions.len());
+        if let Some(b) = s.revisions[0].before.first() {
+            assert_eq!(b.mesh.colors.len(), b.mesh.positions.len());
+        }
+        // Operations that index mesh.colors must succeed after validate().
+        crate::modeling_ops::paint_faces(
+            &mut s.objects[0].mesh,
+            &std::collections::HashSet::from([0]),
+            [1.0, 0.0, 0.0],
+            1.0,
+        );
+
+        // Truncated (non-empty, wrong length) colors are rejected.
+        let mut truncated = Scene::empty();
+        truncated.add_mesh_object("Broken", Mesh::cube(1.0), [0.8; 3]);
+        truncated.objects[0].mesh.colors = vec![[1.0; 3]; 2].into();
+        assert!(truncated.validate().is_err());
+
+        // Non-finite colors are rejected.
+        let mut nan_col = Scene::empty();
+        nan_col.add_mesh_object("NaN", Mesh::cube(1.0), [0.8; 3]);
+        nan_col.objects[0].mesh.colors[0] = [f32::NAN, 0.0, 0.0];
+        assert!(nan_col.validate().is_err());
     }
 }

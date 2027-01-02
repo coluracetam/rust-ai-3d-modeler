@@ -109,7 +109,10 @@ impl GizmoState {
             let dir = axis.unit_vector();
             match self.mode {
                 GizmoMode::Translate | GizmoMode::Scale => {
-                    let t = ray.closest_t_on_axis(origin, dir).clamp(0.0, scale);
+                    let Some(t) = ray.try_closest_t_on_axis(origin, dir) else {
+                        continue;
+                    };
+                    let t = t.clamp(0.0, scale);
                     let pt_axis = origin + dir * t;
                     let t_ray = (pt_axis - ray.origin).dot(ray.direction);
                     if t_ray > 0.0 {
@@ -149,7 +152,7 @@ impl GizmoState {
         self.drag_start_origin = origin;
         self.drag_last_screen = screen_pos;
         if axis != GizmoAxis::None && axis != GizmoAxis::All {
-            self.drag_last_param = ray.closest_t_on_axis(origin, axis.unit_vector());
+            self.drag_last_param = ray.try_closest_t_on_axis(origin, axis.unit_vector()).unwrap_or(0.0);
         } else {
             self.drag_last_param = 0.0;
         }
@@ -184,19 +187,20 @@ impl GizmoState {
                         camera.right() * (screen_delta.x * factor) - camera.up() * (screen_delta.y * factor);
                 } else {
                     let dir = self.active_axis.unit_vector();
-                    let new_t = ray.closest_t_on_axis(self.drag_start_origin, dir);
-                    let mut dt = new_t - self.drag_last_param;
-                    if self.snap_enabled && self.snap_translate > 0.001 {
-                        if dt.abs() >= self.snap_translate {
-                            dt = (dt / self.snap_translate).round() * self.snap_translate;
-                            self.drag_last_param += dt;
+                    if let Some(new_t) = ray.try_closest_t_on_axis(self.drag_start_origin, dir) {
+                        let mut dt = new_t - self.drag_last_param;
+                        if self.snap_enabled && self.snap_translate > 0.001 {
+                            if dt.abs() >= self.snap_translate {
+                                dt = (dt / self.snap_translate).round() * self.snap_translate;
+                                self.drag_last_param += dt;
+                            } else {
+                                dt = 0.0;
+                            }
                         } else {
-                            dt = 0.0;
+                            self.drag_last_param = new_t;
                         }
-                    } else {
-                        self.drag_last_param = new_t;
+                        out.translation = dir * dt;
                     }
-                    out.translation = dir * dt;
                 }
             }
             GizmoMode::Scale => {
