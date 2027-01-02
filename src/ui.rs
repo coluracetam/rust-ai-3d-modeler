@@ -221,6 +221,15 @@ pub fn after_action(
             state.toast = toast(&format!("Added “{name}” to the scene"));
             state.scene_tab = 0;
         }
+        "library_sync_copies" => {
+            let updated = response.data["copies_updated"].as_u64().unwrap_or(0);
+            state.toast = Some(Toast {
+                text: response.message.clone(),
+                shown: std::time::Instant::now(),
+                undo_id: if updated > 0 { undo_id } else { None },
+                deleted: None,
+            });
+        }
         "delete_object" => state.toast = toast(&response.message),
         "delete_comment" => {
             state.toast = toast(&response.message).map(|t| Toast { deleted: state.feedback.deleted.take(), ..t });
@@ -3904,6 +3913,25 @@ fn library_update_button(ui: &mut egui::Ui, scene: &mut Scene, state: &mut UiSta
             });
             ui.label(small_muted("Copies already in your projects stay as they are."));
         });
+    }
+    if let (false, Some(info)) = (several, info) {
+        let reload_text = if ui.available_width() < 520.0 {
+            icon::DOWNLOAD_SIMPLE.to_string()
+        } else {
+            icon_text(icon::DOWNLOAD_SIMPLE, "Reload from library")
+        };
+        if tool_button(
+            ui,
+            &reload_text,
+            !comparing,
+            &format!(
+                "Replace this copy with the current version of “{}” from the library, keeping its position, rotation and scale",
+                info.name
+            ),
+            "Return to the live scene first",
+        ) {
+            action(state, "library_sync_copies", serde_json::json!({}));
+        }
     }
 
     let result = if info.is_some() {

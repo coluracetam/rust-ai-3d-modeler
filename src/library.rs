@@ -60,9 +60,9 @@ pub const DISK_WRITES: &[&str] = &[
     "library_edit_collection",
     "library_delete_collection",
 ];
-pub const GEOMETRY: &[&str] = &["library_insert_asset"];
+pub const GEOMETRY: &[&str] = &["library_insert_asset", "library_sync_copies"];
 /// Tools worth running off the GUI thread (file parsing, thumbnail rendering).
-pub const HEAVY: &[&str] = &["library_save_asset", "library_insert_asset", "library_export"];
+pub const HEAVY: &[&str] = &["library_save_asset", "library_insert_asset", "library_sync_copies", "library_export"];
 
 #[derive(Serialize, Deserialize)]
 pub struct Asset {
@@ -1286,10 +1286,11 @@ pub fn insert_asset(scene: &mut Scene, asset: &Asset, position: Vec3, yaw_deg: f
     let parts = add_parts(scene, &asset.name, objects);
     if !asset.id.is_empty() {
         link_parts(scene, &asset.id, &parts);
-        // The turn is this copy's, not the asset's.
+        // The turn and scale are this copy's, not the asset's.
         for (&i, object) in parts.iter().zip(&asset.objects) {
             if let Some(link) = &mut scene.objects[i].library {
                 link.rotation_deg = object.transform.rotation_deg;
+                link.source_scale = Some(object.transform.scale);
             }
         }
     }
@@ -1310,7 +1311,8 @@ pub fn link_parts(scene: &mut Scene, asset: &str, parts: &[usize]) {
         for &i in parts {
             let part = &mut scene.objects[i];
             let rotation_deg = part.transform.rotation_deg;
-            part.library = Some(AssetLink { asset: asset.to_string(), copy, whole_group, rotation_deg });
+            let source_scale = Some(part.transform.scale);
+            part.library = Some(AssetLink { asset: asset.to_string(), copy, whole_group, rotation_deg, source_scale });
         }
     };
     tie(scene, parts.len() > 1);
@@ -1535,6 +1537,7 @@ pub fn adopt(root: &Path, scene: &mut Scene, parts: &[usize], info: &AssetInfo) 
             && let Some(link) = &mut part.library
         {
             link.rotation_deg = original.transform.rotation_deg;
+            link.source_scale = Some(original.transform.scale);
         }
     }
     Ok(())
@@ -1720,6 +1723,277 @@ pub fn update_asset(root: &Path, scene: &Scene, update: Update) -> Result<AssetI
             overwrite: true,
         },
     )
+}
+
+/// What reloading linked copies from the library did.
+#[derive(Clone, Debug, Default)]
+pub struct SyncReport {
+    pub copies_checked: usize,
+    pub copies_updated: usize,
+    pub copies_unchanged: usize,
+    pub assets_missing: Vec<String>,
+    pub updated_objects: Vec<(u64, String)>,
+}
+
+/// Median uniform scale ratio of a copy relative to the scales stored when it was linked.
+fn scale_of(scene: &Scene, link: &AssetLink) -> f32 {
+    let mut factors: Vec<f32> = scene
+        .objects
+        .iter()
+        .filter_map(|o| {
+            let l = o.library.as_ref().filter(|l| l.same_copy(link))?;
+            let orig = l.source_scale?;
+            let ratio = if orig.x.abs() > 1e-6 && orig.y.abs() > 1e-6 && orig.z.abs() > 1e-6 {
+                (o.transform.scale.x.abs() / orig.x.abs()
+                    + o.transform.scale.y.abs() / orig.y.abs()
+                    + o.transform.scale.z.abs() / orig.z.abs())
+                    / 3.0
+            } else if orig.length() > 1e-6 {
+                o.transform.scale.length() / orig.length()
+            } else {
+                return None;
+            };
+            (ratio.is_finite() && ratio > 1e-4).then_some(ratio)
+        })
+        .collect();
+    if factors.is_empty() {
+        return 1.0;
+    }
+    factors.sort_by(f32::total_cmp);
+    factors[factors.len() / 2]
+}
+
+/// Returns `(prefix, was_single_ungrouped)` for naming reloaded parts of a copy.
+fn copy_group_prefix(scene: &Scene, parts: &[usize], asset_name: &str) -> (String, bool) {
+    let mut shared: Option<Vec<&str>> = None;
+    for &i in parts {
+        let mut path: Vec<&str> = scene.objects[i].name.split('/').collect();
+        path.pop();
+        match &mut shared {
+            None => shared = Some(path),
+            Some(prefix) => {
+                let keep = prefix.iter().zip(&path).take_while(|(a, b)| same_name(a, b)).count();
+                prefix.truncate(keep);
+            }
+        }
+    }
+    if let Some(prefix) = shared.filter(|p| !p.is_empty()) {
+        return (prefix.join("/"), false);
+    }
+    if parts.len() == 1 && !scene.objects[parts[0]].name.contains('/') {
+        return (scene.objects[parts[0]].name.clone(), true);
+    }
+    (unique_group(scene, asset_name), false)
+}
+
+fn parts_match_synced(old_parts: &[&SceneObject], new_parts: &[SceneObject]) -> bool {
+    if old_parts.len() != new_parts.len() {
+        return false;
+    }
+    let close_vec = |a: Vec3, b: Vec3| (a - b).length() <= 1e-4;
+    let close_rgb = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() <= 1e-4);
+    old_parts.iter().zip(new_parts).all(|(a, b)| {
+        a.name == b.name
+            && close_vec(a.transform.translation, b.transform.translation)
+            && close_vec(a.transform.scale, b.transform.scale)
+            && a.transform.rotation_quat().dot(b.transform.rotation_quat()).abs() >= 1.0 - 1e-5
+            && close_rgb(a.color, b.color)
+            && (a.roughness - b.roughness).abs() <= 1e-4
+            && (a.metallic - b.metallic).abs() <= 1e-4
+            && a.flat_shading == b.flat_shading
+            && (a.sharp_angle - b.sharp_angle).abs() <= 1e-4
+            && a.pattern == b.pattern
+            && close_rgb(a.secondary_color, b.secondary_color)
+            && (a.texture_scale - b.texture_scale).abs() <= 1e-4
+            && close_rgb(a.emission_color, b.emission_color)
+            && (a.emission_strength - b.emission_strength).abs() <= 1e-4
+            && a.textures.len() == b.textures.len()
+            && a.textures.iter().zip(&b.textures).all(|(la, lb)| {
+                la.name == lb.name
+                    && la.image == lb.image
+                    && close_vec(la.origin, lb.origin)
+                    && close_vec(la.u_axis, lb.u_axis)
+                    && close_vec(la.v_axis, lb.v_axis)
+                    && (la.depth - lb.depth).abs() <= 1e-4
+                    && (la.opacity - lb.opacity).abs() <= 1e-4
+            })
+            && a.mesh.faces == b.mesh.faces
+            && a.mesh.positions == b.mesh.positions
+            && a.mesh.colors == b.mesh.colors
+    })
+}
+
+/// Reloads linked copies in `scene` from their latest version in the library, keeping each copy's
+/// base position, yaw rotation, uniform scale, group name and matching part IDs.
+pub fn sync_copies(
+    root: &Path,
+    scene: &mut Scene,
+    filter_asset: Option<&str>,
+    only_selected: bool,
+) -> Result<SyncReport, String> {
+    let sections = list(root);
+    let target_asset_id: Option<String> = match filter_asset {
+        Some(raw) => {
+            let info = find_by_id(&sections, raw)
+                .cloned()
+                .ok_or(())
+                .or_else(|()| find_asset(root, raw))?;
+            if info.id.is_empty() {
+                return Err(format!("Asset '{}' has no library id to match linked copies", info.reference()));
+            }
+            Some(info.id)
+        }
+        None => None,
+    };
+
+    let selected: HashSet<usize> = if only_selected {
+        selected_parts(scene).into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+    let model = scene.library_asset.as_deref();
+    let chosen: Vec<AssetLink> = copies(scene)
+        .into_iter()
+        .filter(|(link, _)| Some(link.asset.as_str()) != model)
+        .filter(|(link, _)| target_asset_id.as_deref().is_none_or(|id| link.asset == id))
+        .filter(|(link, _)| {
+            !only_selected || copy_parts(scene, link).iter().any(|i| selected.contains(i))
+        })
+        .map(|(link, _)| link.clone())
+        .collect();
+
+    if chosen.is_empty() {
+        return Err(match (filter_asset, only_selected) {
+            (Some(raw), _) => format!("The scene has no linked copies of '{raw}'"),
+            (None, true) => "Select a linked copy of a library asset, or pass all: true".into(),
+            (None, false) => "The scene has no linked copies of library assets".into(),
+        });
+    }
+
+    let mut report = SyncReport::default();
+    let mut prev_selected_id = scene
+        .selected_object
+        .and_then(|i| scene.objects.get(i))
+        .map(|o| o.id);
+
+    for link in chosen {
+        report.copies_checked += 1;
+        let Some(info) = find_by_id(&sections, &link.asset) else {
+            report.assets_missing.push(link.asset.clone());
+            continue;
+        };
+        let asset = load_asset(info)?;
+        let old_indices = copy_parts(scene, &link);
+        if old_indices.is_empty() {
+            continue;
+        }
+        let old_owned: Vec<SceneObject> = old_indices.iter().map(|&i| scene.objects[i].clone()).collect();
+        let Some((min, max)) = bounds_of(&old_owned) else {
+            continue;
+        };
+        let position = Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5);
+        let turn = turn_of(scene, &link);
+        let scale = scale_of(scene, &link);
+        let (prefix, single_ungrouped) = copy_group_prefix(scene, &old_indices, &asset.name);
+
+        let old_id_set: HashSet<u64> = old_owned.iter().map(|o| o.id).collect();
+        let mut used_names: HashSet<String> = scene
+            .objects
+            .iter()
+            .filter(|o| !old_id_set.contains(&o.id))
+            .map(|o| o.name.to_lowercase())
+            .collect();
+
+        // Map unique leaf names of the existing copy to their object IDs so matching parts stay linked.
+        let mut leaf_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut leaf_ids: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let leaf_of = |name: &str| name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        for obj in &old_owned {
+            let leaf = leaf_of(&obj.name);
+            *leaf_counts.entry(leaf.clone()).or_insert(0) += 1;
+            leaf_ids.insert(leaf, obj.id);
+        }
+        let single_replace = old_owned.len() == 1 && asset.objects.len() == 1;
+        let mut reused_ids: HashSet<u64> = HashSet::new();
+
+        let asset_prefix = format!("{}/", asset.name.to_lowercase());
+        let mut new_objects = Vec::with_capacity(asset.objects.len());
+        for orig in &asset.objects {
+            let mut obj = orig.clone();
+            turn_part(&mut obj, turn);
+            obj.transform.translation = position + obj.transform.translation * scale;
+            obj.transform.scale *= scale;
+            obj.mesh.selected_faces.clear();
+            obj.mesh.selected_vertices.clear();
+            obj.mesh.selected_edges.clear();
+            obj.mesh.bump_version();
+
+            let base_name = if asset.objects.len() == 1 && single_ungrouped {
+                prefix.clone()
+            } else {
+                let part_name = if orig.name.to_lowercase().starts_with(&asset_prefix) {
+                    &orig.name[asset_prefix.len()..]
+                } else {
+                    orig.name.as_str()
+                };
+                format!("{prefix}/{part_name}")
+            };
+            let mut unique_name = base_name.clone();
+            let mut suffix = 2;
+            while !used_names.insert(unique_name.to_lowercase()) {
+                unique_name = format!("{base_name} {suffix}");
+                suffix += 1;
+            }
+            obj.name = unique_name;
+
+            let matched_id = if single_replace {
+                Some(old_owned[0].id)
+            } else {
+                let leaf = leaf_of(&orig.name);
+                (leaf_counts.get(&leaf) == Some(&1))
+                    .then(|| leaf_ids.get(&leaf).copied())
+                    .flatten()
+            };
+            obj.id = match matched_id {
+                Some(id) if reused_ids.insert(id) => id,
+                _ => scene.alloc_id(),
+            };
+            obj.library = Some(AssetLink {
+                asset: info.id.clone(),
+                copy: link.copy,
+                whole_group: asset.objects.len() > 1,
+                rotation_deg: orig.transform.rotation_deg,
+                source_scale: Some(orig.transform.scale),
+            });
+            new_objects.push(obj);
+        }
+
+        let old_refs: Vec<&SceneObject> = old_owned.iter().collect();
+        if parts_match_synced(&old_refs, &new_objects) {
+            report.copies_unchanged += 1;
+            continue;
+        }
+
+        let insert_at = *old_indices.iter().min().unwrap();
+        let selected_was_replaced = prev_selected_id.is_some_and(|id| old_id_set.contains(&id));
+        scene.objects.retain(|o| !old_id_set.contains(&o.id));
+        let insert_at = insert_at.min(scene.objects.len());
+        for obj in &new_objects {
+            report.updated_objects.push((obj.id, obj.name.clone()));
+        }
+        scene.objects.splice(insert_at..insert_at, new_objects);
+        report.copies_updated += 1;
+
+        if selected_was_replaced {
+            scene.selected_object = Some(insert_at);
+            prev_selected_id = scene.objects.get(insert_at).map(|o| o.id);
+        } else {
+            scene.selected_object = prev_selected_id
+                .and_then(|id| scene.objects.iter().position(|o| o.id == id));
+        }
+    }
+
+    Ok(report)
 }
 
 /// Parts named by `all` (the whole model), `object_ids`, `names` or `group` (a `Group/Part`
@@ -1956,6 +2230,48 @@ pub fn dispatch(
                     "objects": objects,
                     "world_bounds_min": bounds.0.to_array(),
                     "world_bounds_max": bounds.1.to_array(),
+                }),
+            ))
+        }
+        "library_sync_copies" => {
+            let all = args["all"].as_bool().unwrap_or(false);
+            let asset = optional_nonempty("asset")?;
+            if all && asset.is_some() {
+                return Err("Specify either 'asset' or 'all: true', not both".into());
+            }
+            let only_selected = !all && asset.is_none();
+            let before = scene.clone();
+            let report = sync_copies(&root, scene, asset, only_selected)?;
+            if report.copies_updated > 0 {
+                history.record("Reload library copies", &before);
+            }
+            let noun = |n: usize| if n == 1 { "copy" } else { "copies" };
+            let message = if report.copies_updated > 0 {
+                format!(
+                    "Reloaded {} {} from the library",
+                    report.copies_updated,
+                    noun(report.copies_updated)
+                )
+            } else {
+                format!(
+                    "All {} linked {} are already up to date",
+                    report.copies_checked,
+                    noun(report.copies_checked)
+                )
+            };
+            let objects: Vec<Value> = report
+                .updated_objects
+                .iter()
+                .map(|(id, name)| json!({ "object_id": id, "name": name }))
+                .collect();
+            Ok(IpcResponse::success(
+                message,
+                json!({
+                    "copies_checked": report.copies_checked,
+                    "copies_updated": report.copies_updated,
+                    "copies_unchanged": report.copies_unchanged,
+                    "assets_missing": report.assets_missing,
+                    "objects": objects,
                 }),
             ))
         }
@@ -3264,5 +3580,181 @@ mod tests {
 
         let _ = fs::remove_dir_all(&fresh);
         let _ = fs::remove_dir_all(&existing);
+    }
+
+    #[test]
+    fn sync_copies_reloads_updated_asset_preserving_placement_and_ids() {
+        let root = temp_root("sync_preserve");
+        let original = chair_scene();
+        let saved = save_asset(&root, &original, &[0, 1], options("Furniture", "Seating", "Chair")).unwrap();
+        let asset_v1 = load_asset(&saved).unwrap();
+
+        let mut scene = Scene::empty();
+        let copy1 = insert_asset(&mut scene, &asset_v1, Vec3::new(1.0, 0.0, 2.0), 90.0, 1.0);
+        let copy2 = insert_asset(&mut scene, &asset_v1, Vec3::new(-3.0, 0.5, 1.0), 180.0, 1.5);
+        let copy1_seat_id = scene.objects[copy1[0]].id;
+        let copy1_back_id = scene.objects[copy1[1]].id;
+        let copy2_seat_id = scene.objects[copy2[0]].id;
+        let copy2_back_id = scene.objects[copy2[1]].id;
+
+        let base_of = |s: &Scene, idxs: &[usize]| {
+            let parts: Vec<SceneObject> = idxs.iter().map(|&i| s.objects[i].clone()).collect();
+            let (min, max) = bounds_of(&parts).unwrap();
+            Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5)
+        };
+        let copy1_base = base_of(&scene, &copy1);
+        let copy2_base = base_of(&scene, &copy2);
+        let copy1_link = scene.objects[copy1[0]].library.clone().unwrap();
+        let copy2_link = scene.objects[copy2[0]].library.clone().unwrap();
+        let copy1_turn = turn_of(&scene, &copy1_link);
+        let copy2_turn = turn_of(&scene, &copy2_link);
+
+        // Update the library asset: recolor parts and add an Armrest.
+        let mut updated_scene = chair_scene();
+        updated_scene.objects[0].color = [0.2, 0.6, 0.9];
+        updated_scene.objects[1].color = [0.2, 0.6, 0.9];
+        let arm = updated_scene.add_mesh_object("Armrest", crate::mesh::Mesh::cube(0.1), [0.9, 0.8, 0.2]);
+        updated_scene.objects[arm].transform.translation = Vec3::new(0.25, 0.55, 0.0);
+        let mut opts = options("Furniture", "Seating", "Chair");
+        opts.overwrite = true;
+        save_asset(&root, &updated_scene, &[0, 1, arm], opts).unwrap();
+
+        let report = sync_copies(&root, &mut scene, None, false).unwrap();
+        assert_eq!(report.copies_checked, 2);
+        assert_eq!(report.copies_updated, 2);
+        assert_eq!(report.copies_unchanged, 0);
+        assert!(report.assets_missing.is_empty());
+        assert_eq!(scene.objects.len(), 6);
+
+        let group_indices = |s: &Scene, prefix: &str| -> Vec<usize> {
+            s.objects
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.name.starts_with(prefix))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let g1 = group_indices(&scene, "Chair/");
+        let g2 = group_indices(&scene, "Chair 2/");
+        assert_eq!(g1.len(), 3);
+        assert_eq!(g2.len(), 3);
+
+        // Matching part IDs are preserved across sync.
+        let ids1: HashSet<u64> = g1.iter().map(|&i| scene.objects[i].id).collect();
+        let ids2: HashSet<u64> = g2.iter().map(|&i| scene.objects[i].id).collect();
+        assert!(ids1.contains(&copy1_seat_id) && ids1.contains(&copy1_back_id));
+        assert!(ids2.contains(&copy2_seat_id) && ids2.contains(&copy2_back_id));
+
+        // Base positions, yaw rotations, scales and updated colours are preserved.
+        assert!((base_of(&scene, &g1) - copy1_base).length() < 1e-3);
+        assert!((base_of(&scene, &g2) - copy2_base).length() < 1e-3);
+        let g1_link = scene.objects[g1[0]].library.clone().unwrap();
+        let g2_link = scene.objects[g2[0]].library.clone().unwrap();
+        assert!(turn_of(&scene, &g1_link).dot(copy1_turn).abs() > 1.0 - 1e-4);
+        assert!(turn_of(&scene, &g2_link).dot(copy2_turn).abs() > 1.0 - 1e-4);
+        assert!((scale_of(&scene, &g1_link) - 1.0).abs() < 1e-3);
+        assert!((scale_of(&scene, &g2_link) - 1.5).abs() < 1e-3);
+        assert!(g1.iter().any(|&i| scene.objects[i].name == "Chair/Armrest"));
+        assert!(g2.iter().any(|&i| scene.objects[i].name == "Chair 2/Armrest"));
+        assert_eq!(scene.objects[g1[0]].color, [0.2, 0.6, 0.9]);
+        assert_eq!(scene.objects[g2[0]].color, [0.2, 0.6, 0.9]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_copies_is_idempotent_and_filters_by_selection_and_asset() {
+        let root = temp_root("sync_filter");
+        let original = chair_scene();
+        let saved = save_asset(&root, &original, &[0, 1], options("Furniture", "Seating", "Chair")).unwrap();
+        let asset_v1 = load_asset(&saved).unwrap();
+
+        let mut scene = Scene::empty();
+        // Empty scene returns an error.
+        assert!(sync_copies(&root, &mut scene, None, false).is_err());
+
+        let copy1 = insert_asset(&mut scene, &asset_v1, Vec3::ZERO, 0.0, 1.0);
+        let _copy2 = insert_asset(&mut scene, &asset_v1, Vec3::new(3.0, 0.0, 0.0), 0.0, 1.0);
+
+        // Already up to date -> idempotent no-op.
+        let r0 = sync_copies(&root, &mut scene, None, false).unwrap();
+        assert_eq!(r0.copies_checked, 2);
+        assert_eq!(r0.copies_updated, 0);
+        assert_eq!(r0.copies_unchanged, 2);
+
+        // Recolor asset in library.
+        let mut v2 = chair_scene();
+        v2.objects[0].color = [0.9, 0.1, 0.1];
+        v2.objects[1].color = [0.9, 0.1, 0.1];
+        let mut opts = options("Furniture", "Seating", "Chair");
+        opts.overwrite = true;
+        save_asset(&root, &v2, &[0, 1], opts).unwrap();
+
+        // Select only copy 1 and sync selected.
+        scene.selected_object = Some(copy1[0]);
+        let r1 = sync_copies(&root, &mut scene, None, true).unwrap();
+        assert_eq!(r1.copies_checked, 1);
+        assert_eq!(r1.copies_updated, 1);
+        assert_eq!(
+            scene.objects.iter().find(|o| o.name == "Chair/Seat").unwrap().color,
+            [0.9, 0.1, 0.1]
+        );
+        assert_ne!(
+            scene.objects.iter().find(|o| o.name == "Chair 2/Seat").unwrap().color,
+            [0.9, 0.1, 0.1]
+        );
+
+        // Sync by asset name updates the remaining copy.
+        let r2 = sync_copies(&root, &mut scene, Some("Chair"), false).unwrap();
+        assert_eq!(r2.copies_checked, 2);
+        assert_eq!(r2.copies_updated, 1);
+        assert_eq!(r2.copies_unchanged, 1);
+        assert_eq!(
+            scene.objects.iter().find(|o| o.name == "Chair 2/Seat").unwrap().color,
+            [0.9, 0.1, 0.1]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_sync_copies_tool_records_single_undo_step_only_when_changed() {
+        let root = temp_root("sync_undo");
+        crate::project::set_test_folder("RUST_MODELER_LIBRARY", &root);
+        let original = chair_scene();
+        let saved = save_asset(&root, &original, &[0, 1], options("Furniture", "Seating", "Chair")).unwrap();
+        let asset_v1 = load_asset(&saved).unwrap();
+
+        let mut scene = Scene::empty();
+        let copy = insert_asset(&mut scene, &asset_v1, Vec3::ZERO, 0.0, 1.0);
+        let old_color = scene.objects[copy[0]].color;
+        let mut history = UndoHistory::default();
+        let mut ui = crate::ui::UiState::default();
+
+        // Sync when unchanged pushes no undo entry.
+        let req = IpcRequest { tool: "library_sync_copies".into(), args: json!({ "all": true }) };
+        let resp = dispatch(&req, &mut scene, &mut history, &mut ui).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["copies_updated"], 0);
+        assert!(!history.can_undo());
+
+        // Update asset and sync -> exactly one undo step, and undo restores old color.
+        let mut v2 = chair_scene();
+        v2.objects[0].color = [0.1, 0.8, 0.3];
+        v2.objects[1].color = [0.1, 0.8, 0.3];
+        let mut opts = options("Furniture", "Seating", "Chair");
+        opts.overwrite = true;
+        save_asset(&root, &v2, &[0, 1], opts).unwrap();
+
+        let resp = dispatch(&req, &mut scene, &mut history, &mut ui).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data["copies_updated"], 1);
+        assert_eq!(history.undo_stack.len(), 1);
+        assert_eq!(scene.objects[0].color, [0.1, 0.8, 0.3]);
+
+        assert!(history.undo(&mut scene).is_some());
+        assert_eq!(scene.objects[0].color, old_color);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

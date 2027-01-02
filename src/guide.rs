@@ -38,7 +38,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
         "new_project", "open_project", "save_project", "list_projects", "import_model", "export_model",
     ]),
     ("Asset library", "", &[
-        "library_list", "library_show", "library_save_asset", "library_insert_asset", "library_export",
+        "library_list", "library_show", "library_save_asset", "library_insert_asset", "library_sync_copies", "library_export",
         "library_create_section", "library_move_asset", "library_delete_asset", "library_delete_section",
         "library_edit_collection", "library_delete_collection",
     ]),
