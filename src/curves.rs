@@ -73,6 +73,8 @@ pub fn sample_curve_3d(
         return Err("Curve points must be finite".into());
     }
     let steps = steps.clamp(1, 64);
+    let repeated = closed && points.len() > 3 && points[0].distance(points[points.len() - 1]) < 1e-6;
+    let points = &points[..points.len() - usize::from(repeated)];
     match mode {
         CurveMode::Polyline => Ok(points.to_vec()),
         CurveMode::CatmullRom => {
@@ -191,30 +193,40 @@ pub fn sample_curve_2d(
     Ok(sampled.into_iter().map(|p| Vec2::new(p.x, p.y)).collect())
 }
 
-/// Uniformly resample a closed 3D ring to `target_count` points by arc length.
+/// A closed ring with `target_count` points. More points than it has are added along its sides, so
+/// that its corners stay; fewer are spread evenly along it.
 pub fn resample_closed_ring_3d(ring: &[Vec3], target_count: usize) -> Result<Vec<Vec3>, String> {
     if ring.len() < 3 {
         return Err("Ring needs at least 3 points to resample".into());
     }
     let count = target_count.clamp(3, 512);
     let n = ring.len();
-    let mut cum = Vec::with_capacity(n + 1);
-    cum.push(0.0_f32);
-    let mut total = 0.0_f32;
-    for i in 0..n {
-        total += ring[i].distance(ring[(i + 1) % n]);
-        cum.push(total);
-    }
+    let side = |i: usize| ring[i].distance(ring[(i + 1) % n]);
+    let total: f32 = (0..n).map(side).sum();
     if total < 1e-6 {
         return Err("Ring has zero perimeter".into());
     }
+    if count >= n {
+        // Each new point goes to the side whose pieces are longest at the time.
+        let mut pieces = vec![1usize; n];
+        for _ in n..count {
+            let length = |i: usize| side(i) / pieces[i] as f32;
+            let longest = (0..n).fold(0, |best, i| if length(i) > length(best) * 1.0001 { i } else { best });
+            pieces[longest] += 1;
+        }
+        let along = |i: usize| (0..pieces[i]).map(move |k| (i, k));
+        let point = |(i, k): (usize, usize)| ring[i].lerp(ring[(i + 1) % n], k as f32 / pieces[i] as f32);
+        return Ok((0..n).flat_map(along).map(point).collect());
+    }
     let mut out = Vec::with_capacity(count);
+    let (mut i, mut passed) = (0, 0.0);
     for k in 0..count {
         let target = total * k as f32 / count as f32;
-        let seg = cum.partition_point(|&d| d <= target).saturating_sub(1).min(n - 1);
-        let seg_len = (cum[seg + 1] - cum[seg]).max(1e-6);
-        let frac = ((target - cum[seg]) / seg_len).clamp(0.0, 1.0);
-        out.push(ring[seg].lerp(ring[(seg + 1) % n], frac));
+        while i + 1 < n && passed + side(i) <= target {
+            passed += side(i);
+            i += 1;
+        }
+        out.push(ring[i].lerp(ring[(i + 1) % n], ((target - passed) / side(i).max(1e-9)).clamp(0.0, 1.0)));
     }
     Ok(out)
 }
@@ -224,7 +236,7 @@ fn f32_field(v: &Value, key: &str, default: f32) -> f32 {
 }
 
 fn usize_field(v: &Value, key: &str, default: usize) -> usize {
-    v.get(key).and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(default)
+    v.get(key).and_then(|x| x.as_f64()).map(|x| x.round() as usize).unwrap_or(default)
 }
 
 fn parse_vec2(v: &Value) -> Option<Vec2> {
@@ -232,6 +244,23 @@ fn parse_vec2(v: &Value) -> Option<Vec2> {
     let x = a.first()?.as_f64()? as f32;
     let y = a.get(1)?.as_f64()? as f32;
     (x.is_finite() && y.is_finite()).then_some(Vec2::new(x, y))
+}
+
+/// Refuses a field that `what` does not have, or one that is not a number or a point.
+fn check_fields(what: &str, spec: &Value, tag: &str, numbers: &[&str], places: &[&str]) -> Result<(), String> {
+    for (key, value) in spec.as_object().into_iter().flatten().filter(|(key, v)| *key != tag && !v.is_null()) {
+        let fits = if numbers.contains(&key.as_str()) {
+            value.as_f64().is_some_and(|v| (v as f32).is_finite())
+        } else if places.contains(&key.as_str()) {
+            parse_vec2(value).is_some()
+        } else {
+            return Err(format!("{what} has no `{key}`. It takes: {}", [numbers, places].concat().join(", ")));
+        };
+        if !fits {
+            return Err(format!("`{key}` of {what} must be {}", if places.contains(&key.as_str()) { "[x, y]" } else { "a number" }));
+        }
+    }
+    Ok(())
 }
 
 /// Generate a 2D closed profile from a parametric shape spec.
@@ -245,12 +274,22 @@ fn parse_vec2(v: &Value) -> Option<Vec2> {
 /// - `gear`: `teeth`, `outer_radius`, `inner_radius`, `tooth_width`
 /// - `arch`: `width`, `height`, `arch_height`, `segments`
 pub fn sample_2d_shape(spec: &Value) -> Result<Vec<Vec2>, String> {
-    let kind = spec
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+    let kind = spec["type"].as_str().unwrap_or("").trim().to_lowercase();
+    let fields: &[&str] = match kind.as_str() {
+        "circle" => &["radius", "segments"],
+        "ellipse" => &["rx", "ry", "segments"],
+        "polygon" | "ngon" => &["radius", "sides"],
+        "rounded_rect" | "rect" => &["width", "height", "radius", "corner_segments"],
+        "star" => &["points", "outer_radius", "inner_radius"],
+        "gear" => &["teeth", "outer_radius", "inner_radius", "tooth_width"],
+        "arch" => &["width", "height", "arch_height", "segments"],
+        other => {
+            return Err(format!(
+                "Unknown shape type '{other}'. Use rounded_rect, circle, ellipse, polygon, star, gear or arch."
+            ));
+        }
+    };
+    check_fields(&kind, spec, "type", fields, &["center"])?;
     let offset = parse_vec2(&spec["center"]).unwrap_or(Vec2::ZERO);
     let mut pts = match kind.as_str() {
         "circle" => {
@@ -354,15 +393,13 @@ pub fn sample_2d_shape(spec: &Value) -> Result<Vec<Vec2>, String> {
             let mut out = Vec::with_capacity(teeth * 4);
             for i in 0..teeth {
                 let base = i as f32 * step;
-                let a0 = base;
-                let a1 = base + step * (0.5 - tooth_frac * 0.5);
-                let a2 = base + step * (0.5 + tooth_frac * 0.5);
-                let a3 = base + step * (1.0 - (0.5 - tooth_frac * 0.5) * 0.5);
+                // The flanks rise and fall over the same angle on both sides of the tooth.
+                let flank = 0.25 - tooth_frac * 0.25;
                 let angles = [
-                    (a0, inner),
-                    (a1, outer),
-                    (a2, outer),
-                    (a3.min(base + step * 0.96), inner),
+                    (base + step * flank, inner),
+                    (base + step * flank * 2.0, outer),
+                    (base + step * (1.0 - flank * 2.0), outer),
+                    (base + step * (1.0 - flank), inner),
                 ];
                 for (a, r) in angles {
                     out.push(Vec2::new(a.cos() * r, a.sin() * r));
@@ -373,11 +410,11 @@ pub fn sample_2d_shape(spec: &Value) -> Result<Vec<Vec2>, String> {
         "arch" => {
             let w = f32_field(spec, "width", 1.0);
             let h = f32_field(spec, "height", 1.5);
-            let arch_h = f32_field(spec, "arch_height", w * 0.5).clamp(0.01, h * 0.95);
-            let segs = usize_field(spec, "segments", 12).clamp(2, 64);
             if !(w > 1e-5 && h > 1e-5 && w.is_finite() && h.is_finite()) {
                 return Err("arch width and height must be positive".into());
             }
+            let arch_h = f32_field(spec, "arch_height", w * 0.5).clamp(h * 0.01, h * 0.95);
+            let segs = usize_field(spec, "segments", 12).clamp(2, 64);
             let hw = w * 0.5;
             let spring_y = h - arch_h;
             let mut out = Vec::with_capacity(segs + 3);
@@ -389,11 +426,7 @@ pub fn sample_2d_shape(spec: &Value) -> Result<Vec<Vec2>, String> {
             }
             out
         }
-        other => {
-            return Err(format!(
-                "Unknown profile_shape type '{other}'. Use rounded_rect, circle, ellipse, polygon, star, gear or arch."
-            ));
-        }
+        _ => unreachable!("checked above"),
     };
     if offset != Vec2::ZERO {
         for p in &mut pts {
@@ -404,7 +437,8 @@ pub fn sample_2d_shape(spec: &Value) -> Result<Vec<Vec2>, String> {
 }
 
 /// Evaluate an explicit 2D path made of mixed `move`, `line`, `quad`, `cubic`, and `arc` commands.
-pub fn sample_path_commands_2d(commands: &[Value], default_steps: usize) -> Result<Vec<Vec2>, String> {
+pub fn sample_path_commands_2d(commands: &Value, default_steps: usize) -> Result<Vec<Vec2>, String> {
+    let commands = commands.as_array().map_or(&[][..], Vec::as_slice);
     if commands.is_empty() {
         return Err("profile_commands cannot be empty".into());
     }
@@ -422,8 +456,21 @@ pub fn sample_path_commands_2d(commands: &[Value], default_steps: usize) -> Resu
             .unwrap_or("")
             .trim()
             .to_lowercase();
+        let (numbers, places): (&[&str], &[&str]) = match cmd.as_str() {
+            "move" | "line" => (&[], &["to"]),
+            "quad" => (&["steps"], &["c", "to"]),
+            "cubic" => (&["steps"], &["c1", "c2", "to"]),
+            "arc" => (&["radius", "start_deg", "end_deg", "steps"], &["center"]),
+            _ => (&[], &[]),
+        };
+        if !(numbers.is_empty() && places.is_empty()) {
+            check_fields(&format!("command[{i}] '{cmd}'"), cmd_val, "cmd", numbers, places)?;
+        }
         let steps = usize_field(cmd_val, "steps", default_steps).clamp(1, 64);
         match cmd.as_str() {
+            "move" if !pts.is_empty() => {
+                return Err(format!("command[{i}] 'move' starts a second outline; a profile has one, so use 'line'"));
+            }
             "move" | "line" => {
                 let to = parse_vec2(&cmd_val["to"])
                     .ok_or_else(|| format!("command[{i}] '{cmd}' needs 'to': [x, y]"))?;
@@ -532,12 +579,12 @@ mod tests {
             assert!(pts.iter().all(|p| p.is_finite()));
         }
 
-        let cmds = [
-            json!({"cmd": "move", "to": [0.0, 0.0]}),
-            json!({"cmd": "line", "to": [2.0, 0.0]}),
-            json!({"cmd": "quad", "c": [2.5, 1.0], "to": [2.0, 2.0], "steps": 6}),
-            json!({"cmd": "arc", "center": [1.0, 2.0], "radius": 1.0, "start_deg": 0.0, "end_deg": 180.0, "steps": 8}),
-        ];
+        let cmds = json!([
+            {"cmd": "move", "to": [0.0, 0.0]},
+            {"cmd": "line", "to": [2.0, 0.0]},
+            {"cmd": "quad", "c": [2.5, 1.0], "to": [2.0, 2.0], "steps": 6},
+            {"cmd": "arc", "center": [1.0, 2.0], "radius": 1.0, "start_deg": 0.0, "end_deg": 180.0, "steps": 8}
+        ]);
         let path = sample_path_commands_2d(&cmds, 6).unwrap();
         assert!(path.len() >= 14);
     }

@@ -14,10 +14,13 @@
 //!    cropped to their visible area and packed into the atlas. Charts whose source colour
 //!    is uniform share a small swatch; the others get texels in proportion to how finely
 //!    the original is painted there.
-//! 4. Every texel takes the colour of the closest point on the ORIGINAL part (vertex colour
-//!    times part colour, linear), found through a bounding volume hierarchy. Empty texels
-//!    are filled from their nearest neighbours so filtering and mipmaps never show seams.
-use crate::scene::SceneObject;
+//! 4. A bounding volume hierarchy finds the closest point on the ORIGINAL part for each
+//!    texel. Its linear colour includes the procedural pattern and image layers. Empty
+//!    texels are filled from their neighbours so filtering and mipmaps never show seams.
+mod pattern;
+
+use crate::bvh::{Bvh, closest_bary};
+use crate::scene::{ProceduralPattern, SceneObject};
 use crate::texture::{FACING, TextureLayer, apply_layers};
 use glam::{DVec3, Mat4, Vec2, Vec3};
 use std::collections::{BinaryHeap, HashMap};
@@ -59,8 +62,6 @@ const SWATCH: u32 = 8;
 /// Triangles join a chart while their normal is within about 53 degrees of its first one,
 /// which bounds the stretch of the flat projection to 1.67.
 const CHART_COS: f32 = 0.6;
-/// Edges sharper than about 40 degrees stay hard on the simplified mesh.
-const CREASE_COS: f32 = 0.766;
 /// However small the budget, a connected shape only deviates by this share of its thinnest
 /// side (boxes stay boxes) and this share of its diagonal (blobs keep their form).
 const THICKNESS_SHARE: f64 = 0.15;
@@ -69,13 +70,18 @@ const SIZE_SHARE: f64 = 0.005;
 const TEXELS_PER_SOURCE_EDGE: f32 = 2.0;
 /// Directions tried from every surface sample before it counts as hidden.
 const VISIBILITY_RAYS: usize = 16;
+/// Colours further apart than this are different paint, not a gradient.
+const COLOUR_STEP: f32 = 0.08;
+/// Merging a black and a white vertex counts like moving the surface by this share of their
+/// distance.
+const PAINT_SHARE: f64 = 0.15;
 
 // ---------------------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------------------
 
 /// Runs `f` over `items` on all cores and returns the results in order.
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(items.len());
     if threads <= 1 {
         return items.iter().enumerate().map(|(i, item)| f(i, item)).collect();
@@ -115,46 +121,6 @@ fn srgb8(color: [f32; 3]) -> [u8; 3] {
     color.map(|c| (linear_to_srgb(c) * 255.0).round() as u8)
 }
 
-/// Barycentric coordinates of the point of triangle `abc` closest to `p`.
-fn closest_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f32; 3] {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return [1.0, 0.0, 0.0];
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return [0.0, 1.0, 0.0];
-    }
-    let result = (|| {
-        let vc = d1 * d4 - d3 * d2;
-        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-            let v = d1 / (d1 - d3);
-            return [1.0 - v, v, 0.0];
-        }
-        let cp = p - c;
-        let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-        if d6 >= 0.0 && d5 <= d6 {
-            return [0.0, 0.0, 1.0];
-        }
-        let vb = d5 * d2 - d1 * d6;
-        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-            let w = d2 / (d2 - d6);
-            return [1.0 - w, 0.0, w];
-        }
-        let va = d3 * d6 - d5 * d4;
-        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-            return [0.0, 1.0 - w, w];
-        }
-        let denom = 1.0 / (va + vb + vc);
-        let (v, w) = (vb * denom, vc * denom);
-        [1.0 - v - w, v, w]
-    })();
-    if result.iter().all(|x| x.is_finite()) { result } else { [1.0, 0.0, 0.0] }
-}
-
 // ---------------------------------------------------------------------------------------
 // The original part: triangles, colours and a closest-point index
 // ---------------------------------------------------------------------------------------
@@ -167,14 +133,16 @@ struct Source {
     colors: Vec<[f32; 3]>,
     tris: Vec<[u32; 3]>,
     scale: Vec3,
+    pattern: pattern::Pattern,
     /// Image layers (titles, labels), in the part's local space.
     layers: Vec<TextureLayer>,
-    layer_triangles: Vec<LayerTriangle>,
-    smooth_normals: Option<crate::mesh::Shared<Vec<Vec3>>>,
+    /// Only parts with a pattern or image layers need local shading normals.
+    surface_triangles: Vec<SurfaceTriangle>,
 }
 
-struct LayerTriangle {
-    face_normal: Vec3,
+struct SurfaceTriangle {
+    /// Local shading normals for triplanar projection and image facing.
+    normals: [Vec3; 3],
     density: f32,
 }
 
@@ -185,43 +153,62 @@ fn part_scale(obj: &SceneObject) -> Vec3 {
 
 impl Source {
     fn new(obj: &SceneObject) -> Self {
+        Self::from_object(obj, true)
+    }
+
+    fn from_object(obj: &SceneObject, clamp_colors: bool) -> Self {
         let mesh = &obj.mesh;
         let scale = part_scale(obj);
         let positions: Vec<Vec3> = mesh.positions.iter().map(|&p| p * scale).collect();
         let colors = (0..positions.len())
             .map(|i| {
                 let vc = mesh.colors.get(i).copied().unwrap_or([1.0; 3]);
-                [0, 1, 2].map(|k| (vc[k] * obj.color[k]).clamp(0.0, 1.0))
+                [0, 1, 2].map(|k| {
+                    let c = vc[k] * obj.color[k];
+                    if clamp_colors {
+                        c.clamp(0.0, 1.0)
+                    } else if c.is_finite() {
+                        c.max(0.0)
+                    } else {
+                        1.0
+                    }
+                })
             })
             .collect();
         let mut tris = Vec::new();
-        let mut layer_triangles = Vec::new();
-        let smooth_normals = (!obj.textures.is_empty() && !obj.flat_shading).then(|| mesh.normals.clone());
+        let mut surface_triangles = Vec::new();
+        let pattern = pattern::Pattern::of(obj);
+        let textured = obj.pattern != ProceduralPattern::None || !obj.textures.is_empty();
+        let smooth = if textured { obj.smoothing() } else { None };
+        let corner_normals = smooth.map(|angle| mesh.corner_normals(angle));
+        let mut next_slot = 0;
         for (fi, face) in mesh.faces.iter().enumerate() {
+            let slot = next_slot;
+            next_slot += face.len();
             if face.len() < 3 || face.iter().any(|&v| v >= positions.len()) {
                 continue;
             }
-            let face_normal = if obj.textures.is_empty() { Vec3::ZERO } else { mesh.face_normal(fi) };
-            for i in 1..face.len() - 1 {
-                let tri = [face[0] as u32, face[i] as u32, face[i + 1] as u32];
+            let face_normal = if textured { mesh.face_normal(fi) } else { Vec3::ZERO };
+            for corners in mesh.face_triangles(face) {
+                let tri = corners.map(|c| face[c] as u32);
                 let [a, b, c] = tri.map(|v| positions[v as usize]);
-                let area = (b - a).cross(c - a).length_squared();
+                let normal = (b - a).cross(c - a);
+                let area = normal.length_squared();
                 if area > 0.0 && area.is_finite() {
                     tris.push(tri);
-                    if !obj.textures.is_empty() {
-                        let normals = tri.map(|v| {
-                            smooth_normals.as_ref().and_then(|n| n.get(v as usize)).copied().unwrap_or(face_normal)
-                        });
+                    if textured {
+                        let normals = corners
+                            .map(|corner| corner_normals.as_ref().map_or(face_normal, |n| n[slot + corner]));
                         let points = tri.map(|v| mesh.positions[v as usize]);
                         let density = obj.textures.iter().map(|layer| {
                             layer_density(layer, scale, points, normals)
-                        }).fold(0.0, f32::max);
-                        layer_triangles.push(LayerTriangle { face_normal, density });
+                        }).fold(pattern.density(scale, normal), f32::max);
+                        surface_triangles.push(SurfaceTriangle { normals, density });
                     }
                 }
             }
         }
-        Self { positions, colors, tris, scale, layers: obj.textures.clone(), layer_triangles, smooth_normals }
+        Self { positions, colors, tris, scale, pattern, layers: obj.textures.clone(), surface_triangles }
     }
 }
 
@@ -281,13 +268,17 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
     for v in obj.color.iter().chain(part_scale(obj).to_array().iter()) {
         mix(v.to_bits() as u64);
     }
-    if !obj.textures.is_empty() {
-        mix(obj.flat_shading as u64);
-        if !obj.flat_shading {
-            for n in mesh.normals.iter() {
-                for v in n.to_array() {
-                    mix(v.to_bits() as u64);
-                }
+    mix(obj.smoothing().map_or(u64::MAX, |angle| angle.to_bits() as u64));
+    if obj.pattern != ProceduralPattern::None {
+        mix(0xface_1000 + obj.pattern.shader_id() as u64);
+        for value in obj.secondary_color.into_iter().chain([obj.texture_scale]) {
+            mix(value.to_bits() as u64);
+        }
+    }
+    if (obj.pattern != ProceduralPattern::None || !obj.textures.is_empty()) && !obj.flat_shading {
+        for n in mesh.normals.iter() {
+            for v in n.to_array() {
+                mix(v.to_bits() as u64);
             }
         }
     }
@@ -304,202 +295,16 @@ fn source_key(obj: &SceneObject) -> (u64, usize, usize) {
     (h, mesh.positions.len(), mesh.faces.len())
 }
 
-#[derive(Clone, Copy)]
-struct Node {
-    min: Vec3,
-    max: Vec3,
-    /// Leaf: first triangle. Inner node: index of the second child (the first follows it).
-    a: u32,
-    /// Leaf: triangle count. Inner node: 0.
-    count: u32,
-}
-
-/// Bounding volume hierarchy over triangles, for closest-point and ray queries.
-struct Bvh {
-    nodes: Vec<Node>,
-    /// Triangles in leaf order.
-    tris: Vec<[u32; 3]>,
-    /// Original index of each triangle in leaf order.
-    order: Vec<u32>,
-}
-
-impl Bvh {
-    const LEAF: usize = 8;
-
-    fn new(positions: &[Vec3], tris: &[[u32; 3]]) -> Self {
-        let centroids: Vec<Vec3> = tris
-            .iter()
-            .map(|t| (positions[t[0] as usize] + positions[t[1] as usize] + positions[t[2] as usize]) / 3.0)
-            .collect();
-        let mut order: Vec<u32> = (0..tris.len() as u32).collect();
-        let mut nodes = Vec::with_capacity(tris.len() / 3 + 1);
-        if !order.is_empty() {
-            Self::build(positions, tris, &centroids, &mut order, 0, &mut nodes);
-        }
-        Self { nodes, tris: order.iter().map(|&i| tris[i as usize]).collect(), order }
-    }
-
-    fn build(
-        positions: &[Vec3],
-        tris: &[[u32; 3]],
-        centroids: &[Vec3],
-        order: &mut [u32],
-        first: usize,
-        nodes: &mut Vec<Node>,
-    ) {
-        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        let (mut cmin, mut cmax) = (min, max);
-        for &t in order.iter() {
-            for &v in &tris[t as usize] {
-                min = min.min(positions[v as usize]);
-                max = max.max(positions[v as usize]);
-            }
-            cmin = cmin.min(centroids[t as usize]);
-            cmax = cmax.max(centroids[t as usize]);
-        }
-        let index = nodes.len();
-        nodes.push(Node { min, max, a: first as u32, count: order.len() as u32 });
-        let spread = cmax - cmin;
-        if order.len() <= Self::LEAF || spread.max_element() <= 0.0 {
-            return;
-        }
-        let axis = if spread.x >= spread.y && spread.x >= spread.z {
-            0
-        } else if spread.y >= spread.z {
-            1
-        } else {
-            2
-        };
-        let half = order.len() / 2;
-        order.select_nth_unstable_by(half, |&a, &b| {
-            centroids[a as usize][axis].total_cmp(&centroids[b as usize][axis])
-        });
-        let (left, right) = order.split_at_mut(half);
-        Self::build(positions, tris, centroids, left, first, nodes);
-        nodes[index].a = nodes.len() as u32;
-        nodes[index].count = 0;
-        Self::build(positions, tris, centroids, right, first + half, nodes);
-    }
-
-    /// The triangle closest to `p` and the barycentric coordinates of the closest point.
-    /// Surfaces facing away from `normal` count as twice as far, so the outside of a thin
-    /// sheet is not painted with its inside.
-    fn closest(&self, positions: &[Vec3], p: Vec3, normal: Vec3) -> Option<(usize, [f32; 3])> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let box_distance = |node: &Node| (p - p.clamp(node.min, node.max)).length_squared();
-        let mut best = f32::INFINITY;
-        let mut hit = None;
-        let mut stack = [(0u32, 0.0f32); 64];
-        let mut top = 1;
-        stack[0] = (0, box_distance(&self.nodes[0]));
-        while top > 0 {
-            top -= 1;
-            let (index, distance) = stack[top];
-            if distance >= best {
-                continue;
-            }
-            let node = &self.nodes[index as usize];
-            if node.count > 0 {
-                for i in node.a as usize..(node.a + node.count) as usize {
-                    let tri = self.tris[i];
-                    let [a, b, c] = tri.map(|v| positions[v as usize]);
-                    let bary = closest_bary(p, a, b, c);
-                    let q = a * bary[0] + b * bary[1] + c * bary[2];
-                    let mut d = (p - q).length_squared();
-                    if (b - a).cross(c - a).dot(normal) < 0.0 {
-                        d = d * 4.0 + 1e-12;
-                    }
-                    if d < best {
-                        best = d;
-                        hit = Some((self.order[i] as usize, bary));
-                    }
-                }
-                continue;
-            }
-            let (left, right) = (index + 1, node.a);
-            let (dl, dr) = (box_distance(&self.nodes[left as usize]), box_distance(&self.nodes[right as usize]));
-            // The nearer child is pushed last so it is visited first.
-            let (near, far) = if dl <= dr { ((left, dl), (right, dr)) } else { ((right, dr), (left, dl)) };
-            if top + 2 <= stack.len() {
-                stack[top] = far;
-                stack[top + 1] = near;
-                top += 2;
-            }
-        }
-        hit
-    }
-
-    /// Whether a ray from `origin` along `direction` meets any triangle, from either side.
-    fn blocked(&self, positions: &[Vec3], origin: Vec3, direction: Vec3) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-        let inverse = direction.recip();
-        // Distance at which the ray enters a node's box, or infinity when it misses.
-        let entry = |node: &Node| {
-            let (t0, t1) = ((node.min - origin) * inverse, (node.max - origin) * inverse);
-            let near = t0.min(t1).max_element().max(0.0);
-            if near <= t0.max(t1).min_element() { near } else { f32::INFINITY }
-        };
-        if entry(&self.nodes[0]).is_infinite() {
-            return false;
-        }
-        let mut stack = [0u32; 64];
-        let mut top = 1;
-        while top > 0 {
-            top -= 1;
-            let index = stack[top];
-            let node = &self.nodes[index as usize];
-            if node.count > 0 {
-                for tri in &self.tris[node.a as usize..(node.a + node.count) as usize] {
-                    let [a, b, c] = tri.map(|v| positions[v as usize]);
-                    let (e1, e2) = (b - a, c - a);
-                    let h = direction.cross(e2);
-                    let det = e1.dot(h);
-                    if det.abs() < 1e-20 {
-                        continue;
-                    }
-                    let s = origin - a;
-                    let u = s.dot(h) / det;
-                    if !(0.0..=1.0).contains(&u) {
-                        continue;
-                    }
-                    let q = s.cross(e1);
-                    let v = direction.dot(q) / det;
-                    if v < 0.0 || u + v > 1.0 {
-                        continue;
-                    }
-                    if e2.dot(q) / det > 0.0 {
-                        return true;
-                    }
-                }
-                continue;
-            }
-            // Nearest box first: what hides a surface is usually right next to it.
-            let (left, right) = (index + 1, node.a);
-            let (tl, tr) = (entry(&self.nodes[left as usize]), entry(&self.nodes[right as usize]));
-            let (near, far, t_far) = if tl <= tr { (left, right, tr) } else { (right, left, tl) };
-            if top + 2 <= stack.len() {
-                if t_far.is_finite() {
-                    stack[top] = far;
-                    top += 1;
-                }
-                if tl.min(tr).is_finite() {
-                    stack[top] = near;
-                    top += 1;
-                }
-            }
-        }
-        false
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Probe,
+    Colour,
 }
 
 impl Source {
     /// Colour at the closest point, the size of its source triangle, and the texel
-    /// density needed for any images on that triangle.
-    fn color_at(&self, index: &Bvh, p: Vec3, normal: Vec3) -> ([f32; 3], f32, f32) {
+    /// density needed for any pattern or images on that triangle.
+    fn color_at(&self, index: &Bvh, p: Vec3, normal: Vec3, pass: Pass) -> ([f32; 3], f32, f32) {
         let Some((ti, bary)) = index.closest(&self.positions, p, normal) else {
             return ([1.0; 3], f32::INFINITY, 0.0);
         };
@@ -509,17 +314,24 @@ impl Source {
         let mut color = [0, 1, 2].map(|k| ca[k] * bary[0] + cb[k] * bary[1] + cc[k] * bary[2]);
         let size = (b - a).cross(c - a).length().sqrt();
         let mut density = 0.0;
-        if let Some(layer_triangle) = self.layer_triangles.get(ti).filter(|t| t.density > 0.0) {
-            // Layers live in local space; the source is in sized space (local times scale).
+        if let Some(surface) = self.surface_triangles.get(ti).filter(|t| t.density > 0.0) {
+            // These charts always count as painted. The sizing pass only needs their
+            // density, so avoid evaluating noise or reading images for discarded texels.
+            if pass == Pass::Probe {
+                return (color, size, surface.density);
+            }
+            // The shader uses local space. The source is in sized space (local times scale).
             let [la, lb, lc] = [a, b, c].map(|v| v / self.scale);
             let point = la * bary[0] + lb * bary[1] + lc * bary[2];
-            let face_normal = layer_triangle.face_normal;
-            let local_normal = self.smooth_normals.as_ref().map_or(face_normal, |normals| {
-                let [a, b, c] = tri.map(|v| normals.get(v as usize).copied().unwrap_or(face_normal));
-                (a * bary[0] + b * bary[1] + c * bary[2]).normalize_or_zero()
-            });
+            let [na, nb, nc] = surface.normals;
+            let local_normal = if na == nb && nb == nc {
+                na
+            } else {
+                (na * bary[0] + nb * bary[1] + nc * bary[2]).normalize_or_zero()
+            };
+            color = self.pattern.sample(color, point, local_normal);
             color = apply_layers(&self.layers, color, point, local_normal);
-            density = layer_triangle.density;
+            density = surface.density;
         }
         (color, size, density)
     }
@@ -606,20 +418,31 @@ struct Collapse {
 struct Welded {
     positions: Vec<DVec3>,
     tris: Vec<[u32; 3]>,
+    /// The source triangle each one came from.
+    origin: Vec<u32>,
 }
 
 fn weld(source: &Source) -> Welded {
-    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    let (mut min, mut max) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for &p in &source.positions {
+        let p = p.as_dvec3();
         min = min.min(p);
         max = max.max(p);
     }
-    // Stay below the shortest edge so welding cannot merge its endpoints.
+    if !min.is_finite() || !max.is_finite() {
+        return Welded { positions: Vec::new(), tris: Vec::new(), origin: Vec::new() };
+    }
+    // Stay below the shortest edge so welding cannot merge its endpoints, while keeping
+    // quantized grid indices well below i64::MAX even when a mesh contains sliver triangles.
     let shortest_edge = source.tris.iter().flat_map(|tri| {
         let [a, b, c] = tri.map(|v| source.positions[v as usize].as_dvec3());
         [(b - a).length(), (c - b).length(), (a - c).length()]
     }).fold(f64::INFINITY, f64::min);
-    let cell = (((max - min).as_dvec3().length() * 1e-6).min(shortest_edge * 0.25)).max(f64::MIN_POSITIVE);
+    let span = (max - min).length();
+    let cell = (span * 1e-6)
+        .min(shortest_edge * 0.25)
+        .max(span * 1e-12)
+        .max(f64::MIN_POSITIVE);
     let mut lookup: HashMap<[i64; 3], u32> = HashMap::with_capacity(source.positions.len());
     let mut positions = Vec::new();
     let remap: Vec<u32> = source
@@ -627,20 +450,22 @@ fn weld(source: &Source) -> Welded {
         .iter()
         .map(|p| {
             let p = p.as_dvec3();
-            let key = [(p.x / cell).round() as i64, (p.y / cell).round() as i64, (p.z / cell).round() as i64];
+            let rel = p - min;
+            let key = [(rel.x / cell).round() as i64, (rel.y / cell).round() as i64, (rel.z / cell).round() as i64];
             *lookup.entry(key).or_insert_with(|| {
                 positions.push(p);
                 positions.len() as u32 - 1
             })
         })
         .collect();
-    let tris = source
+    let (tris, origin) = source
         .tris
         .iter()
         .map(|t| t.map(|v| remap[v as usize]))
-        .filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
-        .collect();
-    Welded { positions, tris }
+        .zip(0..)
+        .filter(|(t, _)| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
+        .unzip();
+    Welded { positions, tris, origin }
 }
 
 struct Entry {
@@ -682,6 +507,8 @@ struct Simplifier {
     pairs: Vec<(u32, u32)>,
     /// Largest mean squared deviation allowed at each vertex (see `THICKNESS_SHARE`).
     limits: Vec<f64>,
+    /// Colour at each vertex when the paint has to survive (see `keep_colours`), else empty.
+    paint: Vec<DVec3>,
 }
 
 const DEAD: u32 = u32::MAX;
@@ -771,6 +598,48 @@ impl Simplifier {
             marks: vec![0; count],
             stamp: 0,
             pairs: Vec::new(),
+            paint: Vec::new(),
+        }
+    }
+
+    /// Makes paint count as shape. Edges between differently coloured faces are held in place
+    /// like open borders, and merging vertices of different colours has a cost.
+    fn keep_colours(&mut self, source: &Source, welded: &Welded) {
+        let color = |t: usize, v: u32| {
+            let corner = welded.tris[t].iter().position(|&x| x == v).unwrap_or(0);
+            let vertex = source.tris[welded.origin[t] as usize][corner];
+            Vec3::from_array(source.colors[vertex as usize]).as_dvec3()
+        };
+        let mut sums = vec![(DVec3::ZERO, 0.0); welded.positions.len()];
+        let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(welded.tris.len() * 3);
+        for (t, tri) in welded.tris.iter().enumerate() {
+            for k in 0..3 {
+                let (u, v) = (tri[k], tri[(k + 1) % 3]);
+                edges.push((u.min(v), u.max(v), t as u32));
+                sums[u as usize].0 += color(t, u);
+                sums[u as usize].1 += 1.0;
+            }
+        }
+        self.paint = sums.into_iter().map(|(sum, count)| sum / f64::max(count, 1.0)).collect();
+        edges.sort_unstable();
+        for shared in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (u, v, first) = shared[0];
+            let differs = |other: u32, vertex: u32| {
+                color(first as usize, vertex).distance(color(other as usize, vertex)) > COLOUR_STEP as f64
+            };
+            if !shared[1..].iter().any(|&(_, _, t)| differs(t, u) || differs(t, v)) {
+                continue;
+            }
+            let (pu, pv) = (welded.positions[u as usize], welded.positions[v as usize]);
+            let edge = pv - pu;
+            for &(_, _, t) in shared {
+                let [a, b, c] = welded.tris[t as usize].map(|x| welded.positions[x as usize]);
+                if let Some(normal) = edge.cross((b - a).cross(c - a)).try_normalize() {
+                    let q = Quadric::plane(normal, pu, edge.length_squared());
+                    self.quadrics[u as usize].add(&q);
+                    self.quadrics[v as usize].add(&q);
+                }
+            }
         }
     }
 
@@ -792,7 +661,13 @@ impl Simplifier {
         // The tiny length term orders collapses on flat areas: short edges first.
         let error = q.eval(position).max(0.0);
         let deviation = if q.weight > 0.0 { error / q.weight } else { 0.0 };
-        (error + 1e-12 * length2 * length2, position, deviation)
+        let paint = if self.paint.is_empty() {
+            0.0
+        } else {
+            let step = self.paint[a as usize].distance_squared(self.paint[b as usize]);
+            step * (PAINT_SHARE * length2).powi(2)
+        };
+        (error + paint + 1e-12 * length2 * length2, position, deviation)
     }
 
     fn other_vertices(tri: [u32; 3], v: u32) -> (u32, u32) {
@@ -889,8 +764,14 @@ impl Simplifier {
                 self.around[a as usize].push(t);
             }
         }
-        self.positions[a as usize] = position;
         let q = self.quadrics[b as usize];
+        if !self.paint.is_empty() {
+            let (ends, along) = (self.positions[a as usize], self.positions[b as usize]);
+            let edge = along - ends;
+            let t = ((position - ends).dot(edge) / edge.length_squared().max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+            self.paint[a as usize] = self.paint[a as usize].lerp(self.paint[b as usize], t);
+        }
+        self.positions[a as usize] = position;
         self.quadrics[a as usize].add(&q);
         self.versions[a as usize] += 1;
         self.versions[b as usize] = DEAD;
@@ -1002,6 +883,93 @@ fn replay(welded: &Welded, log: &[Collapse], count: usize) -> LowMesh {
         }));
     }
     out
+}
+
+pub struct Simplified {
+    pub mesh: crate::mesh::Mesh,
+    pub triangles_before: usize,
+    pub triangles: usize,
+    /// Fewest triangles that still follow the shape closely. Below this it changes visibly.
+    pub faithful: usize,
+}
+
+/// A copy of `mesh` with about `target` triangles, for editing: edge collapse that keeps corners,
+/// silhouettes and painted borders, and never opens a closed surface.
+pub fn simplify(mesh: &crate::mesh::Mesh, target: usize) -> Simplified {
+    let part = SceneObject::new_mesh(0, "", mesh.clone(), [1.0; 3]);
+    let source = Source::from_object(&part, false);
+    let welded = weld(&source);
+    let painted = source.colors.iter().any(|c| *c != source.colors[0]);
+    let mut simplifier = Simplifier::new(&welded);
+    if painted {
+        simplifier.keep_colours(&source, &welded);
+    }
+    let mut log = simplifier.run(f64::INFINITY);
+    let mut left = welded.tris.len() - log.iter().map(|c| c.removed as usize).sum::<usize>();
+    let faithful = left;
+    if left > target {
+        // Asked for less than the shape allows: go on, cheapest change first.
+        simplifier.limits.fill(f64::INFINITY);
+        let more = simplifier.run(f64::INFINITY);
+        left -= more.iter().map(|c| c.removed as usize).sum::<usize>();
+        log.extend(more);
+    }
+    let mut count = log.len();
+    while count > 0 && left + log[count - 1].removed as usize <= target {
+        count -= 1;
+        left += log[count].removed as usize;
+    }
+    let low = replay(&welded, &log, count);
+    let color = source.colors.first().copied().unwrap_or([1.0; 3]);
+    let (positions, colors, tris) = if painted {
+        paint(&source, &low)
+    } else {
+        (low.positions.clone(), vec![color; low.positions.len()], low.tris.clone())
+    };
+    let mut result = crate::mesh::Mesh::new(positions, tris.iter().map(|t| t.map(|v| v as usize).to_vec()).collect());
+    result.colors = colors.into();
+    result.recalculate_normals();
+    Simplified { triangles_before: source.tris.len(), triangles: tris.len(), faithful, mesh: result }
+}
+
+/// Vertex colours for a simplified part, read from the original. A vertex on a border between two
+/// colours is split so the border stays crisp.
+fn paint(source: &Source, low: &LowMesh) -> (Vec<Vec3>, Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let index = Bvh::new(&source.positions, &source.tris);
+    let corners = parallel_map(&low.tris, |_, tri| {
+        let points = tri.map(|v| low.positions[v as usize]);
+        let normal = (points[1] - points[0]).cross(points[2] - points[0]);
+        let centre = (points[0] + points[1] + points[2]) / 3.0;
+        // Just inside the triangle, so a corner on a border sees its own side of it.
+        points.map(|p| Vec3::from_array(source.color_at(&index, p.lerp(centre, 0.05), normal, Pass::Colour).0))
+    });
+    let mut positions = Vec::with_capacity(low.positions.len());
+    let mut sums: Vec<(Vec3, f32)> = Vec::with_capacity(low.positions.len());
+    let mut copies: Vec<Vec<u32>> = vec![Vec::new(); low.positions.len()];
+    let tris = low
+        .tris
+        .iter()
+        .zip(corners)
+        .map(|(tri, colors)| {
+            [0, 1, 2].map(|k| {
+                let v = tri[k] as usize;
+                let same = copies[v].iter().copied().find(|&c| {
+                    let (sum, count) = sums[c as usize];
+                    (sum / count).distance(colors[k]) <= COLOUR_STEP
+                });
+                let vertex = same.unwrap_or_else(|| {
+                    positions.push(low.positions[v]);
+                    sums.push((Vec3::ZERO, 0.0));
+                    copies[v].push(positions.len() as u32 - 1);
+                    positions.len() as u32 - 1
+                });
+                sums[vertex as usize].0 += colors[k];
+                sums[vertex as usize].1 += 1.0;
+                vertex
+            })
+        })
+        .collect();
+    (positions, sums.into_iter().map(|(sum, count)| (sum / count).to_array()).collect(), tris)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1241,7 +1209,7 @@ struct Tile {
     distance: Vec<f32>,
     /// Size of the source triangles found under the texels inside the chart.
     source_sizes: Vec<f32>,
-    layer_density: f32,
+    texture_density: f32,
 }
 
 fn tile_size(extent: Vec2, density: f32, margin: u32) -> (u32, u32) {
@@ -1258,9 +1226,10 @@ fn sample_chart(
     source: &Source,
     index: &Bvh,
     density: f32,
-    margin: u32,
+    pass: Pass,
     samples: u32,
 ) -> Tile {
+    let margin = if pass == Pass::Probe { 0 } else { MARGIN };
     let (width, height) = tile_size(chart.extent, density, margin);
     let texels = (width * height) as usize;
     let mut owner = vec![u32::MAX; texels];
@@ -1286,7 +1255,7 @@ fn sample_chart(
     }
     let mut colors = vec![[0.0; 3]; texels];
     let mut source_sizes = Vec::new();
-    let mut layer_density = 0.0_f32;
+    let mut texture_density = 0.0_f32;
     for texel in 0..texels {
         let i = owner[texel];
         if i == u32::MAX {
@@ -1303,9 +1272,9 @@ fn sample_chart(
             for sx in 0..samples {
                 let offset = |s: u32| (s as f32 + 0.5) / samples as f32;
                 let bary = closest_bary(Vec3::new(x + offset(sx), y + offset(sy), 0.0), a, b, c);
-                let (color, source_size, image_density) =
-                    source.color_at(index, pa * bary[0] + pb * bary[1] + pc * bary[2], normal);
-                layer_density = layer_density.max(image_density);
+                let (color, source_size, density_at_point) =
+                    source.color_at(index, pa * bary[0] + pb * bary[1] + pc * bary[2], normal, pass);
+                texture_density = texture_density.max(density_at_point);
                 for k in 0..3 {
                     sum[k] += color[k];
                 }
@@ -1316,7 +1285,7 @@ fn sample_chart(
         }
         colors[texel] = sum.map(|v| v / (samples * samples) as f32);
     }
-    Tile { width, height, colors, distance, source_sizes, layer_density }
+    Tile { width, height, colors, distance, source_sizes, texture_density }
 }
 
 /// How much atlas a chart needs.
@@ -1399,6 +1368,7 @@ struct Unique {
     source: Source,
     welded: Welded,
     log: Vec<Collapse>,
+    smoothing: Option<f32>,
     /// How many of the input objects are this part.
     copies: usize,
 }
@@ -1456,10 +1426,11 @@ pub fn bake(
 
     let budgeted = max_triangles.is_some();
     let uniques: Vec<Unique> = parallel_map(&representatives, |_, copies| {
-        let source = Source::new(objects[copies[0]]);
+        let obj = objects[copies[0]];
+        let source = Source::new(obj);
         let welded = weld(&source);
         let log = Simplifier::new(&welded).run(if budgeted { f64::INFINITY } else { free });
-        Unique { source, welded, log, copies: copies.len() }
+        Unique { source, welded, log, smoothing: obj.smoothing(), copies: copies.len() }
     });
 
     // One error threshold for the whole model: take the cheapest collapses anywhere until
@@ -1584,8 +1555,8 @@ pub fn bake(
         // Small charts are still looked at closely enough to see whether they are painted.
         let span = chart.extent.max_element().max(1e-9);
         let density = probe.max(8.0 / span).min(probe * 64.0).min(size as f32 / span);
-        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, 0, 1);
-        let detail = if tile.layer_density > 0.0 { Detail::Painted } else { chart_detail(&tile) };
+        let mut tile = sample_chart(&part.low, chart, &uniques[u].source, &part.index, density, Pass::Probe, 1);
+        let detail = if tile.texture_density > 0.0 { Detail::Painted } else { chart_detail(&tile) };
         let sizes = &mut tile.source_sizes;
         let wanted = if sizes.is_empty() {
             density
@@ -1595,7 +1566,8 @@ pub fn bake(
             let (_, fine, _) = sizes.select_nth_unstable_by(third, f32::total_cmp);
             TEXELS_PER_SOURCE_EDGE / fine.max(1e-9)
         };
-        let wanted = wanted.max(tile.layer_density);
+        let max_density = (size.saturating_sub(2 * MARGIN).max(1) as f32) / span;
+        let wanted = wanted.max(tile.texture_density).min(max_density);
         (detail, if detail == Detail::Smooth { wanted * 0.5 } else { wanted })
     });
 
@@ -1629,6 +1601,21 @@ pub fn bake(
         }
     } else {
         let (mut low, mut high) = (0.0_f32, 1.0_f32);
+        // If `high` still exceeds the atlas even after many halvings, find a working lower bound first.
+        let mut probe_share = 0.5_f32;
+        for _ in 0..32 {
+            match layout(probe_share, size) {
+                Some(found) => {
+                    places = found;
+                    low = probe_share;
+                    break;
+                }
+                None => {
+                    high = probe_share;
+                    probe_share *= 0.5;
+                }
+            }
+        }
         for _ in 0..20 {
             let middle = (low + high) * 0.5;
             match layout(middle, size) {
@@ -1686,7 +1673,7 @@ pub fn bake(
     let samples = if share < 0.99 { 2 } else { 1 };
     let tiles = parallel_map(&to_sample, |_, &(u, c, chart_density, _)| {
         let part = &unwrapped[u];
-        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, MARGIN, samples)
+        sample_chart(&part.low, &part.charts[c], &uniques[u].source, &part.index, chart_density, Pass::Colour, samples)
     });
     for (tile, &(_, _, _, (x, y))) in tiles.iter().zip(&to_sample) {
         for row in 0..tile.height {
@@ -1718,7 +1705,7 @@ pub fn bake(
 
     // Vertices: one per (position, chart, shading normal).
     let built: Vec<BakedPart> = parallel_map(&unwrapped, |u, part| {
-        build_part(part, &chart_places[u], uniques[u].source.scale, size as f32)
+        build_part(part, &chart_places[u], uniques[u].source.scale, uniques[u].smoothing, size as f32)
     });
     let collision_parts = if keep_collision {
         object_unique.iter().map(|&u| {
@@ -1773,13 +1760,26 @@ fn dilate(pixels: &mut [[u8; 3]], filled: &mut [bool], side: usize) {
     }
 }
 
-fn build_part(part: &Unwrapped, places: &[(Vec2, f32)], scale: Vec3, size: f32) -> BakedPart {
+fn build_part(
+    part: &Unwrapped,
+    places: &[(Vec2, f32)],
+    scale: Vec3,
+    smoothing: Option<f32>,
+    size: f32,
+) -> BakedPart {
     let low = &part.low;
     let normals: Vec<Vec3> = (0..low.tris.len() as u32).map(|t| triangle_normal(low, t)).collect();
-    let mut around: Vec<Vec<u32>> = vec![Vec::new(); low.positions.len()];
-    for (t, tri) in low.tris.iter().enumerate() {
-        for &v in tri {
-            around[v as usize].push(t as u32);
+    let crease_cos = smoothing.map(|angle| angle.to_radians().cos());
+    let mut around: Vec<Vec<u32>> = if crease_cos.is_some() {
+        vec![Vec::new(); low.positions.len()]
+    } else {
+        Vec::new()
+    };
+    if crease_cos.is_some() {
+        for (t, tri) in low.tris.iter().enumerate() {
+            for &v in tri {
+                around[v as usize].push(t as u32);
+            }
         }
     }
     let mut out = BakedPart::default();
@@ -1790,16 +1790,21 @@ fn build_part(part: &Unwrapped, places: &[(Vec2, f32)], scale: Vec3, size: f32) 
             let face = normals[t as usize].try_normalize().unwrap_or(Vec3::Y);
             for k in 0..3 {
                 let v = low.tris[t as usize][k];
-                // Smooth across gentle edges, hard across sharp ones; weighted by area.
-                let mut normal = Vec3::ZERO;
-                for &other in &around[v as usize] {
-                    let n = normals[other as usize];
-                    if n.try_normalize().is_some_and(|unit| unit.dot(face) >= CREASE_COS) {
-                        normal += n;
+                let normal = if let Some(threshold) = crease_cos {
+                    // Smooth across gentle edges, hard across sharp ones; weighted by area.
+                    let mut sum = Vec3::ZERO;
+                    for &other in &around[v as usize] {
+                        let n = normals[other as usize];
+                        if n.try_normalize().is_some_and(|unit| unit.dot(face) >= threshold) {
+                            sum += n;
+                        }
                     }
-                }
+                    sum.try_normalize().unwrap_or(face)
+                } else {
+                    face
+                };
                 // Back to the part's local space, where normals scale inversely to lengths.
-                let normal = (normal.try_normalize().unwrap_or(face) * scale).try_normalize().unwrap_or(face);
+                let normal = (normal * scale).try_normalize().unwrap_or(face);
                 let key = (v, c as u32, normal.to_array().map(|x| (x * 16000.0) as i16));
                 let index = *lookup.entry(key).or_insert_with(|| {
                     out.positions.push((low.positions[v as usize] / scale).to_array());
@@ -1867,9 +1872,9 @@ pub(crate) mod tests {
         let scene = striped_block();
         let source = Source::new(&scene.objects[0]);
         let index = Bvh::new(&source.positions, &source.tris);
-        let (red, size, _) = source.color_at(&index, Vec3::new(0.6, -0.4, 0.1), Vec3::X);
-        let (blue, _, _) = source.color_at(&index, Vec3::new(0.6, -0.1, 0.1), Vec3::X);
-        let (grey, _, _) = source.color_at(&index, Vec3::new(-0.7, 0.0, 0.0), Vec3::NEG_X);
+        let (red, size, _) = source.color_at(&index, Vec3::new(0.6, -0.4, 0.1), Vec3::X, Pass::Colour);
+        let (blue, _, _) = source.color_at(&index, Vec3::new(0.6, -0.1, 0.1), Vec3::X, Pass::Colour);
+        let (grey, _, _) = source.color_at(&index, Vec3::new(-0.7, 0.0, 0.0), Vec3::NEG_X, Pass::Colour);
         assert!((size - 1.0 / 16.0).abs() < 1e-4, "{size}");
         // A ray from inside the block is stopped; one from outside pointing away is not.
         assert!(index.blocked(&source.positions, Vec3::ZERO, Vec3::new(0.3, 0.2, 0.9)));
@@ -1877,6 +1882,61 @@ pub(crate) mod tests {
         assert!(red[0] > 0.9 && red[2] < 0.1, "{red:?}");
         assert!(blue[2] > 0.9 && blue[0] < 0.1, "{blue:?}");
         assert!((grey[0] - 0.8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn patterns_use_local_coordinates_and_sit_under_image_layers() {
+        let mut wall = SceneObject::new_mesh(1, "Wall", Mesh::cube(1.0), [1.0, 0.0, 0.0]);
+        wall.pattern = ProceduralPattern::Bricks;
+        wall.secondary_color = [0.0, 0.0, 1.0];
+        wall.texture_scale = 2.0;
+        wall.transform.scale = Vec3::new(-3.0, 2.0, 0.01);
+        wall.transform.rotation_deg.y = 90.0;
+        wall.textures.push(TextureLayer {
+            name: "Wash".into(),
+            image: std::sync::Arc::new(crate::texture::TextureImage::new(1, 1, vec![0, 255, 0, 255]).unwrap()),
+            origin: Vec3::new(-0.5, 0.5, 0.5),
+            u_axis: Vec3::X,
+            v_axis: Vec3::NEG_Y * 0.5,
+            depth: 0.01,
+            opacity: 0.5,
+        });
+        let source = Source::new(&wall);
+        let index = Bvh::new(&source.positions, &source.tris);
+        let sample = |x, y| source.color_at(&index, Vec3::new(x, y, 0.5) * source.scale, Vec3::Z, Pass::Colour);
+        // Horizontal joints at y = ±0.25 in local space. Only the top half has the wash.
+        let (washed, _, density) = sample(0.17, 0.25);
+        assert!(Vec3::from(washed).abs_diff_eq(Vec3::new(0.0, 0.5, 0.5), 1e-5));
+        assert!((density - 64.0).abs() < 1e-4, "wall thickness must not affect density");
+        assert!(Vec3::from(sample(0.17, -0.25).0).abs_diff_eq(Vec3::Z, 1e-5));
+        assert!(sample(0.17, -0.125).0[0] > 0.8);
+    }
+
+    #[test]
+    fn only_matching_patterns_share_atlas_space() {
+        let mut tile = SceneObject::new_mesh(1, "Tile", Mesh::plane(1.0, 1), [1.0, 0.0, 0.0]);
+        let plain = source_key(&tile);
+        tile.secondary_color = [0.0, 0.0, 1.0];
+        assert_eq!(plain, source_key(&tile));
+        tile.pattern = ProceduralPattern::Checker;
+        let mut copy = tile.clone();
+        copy.transform.translation = Vec3::X;
+        copy.transform.rotation_deg.y = 90.0;
+        let mut other = copy.clone();
+        other.secondary_color = [0.0, 1.0, 0.0];
+        let mut fine = tile.clone();
+        fine.texture_scale *= 2.0;
+        let mut bricks = tile.clone();
+        bricks.pattern = ProceduralPattern::Bricks;
+        let baked = bake(&[&tile, &copy, &other, &fine, &bricks], None, 512, false, false).unwrap();
+        assert_eq!(baked.parts[0].uvs, baked.parts[1].uvs);
+        for part in &baked.parts[2..] {
+            assert_ne!(baked.parts[0].uvs, part.uvs);
+        }
+        let atlas = image::load_from_memory(&baked.png).unwrap().to_rgb8();
+        for color in [[255, 0, 0], [0, 255, 0], [0, 0, 255]] {
+            assert!(atlas.pixels().filter(|p| p.0 == color).count() > 100, "{color:?}");
+        }
     }
 
     #[test]
@@ -1970,5 +2030,81 @@ pub(crate) mod tests {
             assert!(part.normals.iter().all(|n| (Vec3::from(*n).length() - 1.0).abs() < 1e-3));
         }
         assert!(bake(&parts, None, 16, false, false).is_err());
+    }
+
+    #[test]
+    fn simplify_preserves_unclamped_paint_colors_and_borders() {
+        // Simulate a dark part (base 0.2) where half of the +X side was painted white (multiplier 5.0).
+        let mut mesh = Mesh::cube(1.0);
+        for _ in 0..2 {
+            mesh.selected_faces = (0..mesh.faces.len()).collect();
+            mesh.subdivide_or_loop_cut();
+        }
+        let colors: Vec<[f32; 3]> = mesh
+            .positions
+            .iter()
+            .map(|p| if p.x > 0.49 && p.y > 0.0 { [5.0, 5.0, 5.0] } else { [1.0, 1.0, 1.0] })
+            .collect();
+        mesh.colors = colors.into();
+        let simplified = simplify(&mesh, 24);
+        assert!(
+            simplified.mesh.colors.iter().any(|c| c[0] > 4.5 && c[1] > 4.5 && c[2] > 4.5),
+            "unclamped bright paint_faces multipliers must survive simplify"
+        );
+    }
+
+    #[test]
+    fn weld_does_not_collapse_mesh_with_sliver_triangle() {
+        let mut mesh = Mesh::cube(10.0);
+        let base = mesh.positions.len();
+        let positions = &mut *mesh.positions;
+        positions.push(Vec3::new(0.0, 0.0, 0.0));
+        positions.push(Vec3::new(1.0e-19, 0.0, 0.0));
+        positions.push(Vec3::new(0.0, 10.0, 0.0));
+        mesh.colors.extend([[1.0; 3]; 3]);
+        mesh.faces.push(vec![base, base + 1, base + 2]);
+        let obj = SceneObject::new_mesh(0, "Sliver", mesh, [1.0; 3]);
+        let source = Source::new(&obj);
+        let welded = weld(&source);
+        // The 10m cube's 12 triangles must all survive intact.
+        assert!(welded.tris.len() >= 12, "only {} tris survived", welded.tris.len());
+        assert!(welded.positions.len() >= 8, "only {} verts survived", welded.positions.len());
+    }
+
+    #[test]
+    fn bake_respects_flat_shading_and_does_not_collapse_high_density_charts() {
+        let mut scene = Scene::empty();
+        scene.add_mesh_object("FlatBall", Mesh::sphere(1.0, 16, 12), [0.8, 0.4, 0.2]);
+        scene.objects[0].flat_shading = true;
+        scene.add_mesh_object("SmoothBall", Mesh::sphere(1.0, 16, 12), [0.8, 0.4, 0.2]);
+        scene.objects[1].flat_shading = false;
+        scene.objects[1].sharp_angle = 80.0;
+        let parts: Vec<&SceneObject> = scene.objects.iter().collect();
+        let baked = bake(&parts, None, 128, false, false).unwrap();
+        // Flat and smooth copies must not share the same baked vertex normals.
+        assert!(
+            baked.parts[0].positions.len() > baked.parts[1].positions.len(),
+            "flat={} should split more vertices than smooth={}",
+            baked.parts[0].positions.len(),
+            baked.parts[1].positions.len()
+        );
+
+        // A painted mesh with a tiny high-density texture layer on a large face must not collapse
+        // `detail` to 0.0 during the atlas packing search.
+        let mut decal_scene = striped_block();
+        let tiny_img = std::sync::Arc::new(
+            crate::texture::TextureImage::new(64, 64, vec![255; 64 * 64 * 4]).unwrap(),
+        );
+        decal_scene.objects[0].textures.push(TextureLayer {
+            name: "Tiny".into(),
+            image: tiny_img,
+            origin: Vec3::new(0.5, 0.00001, -0.00001),
+            u_axis: Vec3::new(0.0, 0.0, 0.00002),
+            v_axis: Vec3::new(0.0, -0.00002, 0.0),
+            depth: 0.05,
+            opacity: 1.0,
+        });
+        let baked_decal = bake(&[&decal_scene.objects[0]], None, 128, false, false).unwrap();
+        assert!(baked_decal.detail > 0.0, "atlas packing must not collapse detail to 0");
     }
 }
