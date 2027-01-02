@@ -77,7 +77,7 @@ impl Pattern {
             WoodGrain => {
                 let warp = fbm3(p * 1.5) * 0.65;
                 let radial = (p.xz() + warp).length() * 4.5;
-                let rings = smoothstep(-0.6, 0.6, (radial * 6.28318).sin());
+                let rings = smoothstep(-0.6, 0.6, (radial * std::f32::consts::TAU).sin());
                 let fibers = (noise3d(p * Vec3::new(12.0, 2.5, 12.0)) - 0.5) * 0.12;
                 (base.lerp(second, rings * 0.75) + fibers).clamp(Vec3::ZERO, Vec3::ONE)
             }

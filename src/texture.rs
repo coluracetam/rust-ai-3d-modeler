@@ -422,8 +422,8 @@ mod tests {
         assert!(layer.sample(Vec3::new(0.7, 0.25, 0.5), Vec3::Z).is_none());
         // The transparent pixel leaves the part's colour alone; the red one replaces it.
         let base = [0.2, 0.3, 0.4];
-        assert_eq!(apply_layers(&[layer.clone()], base, Vec3::new(0.25, -0.25, 0.5), Vec3::Z), base);
-        assert_eq!(apply_layers(&[layer.clone()], base, Vec3::new(-0.25, 0.25, 0.5), Vec3::Z), [1.0, 0.0, 0.0]);
+        assert_eq!(apply_layers(std::slice::from_ref(&layer), base, Vec3::new(0.25, -0.25, 0.5), Vec3::Z), base);
+        assert_eq!(apply_layers(std::slice::from_ref(&layer), base, Vec3::new(-0.25, 0.25, 0.5), Vec3::Z), [1.0, 0.0, 0.0]);
         assert!((layer.texel_size() - 0.5).abs() < 1e-6);
     }
 

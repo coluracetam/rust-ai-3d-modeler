@@ -179,7 +179,7 @@ mod tests {
         let capture = |path: &str| IpcResponse::success("Rendered", json!({ "path": path }));
 
         for tool in ["capture_viewport", "capture_views", "capture_studio"] {
-            assert_eq!(captured_files(tool, &capture(&small)), [small.clone()]);
+            assert_eq!(captured_files(tool, &capture(&small)), std::slice::from_ref(&small));
         }
         assert_eq!(size(&picture(&small).unwrap()), (320, 200));
         assert_eq!(size(&picture(&large).unwrap()), (1568, 500), "large pictures are shrunk");
