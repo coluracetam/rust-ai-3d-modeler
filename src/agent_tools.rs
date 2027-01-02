@@ -1553,7 +1553,7 @@ pub fn dispatch(
                 };
                 tri!(render_text(text, px_w.round() as u32, px_h.round() as u32, &style))
             } else {
-                return Some(IpcResponse::error("Give image_path (a PNG file) or text"));
+                return Some(IpcResponse::error("Give image_path (a PNG, JPEG or WebP file) or text"));
             };
             // "contain" keeps the picture's proportions, centred in the rectangle.
             let contain = match args["fit"].as_str().map(|s| s.trim().to_lowercase()).as_deref() {

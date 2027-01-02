@@ -964,7 +964,7 @@
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>
 </tbody></table></div>
 <h3 id="set_texture"><code>set_texture</code></h3>
-<p>Put an image or a line of text on a part WITHOUT adding geometry: book titles, labels, signs, posters, dials, logos. The image is projected onto one side of the part, so the mesh can stay a plain box. Give text (drawn to fit; \n for a new line) or image_path (a PNG). Place it with side (of the part's bounding box, seen from outside), or on the selected faces (no side), optionally narrowed with region, or with an explicit origin/u/v rectangle in the part's local space. Up to 4 layers per part; reusing a layer name replaces it; clear: true removes layers. Use this instead of subdividing a part to paint detail.</p>
+<p>Put an image or a line of text on a part WITHOUT adding geometry: book titles, labels, signs, posters, dials, logos. The image is projected onto one side of the part, so the mesh can stay a plain box. Give text (drawn to fit; \n for a new line) or image_path (PNG, JPEG or WebP). Place it with side (of the part's bounding box, seen from outside), or on the selected faces (no side), optionally narrowed with region, or with an explicit origin/u/v rectangle in the part's local space. Up to 4 layers per part; reusing a layer name replaces it; clear: true removes layers. Use this instead of subdividing a part to paint detail.</p>
 <div class="wide"><table class="arguments">
 <thead><tr><th>Argument</th><th>Takes</th><th>Meaning</th></tr></thead>
 <tbody>
@@ -973,7 +973,7 @@
 <tr><td><code>clear</code></td><td>true or false</td><td>Remove all layers, or only <code>layer</code>.</td></tr>
 <tr><td><code>depth</code></td><td>number</td><td>How far behind and in front of the image plane it reaches. Raise it for a curved surface.</td></tr>
 <tr><td><code>fit</code></td><td><code>stretch</code>, <code>contain</code></td><td>contain keeps an image's proportions, centred (default stretch).</td></tr>
-<tr><td><code>image_path</code></td><td>text</td><td>PNG file to use instead of text.</td></tr>
+<tr><td><code>image_path</code></td><td>text</td><td>PNG, JPEG or WebP image file to use instead of text.</td></tr>
 <tr><td><code>layer</code></td><td>text</td><td>Layer name (default: the text). Reuse it to replace that layer.</td></tr>
 <tr><td><code>name</code></td><td>text</td><td>The part, by its name. Give this or its number.</td></tr>
 <tr><td><code>object_id</code></td><td>whole number</td><td>The part, by its number.</td></tr>

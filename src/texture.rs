@@ -30,15 +30,15 @@ impl TextureImage {
         Ok(Self { width, height, rgba })
     }
 
-    /// Reads a PNG file, shrinking it to `MAX_IMAGE_SIDE` if it is larger.
+    /// Reads a PNG, JPEG, or WebP file, shrinking it to `MAX_IMAGE_SIDE` if it is larger.
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let reader = image::ImageReader::open(path)
-            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?
+        let err = |e: &dyn std::fmt::Display| format!("Could not read {} as an image: {e}", path.display());
+        let (w, h) = image::ImageReader::open(path)
+            .map_err(|e| err(&e))?
             .with_guessed_format()
-            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
-        let (w, h) = reader
+            .map_err(|e| err(&e))?
             .into_dimensions()
-            .map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+            .map_err(|e| err(&e))?;
         const MAX_LOAD_SIDE: u32 = 16384;
         const MAX_LOAD_PIXELS: u64 = 8192 * 8192;
         if w == 0 || h == 0 || w > MAX_LOAD_SIDE || h > MAX_LOAD_SIDE || (w as u64) * (h as u64) > MAX_LOAD_PIXELS {
@@ -47,7 +47,15 @@ impl TextureImage {
                 path.display()
             ));
         }
-        let image = image::open(path).map_err(|e| format!("Could not read {} as a PNG image: {e}", path.display()))?;
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|e| err(&e))?
+            .with_guessed_format()
+            .map_err(|e| err(&e))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_LOAD_SIDE);
+        limits.max_image_height = Some(MAX_LOAD_SIDE);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|e| err(&e))?;
         let image = if image.width().max(image.height()) > MAX_IMAGE_SIDE {
             image.thumbnail(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)
         } else {
@@ -509,5 +517,48 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded, Ok((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)));
         assert!(refused.unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn load_reads_jpeg_and_webp_images() {
+        let dir = std::env::temp_dir().join(format!("rust_modeler_img_formats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let color = [210u8, 60, 40];
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb(color));
+        let jpg_path = dir.join("sample.jpg");
+        let no_ext_path = dir.join("sample_no_ext");
+        rgb.save_with_format(&jpg_path, image::ImageFormat::Jpeg).unwrap();
+        std::fs::copy(&jpg_path, &no_ext_path).unwrap();
+
+        let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 180, 90, 255]));
+        let webp_path = dir.join("sample.webp");
+        let mut webp_file = std::fs::File::create(&webp_path).unwrap();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp_file)
+            .encode(&rgba, 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        drop(webp_file);
+
+        for path in [&jpg_path, &no_ext_path] {
+            let loaded = TextureImage::load(path).unwrap();
+            assert_eq!((loaded.width, loaded.height), (4, 4));
+            for c in 0..3 {
+                assert!(
+                    (loaded.rgba[c] as i32 - color[c] as i32).abs() <= 12,
+                    "JPEG channel {c} mismatch for {}: got {}, expected {}",
+                    path.display(),
+                    loaded.rgba[c],
+                    color[c]
+                );
+            }
+            assert_eq!(loaded.rgba[3], 255);
+        }
+
+        let loaded_webp = TextureImage::load(&webp_path).unwrap();
+        assert_eq!((loaded_webp.width, loaded_webp.height), (4, 4));
+        assert_eq!(&loaded_webp.rgba[0..4], &[40, 180, 90, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
