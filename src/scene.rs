@@ -666,6 +666,141 @@ fn default_next_comment_id() -> u64 {
     1
 }
 
+fn default_key_dir() -> [f32; 3] {
+    [0.6, 0.85, 0.5]
+}
+
+fn default_key_color() -> [f32; 3] {
+    [0.92, 0.90, 0.86]
+}
+
+fn default_fill_color() -> [f32; 3] {
+    [0.65, 0.75, 0.90]
+}
+
+fn default_fill_intensity() -> f32 {
+    0.35
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_shadow_strength() -> f32 {
+    0.65
+}
+
+/// Per-scene studio lighting, tone mapping exposure, shadows, and backface inspection settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LightingSettings {
+    #[serde(default = "default_key_dir")]
+    pub key_direction: [f32; 3],
+    #[serde(default = "default_key_color")]
+    pub key_color: [f32; 3],
+    #[serde(default = "default_one")]
+    pub key_intensity: f32,
+    #[serde(default = "default_fill_color")]
+    pub fill_color: [f32; 3],
+    #[serde(default = "default_fill_intensity")]
+    pub fill_intensity: f32,
+    #[serde(default = "default_one")]
+    pub ambient_intensity: f32,
+    #[serde(default = "default_one")]
+    pub exposure: f32,
+    #[serde(default = "default_true")]
+    pub shadows: bool,
+    #[serde(default = "default_shadow_strength")]
+    pub shadow_strength: f32,
+    #[serde(default)]
+    pub show_backfaces: bool,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self {
+            key_direction: default_key_dir(),
+            key_color: default_key_color(),
+            key_intensity: default_one(),
+            fill_color: default_fill_color(),
+            fill_intensity: default_fill_intensity(),
+            ambient_intensity: default_one(),
+            exposure: default_one(),
+            shadows: default_true(),
+            shadow_strength: default_shadow_strength(),
+            show_backfaces: false,
+        }
+    }
+}
+
+impl LightingSettings {
+    pub fn preset(name: &str) -> Result<Self, String> {
+        match name.trim().to_lowercase().as_str() {
+            "studio" => Ok(Self::default()),
+            "warm" | "sunset" => Ok(Self {
+                key_direction: [0.85, 0.45, 0.40],
+                key_color: [1.0, 0.78, 0.56],
+                key_intensity: 1.25,
+                fill_color: [0.45, 0.58, 0.88],
+                fill_intensity: 0.32,
+                ambient_intensity: 0.9,
+                exposure: 1.0,
+                shadows: true,
+                shadow_strength: 0.7,
+                show_backfaces: false,
+            }),
+            "cool" | "overcast" => Ok(Self {
+                key_direction: [0.35, 0.92, 0.35],
+                key_color: [0.82, 0.90, 1.0],
+                key_intensity: 0.95,
+                fill_color: [0.72, 0.82, 0.96],
+                fill_intensity: 0.48,
+                ambient_intensity: 1.25,
+                exposure: 1.0,
+                shadows: true,
+                shadow_strength: 0.45,
+                show_backfaces: false,
+            }),
+            "dramatic" | "rim" => Ok(Self {
+                key_direction: [0.90, 0.45, -0.25],
+                key_color: [1.0, 0.95, 0.88],
+                key_intensity: 1.45,
+                fill_color: [0.42, 0.52, 0.78],
+                fill_intensity: 0.16,
+                ambient_intensity: 0.55,
+                exposure: 1.05,
+                shadows: true,
+                shadow_strength: 0.85,
+                show_backfaces: false,
+            }),
+            "flat" | "inspection" => Ok(Self {
+                key_direction: [0.4, 0.9, 0.5],
+                key_color: [0.95, 0.95, 0.95],
+                key_intensity: 0.8,
+                fill_color: [0.9, 0.9, 0.9],
+                fill_intensity: 0.6,
+                ambient_intensity: 1.3,
+                exposure: 1.0,
+                shadows: false,
+                shadow_strength: 0.0,
+                show_backfaces: false,
+            }),
+            other => Err(format!(
+                "Unknown lighting preset '{other}'. Use studio, warm, cool, dramatic or flat."
+            )),
+        }
+    }
+
+    pub fn normalized_key_dir(&self) -> Vec3 {
+        Vec3::from(self.key_direction)
+            .try_normalize()
+            .unwrap_or_else(|| Vec3::new(0.6, 0.85, 0.5).normalize())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     #[serde(default = "default_project_name")]
@@ -676,6 +811,8 @@ pub struct Scene {
     pub last_camera: Option<crate::camera::OrbitCamera>,
     #[serde(default = "default_units")]
     pub units: String,
+    #[serde(default)]
+    pub lighting: LightingSettings,
     /// The id of the library asset that this whole model is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_asset: Option<String>,
@@ -765,6 +902,7 @@ impl Default for Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            lighting: LightingSettings::default(),
             library_asset: None,
             library_place: None,
             revisions: Vec::new(),
@@ -824,6 +962,7 @@ impl Scene {
             project_path: None,
             last_camera: None,
             units: default_units(),
+            lighting: LightingSettings::default(),
             library_asset: None,
             library_place: None,
             revisions: Vec::new(),
@@ -979,6 +1118,18 @@ impl Scene {
             if c.resolved {
                 c.status = CommentStatus::Accepted;
             }
+        }
+        let l = &mut self.lighting;
+        if l.key_direction.iter().any(|v| !v.is_finite())
+            || l.key_color.iter().any(|v| !v.is_finite())
+            || l.fill_color.iter().any(|v| !v.is_finite())
+            || !l.key_intensity.is_finite()
+            || !l.fill_intensity.is_finite()
+            || !l.ambient_intensity.is_finite()
+            || !l.exposure.is_finite()
+            || !l.shadow_strength.is_finite()
+        {
+            *l = LightingSettings::default();
         }
         // Migrates full-scene revision snapshots from older projects.
         self.prune_revision_geometry();

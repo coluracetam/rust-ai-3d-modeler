@@ -32,7 +32,7 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
     ("Change how a part is made", "Make parts with a script, and change parts that remember how they were made. They do until their mesh is edited.", &[
         "run_geometry_script", "update_part_recipe", "set_modifiers", "add_modifier", "remove_modifier", "apply_modifiers",
     ]),
-    ("Colour and texture", "", &["set_material", "paint_faces", "set_texture"]),
+    ("Colour and texture", "", &["set_material", "paint_faces", "set_texture", "set_lighting"]),
     ("Select", "", &["select_object", "select_faces", "clear_selection"]),
     ("Projects and files", "", &[
         "new_project", "open_project", "save_project", "list_projects", "import_model", "export_model",

@@ -494,7 +494,7 @@ pub fn is_geometry_tool(tool: &str) -> bool {
 /// Whether this command, or one in this batch, does something in the scene that the user should see.
 /// Answers to comments and library commands do not.
 pub fn works_on_scene(req: &IpcRequest) -> bool {
-    let works = |tool: &str| is_geometry_tool(tool) || matches!(tool, "begin_revision" | "finish_revision");
+    let works = |tool: &str| is_geometry_tool(tool) || matches!(tool, "begin_revision" | "finish_revision" | "set_lighting");
     match req.args["commands"].as_array() {
         Some(commands) if req.tool == "batch" => commands.iter().any(|c| c["tool"].as_str().is_some_and(works)),
         _ => works(&req.tool),
@@ -2330,6 +2330,83 @@ fn dispatch(
             let mut view = describe_view(camera, *shading, *show_wireframe, *show_grid);
             view["mode"] = json!(scene.mode.label());
             IpcResponse::success("Updated camera and viewport settings", view)
+        }
+
+        "set_lighting" => {
+            let mut next = scene.lighting.clone();
+            let mut changed = false;
+            if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+                next = match crate::scene::LightingSettings::preset(preset) {
+                    Ok(p) => p,
+                    Err(e) => return IpcResponse::error(e),
+                };
+                changed = true;
+            }
+            if !args["key_direction"].is_null() {
+                let d = parse_vec3(&args["key_direction"], Vec3::ZERO);
+                if !d.is_finite() || d.length_squared() < 1e-6 {
+                    return IpcResponse::error("key_direction must be a finite non-zero vector");
+                }
+                next.key_direction = d.normalize().to_array();
+                changed = true;
+            }
+            if !args["key_color"].is_null() {
+                next.key_color = parse_color(&args["key_color"], next.key_color);
+                changed = true;
+            }
+            if let Some(v) = args.get("key_intensity").and_then(|v| v.as_f64()) {
+                next.key_intensity = (v as f32).clamp(0.0, 4.0);
+                changed = true;
+            }
+            if !args["fill_color"].is_null() {
+                next.fill_color = parse_color(&args["fill_color"], next.fill_color);
+                changed = true;
+            }
+            if let Some(v) = args.get("fill_intensity").and_then(|v| v.as_f64()) {
+                next.fill_intensity = (v as f32).clamp(0.0, 2.0);
+                changed = true;
+            }
+            if let Some(v) = args.get("ambient_intensity").and_then(|v| v.as_f64()) {
+                next.ambient_intensity = (v as f32).clamp(0.0, 2.0);
+                changed = true;
+            }
+            if let Some(v) = args.get("exposure").and_then(|v| v.as_f64()) {
+                next.exposure = (v as f32).clamp(0.25, 4.0);
+                changed = true;
+            }
+            if let Some(v) = args.get("shadows").and_then(|v| v.as_bool()) {
+                next.shadows = v;
+                changed = true;
+            }
+            if let Some(v) = args.get("shadow_strength").and_then(|v| v.as_f64()) {
+                next.shadow_strength = (v as f32).clamp(0.0, 1.0);
+                changed = true;
+            }
+            if let Some(v) = args.get("show_backfaces").and_then(|v| v.as_bool()) {
+                next.show_backfaces = v;
+                changed = true;
+            }
+            if !changed {
+                return IpcResponse::error("Nothing to change. Pass a lighting preset or setting.");
+            }
+            history.record("Adjust lighting", scene);
+            scene.lighting = next;
+            let l = &scene.lighting;
+            IpcResponse::success(
+                "Updated scene lighting",
+                json!({
+                    "key_direction": l.key_direction,
+                    "key_color": l.key_color,
+                    "key_intensity": l.key_intensity,
+                    "fill_color": l.fill_color,
+                    "fill_intensity": l.fill_intensity,
+                    "ambient_intensity": l.ambient_intensity,
+                    "exposure": l.exposure,
+                    "shadows": l.shadows,
+                    "shadow_strength": l.shadow_strength,
+                    "show_backfaces": l.show_backfaces,
+                }),
+            )
         }
 
         "undo" | "redo" => {

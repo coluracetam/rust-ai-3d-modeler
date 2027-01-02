@@ -44,8 +44,13 @@ pub fn submit_ui(
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GlobalUniforms {
     pub view_proj: [[f32; 4]; 4],
+    pub light_view_proj: [[f32; 4]; 4],
     pub camera_pos: [f32; 4],
     pub clip_plane: [f32; 4],
+    pub key_light: [f32; 4],
+    pub key_color: [f32; 4],
+    pub fill_color: [f32; 4],
+    pub lighting_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -184,11 +189,14 @@ pub struct Renderer3D {
     pub line_xray_pipeline: wgpu::RenderPipeline,
     background_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_depth_pipeline: wgpu::RenderPipeline,
+    shadow_map_view: wgpu::TextureView,
     shadow_vertex_buffer: wgpu::Buffer,
     /// Split position (0..1 of the viewport width) for before/after wipe comparisons.
     pub compare_split: Option<f32>,
     pub global_buffer: wgpu::Buffer,
     pub global_bind_group: wgpu::BindGroup,
+    shadow_global_bind_group: wgpu::BindGroup,
     pub object_bind_group_layout: wgpu::BindGroupLayout,
     pub identity_line_bind_group: wgpu::BindGroup,
     grid_bind_group: wgpu::BindGroup,
@@ -250,6 +258,7 @@ impl Renderer3D {
     }
 
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+    const SHADOW_MAP_SIZE: u32 = 1024;
     /// Anti-aliasing samples for the 3D pass (resolved before the UI is drawn).
     const SAMPLES: u32 = 4;
 
@@ -267,16 +276,34 @@ impl Renderer3D {
         let global_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Global Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                ],
             });
 
         let object_bind_group_layout =
@@ -312,10 +339,41 @@ impl Renderer3D {
                 ],
             });
 
+        let shadow_map_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Directional Shadow Map"),
+                size: wgpu::Extent3d {
+                    width: Self::SHADOW_MAP_SIZE,
+                    height: Self::SHADOW_MAP_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: Self::DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Shadow Comparison Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
         let global_uniforms = GlobalUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 3.0, 6.0, 1.0],
             clip_plane: [0.0, 0.0, 0.0, 1.0],
+            key_light: [0.6, 0.85, 0.5, 1.0],
+            key_color: [0.92, 0.90, 0.86, 0.35],
+            fill_color: [0.65, 0.75, 0.90, 1.0],
+            lighting_params: [0.0, 1.0, 0.0, 0.01],
         };
 
         let global_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -327,6 +385,39 @@ impl Renderer3D {
         let global_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Global Bind Group"),
             layout: &global_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: global_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
+        let shadow_global_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Shadow Global Bind Group Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let shadow_global_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Shadow Global Bind Group"),
+            layout: &shadow_global_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: global_buffer.as_entire_binding(),
@@ -715,6 +806,43 @@ impl Renderer3D {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Shadow Pipeline Layout"),
+            bind_group_layouts: &[&shadow_global_bind_group_layout, &object_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let shadow_depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Shadow Depth Pipeline"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &vertex_buffers,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: Self::DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let w = width.max(1);
         let h = height.max(1);
         let depth_texture_view = Self::create_depth_view(device, w, h);
@@ -735,10 +863,13 @@ impl Renderer3D {
             line_xray_pipeline,
             background_pipeline,
             shadow_pipeline,
+            shadow_depth_pipeline,
+            shadow_map_view,
             shadow_vertex_buffer,
             compare_split: None,
             global_buffer,
             global_bind_group,
+            shadow_global_bind_group,
             object_bind_group_layout,
             identity_line_bind_group,
             grid_bind_group,
@@ -1331,6 +1462,21 @@ impl Renderer3D {
         ))
     }
 
+    fn compute_light_view_proj(min: Vec3, max: Vec3, key_dir: Vec3) -> (Mat4, f32) {
+        if !(min.x <= max.x) || !min.is_finite() || !max.is_finite() {
+            return (Mat4::IDENTITY, 0.01);
+        }
+        let center = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(0.5);
+        let extent = radius * 1.15;
+        let light_pos = center + key_dir * (radius * 2.5);
+        let up = if key_dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+        let light_view = Mat4::look_at_rh(light_pos, center, up);
+        let light_proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 0.05, radius * 5.0);
+        let world_texel = (2.0 * extent) / Self::SHADOW_MAP_SIZE as f32;
+        (light_proj * light_view, world_texel)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
@@ -1345,13 +1491,6 @@ impl Renderer3D {
         hover_preview: Option<(u64, &std::collections::HashSet<usize>)>,
     ) {
         let eye = camera.eye();
-        let global_u = GlobalUniforms {
-            view_proj: camera.view_proj_matrix().to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            clip_plane: scene.clip_plane.unwrap_or([0.0, 0.0, 0.0, 1.0]),
-        };
-        queue.write_buffer(&self.global_buffer, 0, bytemuck::cast_slice(&[global_u]));
-
         // Split comparison: "before" on the left of the divider, "after" on the right.
         let Some([vx, vy, vw, vh]) = clamped_viewport(self.viewport, self.depth_size) else {
             let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1440,6 +1579,41 @@ impl Renderer3D {
             bounds_max = bounds_max.max(d.max);
         }
         let shadow = self.show_grid.then(|| self.shadow_bind_group(device, bounds_min, bounds_max)).flatten();
+        let lighting = &scene.lighting;
+        let key_dir = lighting.normalized_key_dir();
+        let (light_view_proj, world_texel) = Self::compute_light_view_proj(bounds_min, bounds_max, key_dir);
+        let has_shadow_casters = lighting.shadows
+            && lighting.shadow_strength > 0.001
+            && bounds_min.x <= bounds_max.x
+            && bounds_min.is_finite()
+            && bounds_max.is_finite()
+            && passes.last().is_some_and(|(d, _)| !d.solid.is_empty());
+        let global_u = GlobalUniforms {
+            view_proj: camera.view_proj_matrix().to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            clip_plane: scene.clip_plane.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            key_light: [key_dir.x, key_dir.y, key_dir.z, lighting.key_intensity],
+            key_color: [
+                lighting.key_color[0],
+                lighting.key_color[1],
+                lighting.key_color[2],
+                lighting.fill_intensity,
+            ],
+            fill_color: [
+                lighting.fill_color[0],
+                lighting.fill_color[1],
+                lighting.fill_color[2],
+                lighting.ambient_intensity,
+            ],
+            lighting_params: [
+                if has_shadow_casters { lighting.shadow_strength.clamp(0.0, 1.0) } else { 0.0 },
+                lighting.exposure.clamp(0.25, 4.0),
+                if lighting.show_backfaces { 1.0 } else { 0.0 },
+                world_texel,
+            ],
+        };
+        queue.write_buffer(&self.global_buffer, 0, bytemuck::cast_slice(&[global_u]));
 
         let mut overlay_line_draws: Vec<PreparedDrawCall> = Vec::new();
         let is_edit_mode = matches!(scene.mode, InteractionMode::EditMesh(_));
@@ -1568,6 +1742,33 @@ impl Renderer3D {
                     vertex_count: ring_lines.len() as u32,
                     bind_group: self.create_line_bind_group(device, Mat4::IDENTITY),
                 });
+            }
+        }
+
+        // 0a. Directional key-light shadow depth pass.
+        if has_shadow_casters && let Some((draws, _)) = passes.last() {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Shadow Map Pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            spass.set_pipeline(&self.shadow_depth_pipeline);
+            spass.set_bind_group(0, &self.shadow_global_bind_group, &[]);
+            for (key, bg) in &draws.solid {
+                if let Some((vb, count)) = self.mesh_cache.get(key).and_then(|m| m.tri_buffer.as_ref()) {
+                    spass.set_bind_group(1, bg, &[]);
+                    spass.set_vertex_buffer(0, vb.slice(..));
+                    spass.draw(0..*count, 0..1);
+                }
             }
         }
 
@@ -2365,5 +2566,79 @@ mod tests {
             submit_ui(&mut painter, &device, &queue, encoder, &view, &triangles, &screen, &output.textures_delta.free);
         }
         assert!(painter.texture(&id).is_none(), "it is released in the end");
+    }
+
+    #[test]
+    fn directional_shadow_map_darkens_occluded_surface() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 1.1;
+        cam.distance = 3.5;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        // Wide ground plane at y = 0 facing up.
+        let floor = scene.add_mesh_object("Floor", crate::mesh::Mesh::plane(8.0, 2), [0.85, 0.85, 0.85]);
+        scene.objects[floor].roughness = 1.0;
+        // Occluder cube sitting along the default key light ray ([0.6, 0.85, 0.5]) above the origin.
+        let blocker = scene.add_mesh_object("Blocker", crate::mesh::Mesh::cube(1.2), [0.5, 0.5, 0.5]);
+        let key = scene.lighting.normalized_key_dir();
+        scene.objects[blocker].transform.translation = key * 2.2;
+
+        scene.lighting.shadows = false;
+        let lit_px = render_views_headless(&[cam.clone()], &scene, ViewportShading::StudioLit, false, false, 96, 96).unwrap()[0]
+            .get_pixel(48, 48)
+            .0;
+
+        scene.lighting.shadows = true;
+        scene.lighting.shadow_strength = 0.85;
+        let shadow_px = render_views_headless(&[cam], &scene, ViewportShading::StudioLit, false, false, 96, 96).unwrap()[0]
+            .get_pixel(48, 48)
+            .0;
+
+        let lit_lum = lit_px[0] as u32 + lit_px[1] as u32 + lit_px[2] as u32;
+        let shadow_lum = shadow_px[0] as u32 + shadow_px[1] as u32 + shadow_px[2] as u32;
+        assert!(
+            shadow_lum + 60 < lit_lum,
+            "expected shadowed ground pixel to be darker: lit={lit_px:?}, shadow={shadow_px:?}"
+        );
+    }
+
+    #[test]
+    fn show_backfaces_tints_flipped_triangles_red() {
+        if headless_device().is_err() {
+            return;
+        }
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 3.0;
+        cam.aspect = 1.0;
+
+        let mut scene = Scene::empty();
+        // Plane rotated so its backface faces the camera (+Z).
+        let idx = scene.add_mesh_object("FlippedPlane", crate::mesh::Mesh::plane(3.0, 1), [0.2, 0.6, 0.9]);
+        scene.objects[idx].transform.rotation_deg = Vec3::new(-90.0, 0.0, 0.0);
+        scene.lighting.shadows = false;
+
+        scene.lighting.show_backfaces = false;
+        let normal_px = render_views_headless(&[cam.clone()], &scene, ViewportShading::StudioLit, false, false, 64, 64).unwrap()[0]
+            .get_pixel(32, 32)
+            .0;
+
+        scene.lighting.show_backfaces = true;
+        let flagged_px = render_views_headless(&[cam], &scene, ViewportShading::StudioLit, false, false, 64, 64).unwrap()[0]
+            .get_pixel(32, 32)
+            .0;
+
+        assert!(
+            flagged_px[0] > normal_px[0].saturating_add(80) && flagged_px[0] > flagged_px[2],
+            "expected backface tint to turn flipped face red: normal={normal_px:?}, flagged={flagged_px:?}"
+        );
     }
 }

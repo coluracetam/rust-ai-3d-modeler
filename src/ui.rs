@@ -5098,6 +5098,36 @@ fn scene_inspect_tab(
                 .on_hover_text("Selection outlines stay visible behind other parts");
             toggle(ui, &mut renderer.ghost_unselected, "Ghost unselected parts")
                 .on_hover_text("Fade everything except the selection");
+            if toggle(ui, &mut scene.lighting.shadows, "Cast shadows")
+                .on_hover_text("Cast directional shadows from the key light")
+                .changed()
+            {
+                state.scene_dirty_for_disk = true;
+            }
+            if toggle(ui, &mut scene.lighting.show_backfaces, "Highlight backfaces")
+                .on_hover_text("Tint back-facing triangles coral-red to spot flipped normals")
+                .changed()
+            {
+                state.scene_dirty_for_disk = true;
+            }
+            ui.add_space(6.0);
+            eyebrow(ui, "Lighting");
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in [
+                    ("studio", "Studio"),
+                    ("warm", "Warm"),
+                    ("cool", "Cool"),
+                    ("dramatic", "Dramatic"),
+                ] {
+                    if quiet_button(ui, label, &format!("Apply the {label} lighting preset"))
+                        && let Ok(mut preset) = crate::scene::LightingSettings::preset(id)
+                    {
+                        preset.show_backfaces = scene.lighting.show_backfaces;
+                        scene.lighting = preset;
+                        state.scene_dirty_for_disk = true;
+                    }
+                }
+            });
             ui.add_space(8.0);
             eyebrow(ui, "Section plane");
             toggle(ui, &mut state.clip_enabled, "Cut the model with a plane");
