@@ -6,6 +6,7 @@ mod bake;
 mod box_select;
 pub mod codec;
 pub mod camera;
+pub mod curves;
 pub mod gizmo;
 pub mod gltf;
 pub mod history;

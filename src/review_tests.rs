@@ -1016,3 +1016,108 @@ fn textured_books_preview() {
     );
     assert!(shot.ok, "{}", shot.message);
 }
+
+#[test]
+fn splines_extrude_holes_and_new_mesh_ops_through_dispatcher() {
+    let mut e = Editor::new();
+    e.scene = Scene::empty();
+
+    // 1) add_extrude with parametric profile_shape, hole, and cap bevel.
+    let ext = e.call(
+        "add_extrude",
+        json!({
+            "name": "Gear",
+            "profile_shape": {"type": "gear", "teeth": 8, "outer_radius": 1.0, "inner_radius": 0.8},
+            "holes": [{"type": "circle", "radius": 0.25, "segments": 12}],
+            "height": 0.3,
+            "bevel_size": 0.03,
+            "bevel_segments": 2
+        }),
+    );
+    assert!(ext.ok, "{}", ext.message);
+    let gear_id = ext.data["object_id"].as_u64().unwrap();
+    let chk = e.call("check_mesh", json!({"object_id": gear_id}));
+    assert!(chk.data["parts"][0]["watertight"].as_bool().unwrap());
+
+    // 2) add_sweep with catmull_rom path + scale_curve + profile_shape.
+    let sw = e.call(
+        "add_sweep",
+        json!({
+            "name": "Branch",
+            "path": [[0, 0, 0], [0.5, 0.8, 0.2], [1.2, 1.5, -0.1], [1.8, 2.0, 0.3]],
+            "curve": "catmull_rom",
+            "curve_steps": 6,
+            "profile_shape": {"type": "polygon", "sides": 8, "radius": 0.15},
+            "scale_curve": [[0.0, 1.2], [0.5, 0.7], [1.0, 0.2]]
+        }),
+    );
+    assert!(sw.ok, "{}", sw.message);
+
+    // 3) add_lathe with bezier profile.
+    let la = e.call(
+        "add_lathe",
+        json!({
+            "name": "Vase",
+            "profile": [[0.0, 0.0], [0.5, 0.0], [0.7, 0.6], [0.3, 1.2]],
+            "curve": "bezier",
+            "curve_steps": 8,
+            "segments": 16
+        }),
+    );
+    assert!(la.ok, "{}", la.message);
+
+    // 4) add_loft with unequal ring counts (auto-resampled).
+    let lf = e.call(
+        "add_loft",
+        json!({
+            "name": "Transition",
+            "sections": [
+                [[-1,0,-1],[1,0,-1],[1,0,1],[-1,0,1]],
+                [[0.8,1,0],[0.4,1,0.7],[-0.4,1,0.7],[-0.8,1,0],[-0.4,1,-0.7],[0.4,1,-0.7]]
+            ]
+        }),
+    );
+    assert!(lf.ok, "{}", lf.message);
+
+    // 5) edit_mesh: bevel_edges, bisect, and solidify.
+    let cube = e.call("add_primitive", json!({"kind": "cube", "name": "Block", "size": 1.0}));
+    let cid = cube.data["object_id"].as_u64().unwrap();
+    let bev = e.call("edit_mesh", json!({"object_id": cid, "operation": "bevel_edges", "width": 0.08, "segments": 2, "angle_deg": 30.0}));
+    assert!(bev.ok, "{}", bev.message);
+    let bis = e.call("edit_mesh", json!({"object_id": cid, "operation": "bisect", "plane_point": [0, 0, 0], "plane_normal": [0, 1, 0], "clear_outer": true, "fill": true}));
+    assert!(bis.ok, "{}", bis.message);
+    assert!(e.call("check_mesh", json!({"object_id": cid})).data["parts"][0]["watertight"].as_bool().unwrap());
+
+    let plane = e.call("add_primitive", json!({"kind": "plane", "name": "Plate", "size": 1.0}));
+    let pid = plane.data["object_id"].as_u64().unwrap();
+    let sol = e.call("edit_mesh", json!({"object_id": pid, "operation": "solidify", "thickness": 0.1}));
+    assert!(sol.ok, "{}", sol.message);
+    assert!(e.call("check_mesh", json!({"object_id": pid})).data["parts"][0]["watertight"].as_bool().unwrap());
+
+    // 6) deform_object: displace & lattice.
+    let disp = e.call("deform_object", json!({"object_id": cid, "mode": "displace", "amplitude": 0.03, "frequency": 3.0, "seed": 9}));
+    assert!(disp.ok, "{}", disp.message);
+    let lat = e.call("deform_object", json!({"object_id": cid, "mode": "lattice", "resolution": [2, 2, 2], "points": [{"ijk": [1, 1, 1], "delta": [0.2, 0.2, 0.0]}]}));
+    assert!(lat.ok, "{}", lat.message);
+
+    // 7) join_objects & separate_object (loose + selected).
+    let a = e.call("add_primitive", json!({"kind": "cube", "name": "JoinA", "position": [5, 0, 0], "color": [1, 0, 0]}));
+    let b = e.call("add_primitive", json!({"kind": "cube", "name": "JoinB", "position": [8, 0, 0], "color": [0, 0, 1]}));
+    let (aid, bid) = (a.data["object_id"].as_u64().unwrap(), b.data["object_id"].as_u64().unwrap());
+    let joined = e.call("join_objects", json!({"object_ids": [aid, bid], "name": "Combined"}));
+    assert!(joined.ok, "{}", joined.message);
+    assert!(e.scene.objects.iter().all(|o| o.id != bid));
+
+    let sep_loose = e.call("separate_object", json!({"object_id": aid, "mode": "loose"}));
+    assert!(sep_loose.ok, "{}", sep_loose.message);
+    assert_eq!(sep_loose.data["pieces"].as_u64().unwrap(), 2);
+
+    assert!(e.call("select_faces", json!({"object_id": aid, "mode": "indices", "faces": [0]})).ok);
+    let sep_sel = e.call("separate_object", json!({"object_id": aid, "mode": "selected", "name": "FaceOff"}));
+    assert!(sep_sel.ok, "{}", sep_sel.message);
+
+    // Ensure MCP tool schema table stays valid JSON and lists our new tools.
+    let tools = crate::mcp::mcp_tool_definitions();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"join_objects") && names.contains(&"separate_object"));
+}

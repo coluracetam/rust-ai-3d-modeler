@@ -321,6 +321,20 @@ pub fn sweep(
     end_scale: f32,
     color: [f32; 3],
 ) -> Result<Mesh, String> {
+    sweep_ex(path, section, closed_path, cap, twist_deg, end_scale, &[], color)
+}
+
+/// Sweep with an optional piecewise-linear `scale_curve` of `(t, scale)` pairs (`t` in `0..=1`).
+pub fn sweep_ex(
+    path: &[Vec3],
+    section: &[Vec2],
+    closed_path: bool,
+    cap: bool,
+    twist_deg: f32,
+    end_scale: f32,
+    scale_curve: &[(f32, f32)],
+    color: [f32; 3],
+) -> Result<Mesh, String> {
     if path.len() < 2 {
         return Err("A sweep path needs at least two points".into());
     }
@@ -330,6 +344,29 @@ pub fn sweep(
     if path.iter().any(|p| !p.is_finite()) || section.iter().any(|p| !p.is_finite()) {
         return Err("Sweep points must be finite".into());
     }
+    let mut curve: Vec<(f32, f32)> = scale_curve
+        .iter()
+        .copied()
+        .filter(|(t, s)| t.is_finite() && s.is_finite() && *s > 1e-4)
+        .collect();
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let eval_scale = |frac: f32| -> f32 {
+        if curve.is_empty() {
+            return (1.0 + (end_scale - 1.0) * frac).max(1e-4);
+        }
+        if frac <= curve[0].0 {
+            return curve[0].1;
+        }
+        for w in curve.windows(2) {
+            if frac <= w[1].0 {
+                let span = (w[1].0 - w[0].0).max(1e-6);
+                let a = ((frac - w[0].0) / span).clamp(0.0, 1.0);
+                return w[0].1 + (w[1].1 - w[0].1) * a;
+            }
+        }
+        curve.last().unwrap().1
+    };
+
     let n = path.len();
     let tangent = |i: usize| -> Vec3 {
         let (a, b) = if closed_path {
@@ -352,8 +389,9 @@ pub fn sweep(
             normal = Quat::from_rotation_arc(prev, t) * normal;
             normal = (normal - t * normal.dot(t)).normalize_or(normal);
         }
-        let s = 1.0 + (end_scale - 1.0) * i as f32 / (n - 1) as f32;
-        let twist = Quat::from_axis_angle(t, (twist_deg * i as f32 / (n - 1) as f32).to_radians());
+        let frac = i as f32 / (n - 1) as f32;
+        let s = eval_scale(frac);
+        let twist = Quat::from_axis_angle(t, (twist_deg * frac).to_radians());
         let u = twist * normal;
         let v = t.cross(u);
         for p in section {

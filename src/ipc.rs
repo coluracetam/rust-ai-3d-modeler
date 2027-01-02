@@ -944,35 +944,88 @@ fn dispatch(
                     })
                     .unwrap_or_default()
             };
+            let curve_mode = match crate::curves::CurveMode::parse(args.get("curve").and_then(|v| v.as_str())) {
+                Ok(m) => m,
+                Err(e) => return IpcResponse::error(e),
+            };
+            let curve_steps = args.get("curve_steps").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
             let cap = args.get("cap").and_then(|v| v.as_bool()).unwrap_or(true);
             let result = if req.tool == "add_lathe" {
+                let raw_profile = if let Some(cmds) = args.get("profile_commands").and_then(|v| v.as_array()) {
+                    match crate::curves::sample_path_commands_2d(cmds, curve_steps) {
+                        Ok(p) => p,
+                        Err(e) => return IpcResponse::error(e),
+                    }
+                } else {
+                    match crate::curves::sample_curve_2d(&points2(&args["profile"]), curve_mode, curve_steps, false) {
+                        Ok(p) => p,
+                        Err(e) => return IpcResponse::error(e),
+                    }
+                };
                 crate::modeling::lathe(
-                    &points2(&args["profile"]),
+                    &raw_profile,
                     args.get("segments").and_then(|v| v.as_u64()).unwrap_or(32) as usize,
                     args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(360.0) as f32,
                     cap,
                     color,
                 )
             } else {
-                let path: Vec<Vec3> = args["path"]
+                let closed = args.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let raw_path: Vec<Vec3> = args["path"]
                     .as_array()
                     .map(|a| a.iter().map(|p| parse_vec3(p, Vec3::NAN)).collect())
                     .unwrap_or_default();
-                let section = if args["profile"].is_array() {
-                    points2(&args["profile"])
+                let path = match crate::curves::sample_curve_3d(&raw_path, curve_mode, curve_steps, closed) {
+                    Ok(p) => p,
+                    Err(e) => return IpcResponse::error(e),
+                };
+                let section = if args.get("profile_shape").is_some_and(|v| v.is_object()) {
+                    match crate::curves::sample_2d_shape(&args["profile_shape"]) {
+                        Ok(p) => p,
+                        Err(e) => return IpcResponse::error(e),
+                    }
+                } else if let Some(cmds) = args.get("profile_commands").and_then(|v| v.as_array()) {
+                    match crate::curves::sample_path_commands_2d(cmds, curve_steps) {
+                        Ok(p) => p,
+                        Err(e) => return IpcResponse::error(e),
+                    }
+                } else if args["profile"].is_array() {
+                    let prof_mode = match crate::curves::CurveMode::parse(
+                        args.get("profile_curve").and_then(|v| v.as_str()),
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return IpcResponse::error(e),
+                    };
+                    match crate::curves::sample_curve_2d(&points2(&args["profile"]), prof_mode, curve_steps, true) {
+                        Ok(p) => p,
+                        Err(e) => return IpcResponse::error(e),
+                    }
                 } else {
                     crate::modeling::circle_section(
                         args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.1) as f32,
                         args.get("sides").and_then(|v| v.as_u64()).unwrap_or(12) as usize,
                     )
                 };
-                crate::modeling::sweep(
+                let scale_curve: Vec<(f32, f32)> = args
+                    .get("scale_curve")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| {
+                                let a = p.as_array()?;
+                                Some((a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::modeling::sweep_ex(
                     &path,
                     &section,
-                    args.get("closed").and_then(|v| v.as_bool()).unwrap_or(false),
+                    closed,
                     cap,
                     args.get("twist_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
                     args.get("end_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    &scale_curve,
                     color,
                 )
             };

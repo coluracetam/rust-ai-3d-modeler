@@ -24,6 +24,8 @@ pub const GEOMETRY: &[&str] = &[
     "scatter_object",
     "paint_faces",
     "set_texture",
+    "join_objects",
+    "separate_object",
 ];
 /// Tools worth running off the GUI thread.
 pub const HEAVY: &[&str] = &[
@@ -33,6 +35,8 @@ pub const HEAVY: &[&str] = &[
     "deform_object",
     "scatter_object",
     "paint_faces",
+    "join_objects",
+    "separate_object",
     "capture_views",
     "check_mesh",
     "batch",
@@ -418,6 +422,33 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
             let (before, after) = ops::decimate(mesh, f32_arg(args, "ratio", 0.5));
             Ok(format!("reduced {before} faces to {after}"))
         }
+        "bevel_edges" | "bevel_sharp" => {
+            let width = f32_arg(args, "width", 0.03);
+            let segments = usize_arg(args, "segments", 1);
+            let angle_deg = f32_arg(args, "angle_deg", 30.0);
+            let selected_only = bool_arg(args, "selected_only", !mesh.selected_faces.is_empty());
+            ops::bevel_edges(mesh, width, segments, angle_deg, selected_only)
+                .map(|n| format!("beveled {n} edge(s) with {segments} segment(s)"))
+        }
+        "solidify" | "shell" => {
+            let thickness = f32_arg(args, "thickness", 0.05);
+            let offset = f32_arg(args, "offset", 0.0);
+            let selected_only = bool_arg(args, "selected_only", false);
+            ops::solidify(mesh, thickness, offset, selected_only)
+                .map(|rim| format!("solidified with thickness {thickness:.4} ({rim} rim edge(s))"))
+        }
+        "bisect" | "slice" => {
+            let point = parse_vec3(&args["plane_point"], Vec3::ZERO);
+            let normal = parse_vec3(&args["plane_normal"], Vec3::Y);
+            let clear_inner = bool_arg(args, "clear_inner", false);
+            let clear_outer = bool_arg(args, "clear_outer", false);
+            let fill = bool_arg(args, "fill", clear_inner ^ clear_outer);
+            ops::bisect_mesh(mesh, point, normal, clear_inner, clear_outer, fill).map(
+                |(before, after, cuts)| {
+                    format!("bisected mesh ({before} -> {after} faces, {cuts} cut edge(s))")
+                },
+            )
+        }
         "invert_selection" => {
             mesh.invert_selection();
             Ok(format!("{} faces selected", mesh.selected_faces.len()))
@@ -438,7 +469,7 @@ pub fn edit_mesh_op(op: &str, mesh: &mut Mesh, args: &Value) -> Option<Result<St
     })
 }
 
-pub const EXTRA_EDIT_OPS: &str = "bridge, fill_holes, weld, flip_normals, smooth, subdivide_smooth, decimate, invert_selection, grow_selection, shrink_selection";
+pub const EXTRA_EDIT_OPS: &str = "bridge, fill_holes, weld, flip_normals, smooth, subdivide_smooth, decimate, bevel_edges, solidify, bisect, invert_selection, grow_selection, shrink_selection";
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch(
@@ -914,13 +945,36 @@ pub fn dispatch(
 
         "add_extrude" => {
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
-            let mesh = tri!(ops::extrude_profile(
-                &points2(&args["profile"]),
+            let curve_mode = tri!(crate::curves::CurveMode::parse(args.get("curve").and_then(|v| v.as_str())));
+            let curve_steps = usize_arg(args, "curve_steps", 8);
+            let outer = if args.get("profile_shape").is_some_and(|v| v.is_object()) {
+                tri!(crate::curves::sample_2d_shape(&args["profile_shape"]))
+            } else if let Some(cmds) = args.get("profile_commands").and_then(|v| v.as_array()) {
+                tri!(crate::curves::sample_path_commands_2d(cmds, curve_steps))
+            } else {
+                tri!(crate::curves::sample_curve_2d(&points2(&args["profile"]), curve_mode, curve_steps, true))
+            };
+            let mut holes: Vec<Vec<Vec2>> = Vec::new();
+            if let Some(arr) = args.get("holes").and_then(|v| v.as_array()) {
+                for h in arr {
+                    let ring = if h.is_object() {
+                        tri!(crate::curves::sample_2d_shape(h))
+                    } else {
+                        tri!(crate::curves::sample_curve_2d(&points2(h), curve_mode, curve_steps, true))
+                    };
+                    holes.push(ring);
+                }
+            }
+            let mesh = tri!(ops::extrude_profile_ex(
+                &outer,
+                &holes,
                 f32_arg(args, "height", 1.0),
                 f32_arg(args, "top_scale", 1.0),
                 f32_arg(args, "twist_deg", 0.0),
                 usize_arg(args, "segments", if f32_arg(args, "twist_deg", 0.0).abs() > 1e-3 { 16 } else { 1 }),
                 bool_arg(args, "cap", true),
+                f32_arg(args, "bevel_size", 0.0),
+                usize_arg(args, "bevel_segments", 1),
                 [1.0; 3],
             ));
             history.record("MCP: add_extrude", scene);
@@ -933,10 +987,24 @@ pub fn dispatch(
 
         "add_loft" => {
             let color = parse_color(&args["color"], [0.78, 0.80, 0.85]);
-            let sections: Vec<Vec<Vec3>> = args["sections"]
+            let curve_mode = tri!(crate::curves::CurveMode::parse(args.get("curve").and_then(|v| v.as_str())));
+            let curve_steps = usize_arg(args, "curve_steps", 6);
+            let mut sections: Vec<Vec<Vec3>> = args["sections"]
                 .as_array()
                 .map(|a| a.iter().map(points3).collect())
                 .unwrap_or_default();
+            if curve_mode != crate::curves::CurveMode::Polyline {
+                for s in &mut sections {
+                    *s = tri!(crate::curves::sample_curve_3d(s, curve_mode, curve_steps, true));
+                }
+            }
+            let resample = args.get("resample_points").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let unequal = sections.len() >= 2 && sections.iter().any(|s| s.len() != sections[0].len());
+            if let Some(target) = resample.or_else(|| unequal.then(|| sections.iter().map(|s| s.len()).max().unwrap_or(8))) {
+                for s in &mut sections {
+                    *s = tri!(crate::curves::resample_closed_ring_3d(s, target));
+                }
+            }
             let mesh = tri!(ops::loft(
                 &sections,
                 bool_arg(args, "cap", true),
@@ -964,8 +1032,70 @@ pub fn dispatch(
                 },
                 "twist" => ops::Deform::Twist { angle_deg: f32_arg(args, "angle_deg", 45.0) },
                 "taper" => ops::Deform::Taper { factor: f32_arg(args, "factor", 0.5) },
+                "displace" | "noise" => ops::Deform::Displace {
+                    amplitude: f32_arg(args, "amplitude", 0.1),
+                    frequency: f32_arg(args, "frequency", 2.0),
+                    octaves: usize_arg(args, "octaves", 3),
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(1),
+                },
+                "lattice" | "ffd" => {
+                    let res_arr = args
+                        .get("resolution")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_u64())
+                                .map(|x| x as usize)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|| vec![2, 2, 2]);
+                    if res_arr.len() != 3 {
+                        return Some(IpcResponse::error("lattice resolution must be [nx, ny, nz] (each 2..5)"));
+                    }
+                    let res = [res_arr[0], res_arr[1], res_arr[2]];
+                    if res.iter().any(|&r| !(2..=5).contains(&r)) {
+                        return Some(IpcResponse::error("lattice resolution entries must be between 2 and 5"));
+                    }
+                    let total = res[0] * res[1] * res[2];
+                    let mut deltas = if let Some(arr) = args.get("offsets").and_then(|v| v.as_array()) {
+                        let v: Vec<Vec3> = arr.iter().map(|p| parse_vec3(p, Vec3::ZERO)).collect();
+                        if v.len() != total {
+                            return Some(IpcResponse::error(format!(
+                                "lattice offsets needs {total} [dx,dy,dz] entries for {}x{}x{}, got {}",
+                                res[0], res[1], res[2], v.len()
+                            )));
+                        }
+                        v
+                    } else {
+                        vec![Vec3::ZERO; total]
+                    };
+                    if let Some(pts) = args.get("points").and_then(|v| v.as_array()) {
+                        for item in pts {
+                            let Some(ijk) = item.get("ijk").and_then(|v| v.as_array()) else {
+                                return Some(IpcResponse::error("each lattice point needs 'ijk': [i, j, k] and 'delta': [dx, dy, dz]"));
+                            };
+                            let (Some(i), Some(j), Some(k)) = (
+                                ijk.first().and_then(|v| v.as_u64()).map(|v| v as usize),
+                                ijk.get(1).and_then(|v| v.as_u64()).map(|v| v as usize),
+                                ijk.get(2).and_then(|v| v.as_u64()).map(|v| v as usize),
+                            ) else {
+                                return Some(IpcResponse::error("lattice point 'ijk' must be 3 non-negative integers"));
+                            };
+                            if i >= res[0] || j >= res[1] || k >= res[2] {
+                                return Some(IpcResponse::error(format!(
+                                    "lattice point ijk=[{i},{j},{k}] is out of range for resolution {:?}",
+                                    res
+                                )));
+                            }
+                            deltas[i + res[0] * (j + res[1] * k)] = parse_vec3(&item["delta"], Vec3::ZERO);
+                        }
+                    }
+                    ops::Deform::Lattice { res, deltas }
+                }
                 other => {
-                    return Some(IpcResponse::error(format!("Unknown mode '{other}'. Use bend, twist or taper.")));
+                    return Some(IpcResponse::error(format!(
+                        "Unknown mode '{other}'. Use bend, twist, taper, displace or lattice."
+                    )));
                 }
             };
             if scene.objects[idx].voxel_grid.is_some() {
@@ -982,6 +1112,176 @@ pub fn dispatch(
                 format!("Applied {mode} to '{}' ({moved} vertices)", obj.name),
                 json!({"object_id": obj.id, "vertices_moved": moved, "world_bounds_min": round3(b.0), "world_bounds_max": round3(b.1)}),
             )
+        }
+
+        // --------------------------------------------------------- join / separate
+        "join_objects" => {
+            let Some(ids_val) = args.get("object_ids").and_then(|v| v.as_array()) else {
+                return Some(IpcResponse::error("join_objects needs object_ids: [id1, id2, ...]"));
+            };
+            let mut ids: Vec<u64> = Vec::new();
+            for v in ids_val {
+                if let Some(id) = v.as_u64() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if ids.len() < 2 {
+                return Some(IpcResponse::error("join_objects needs at least 2 distinct object_ids"));
+            }
+            let mut indices = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let Some(pos) = scene.objects.iter().position(|o| o.id == *id) else {
+                    return Some(IpcResponse::error(format!("Object id {id} not found")));
+                };
+                indices.push(pos);
+            }
+            let target_idx = indices[0];
+            let target_inv = scene.objects[target_idx].transform.inverse_matrix();
+            let target_color = scene.objects[target_idx].color;
+            // Check whether all parts share the target's base colour; if not, bake base colours into vertex colours.
+            let same_color = indices
+                .iter()
+                .all(|&i| (Vec3::from_array(scene.objects[i].color) - Vec3::from_array(target_color)).length() < 1e-4);
+
+            let bake_mesh = |obj: &SceneObject, rel: Mat4, bake_color: bool| -> Mesh {
+                let mut m = crate::modeling::transformed(&obj.mesh, rel);
+                if bake_color {
+                    let c = obj.color;
+                    let mut cols = m.colors.to_vec();
+                    cols.resize(m.positions.len(), [1.0; 3]);
+                    for col in &mut cols {
+                        col[0] *= c[0];
+                        col[1] *= c[1];
+                        col[2] *= c[2];
+                    }
+                    m.colors = cols.into();
+                }
+                m
+            };
+
+            let mut combined = bake_mesh(&scene.objects[target_idx], Mat4::IDENTITY, !same_color);
+            for &src_idx in &indices[1..] {
+                let rel = target_inv * scene.objects[src_idx].transform.matrix();
+                let part = bake_mesh(&scene.objects[src_idx], rel, !same_color);
+                crate::modeling::append(&mut combined, &part);
+            }
+            combined.recalculate_normals();
+            combined.bump_version();
+
+            history.record("MCP: join_objects", scene);
+            let target_id = ids[0];
+            let remove_ids: HashSet<u64> = ids[1..].iter().copied().collect();
+            scene.objects.retain(|o| !remove_ids.contains(&o.id));
+            let new_idx = scene.objects.iter().position(|o| o.id == target_id).unwrap();
+            let target = &mut scene.objects[new_idx];
+            target.mesh = combined;
+            target.voxel_grid = None;
+            if !same_color {
+                target.color = [1.0, 1.0, 1.0];
+            }
+            if let Some(name) = args.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                target.name = name.trim().to_string();
+            }
+            let obj_name = target.name.clone();
+            let verts = target.mesh.positions.len();
+            let faces = target.mesh.faces.len();
+            scene.selected_object = Some(new_idx);
+            ui_state.status_message = format!("Joined {} parts into '{obj_name}'", ids.len());
+            IpcResponse::success(
+                format!("Joined {} objects into '{obj_name}' (object_id={target_id})", ids.len()),
+                json!({
+                    "object_id": target_id,
+                    "name": obj_name,
+                    "joined_count": ids.len(),
+                    "removed_ids": &ids[1..],
+                    "vertices": verts,
+                    "faces": faces,
+                }),
+            )
+        }
+
+        "separate_object" => {
+            let Some(idx) = resolve_object_index(scene, args) else {
+                return Some(IpcResponse::error("No matching or active object found"));
+            };
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("loose")
+                .trim()
+                .to_lowercase();
+            let source = scene.objects[idx].clone();
+            match mode.as_str() {
+                "loose" | "components" => {
+                    let mut probe = source.mesh.clone();
+                    probe.selected_faces = (0..probe.faces.len()).collect();
+                    let comps = probe.selected_components();
+                    if comps.len() <= 1 {
+                        return Some(IpcResponse::success(
+                            format!("'{}' is already a single connected piece", source.name),
+                            json!({"object_id": source.id, "pieces": 1, "created_ids": []}),
+                        ));
+                    }
+                    history.record("MCP: separate_object loose", scene);
+                    let mut first_set: HashSet<usize> = comps[0].iter().copied().collect();
+                    scene.objects[idx].mesh = ops::extract_submesh(&source.mesh, &first_set);
+                    scene.objects[idx].voxel_grid = None;
+                    first_set.clear();
+                    let mut created = Vec::new();
+                    for (ci, comp) in comps.iter().enumerate().skip(1) {
+                        let set: HashSet<usize> = comp.iter().copied().collect();
+                        let mut part = source.clone();
+                        part.id = scene.alloc_id();
+                        part.name = format!("{} Part {}", source.name, ci + 1);
+                        part.mesh = ops::extract_submesh(&source.mesh, &set);
+                        part.voxel_grid = None;
+                        created.push(part.id);
+                        scene.objects.push(part);
+                    }
+                    ui_state.status_message = format!("Separated '{}' into {} pieces", source.name, comps.len());
+                    IpcResponse::success(
+                        format!("Separated '{}' into {} loose part(s)", source.name, comps.len()),
+                        json!({"object_id": source.id, "pieces": comps.len(), "created_ids": created}),
+                    )
+                }
+                "selected" => {
+                    let sel = source.mesh.selected_faces.clone();
+                    if sel.is_empty() {
+                        return Some(IpcResponse::error("No faces selected to separate"));
+                    }
+                    if sel.len() >= source.mesh.faces.len() {
+                        return Some(IpcResponse::error("All faces are selected; select only the faces to split off"));
+                    }
+                    let rest: HashSet<usize> = (0..source.mesh.faces.len())
+                        .filter(|f| !sel.contains(f))
+                        .collect();
+                    history.record("MCP: separate_object selected", scene);
+                    scene.objects[idx].mesh = ops::extract_submesh(&source.mesh, &rest);
+                    scene.objects[idx].voxel_grid = None;
+                    let mut part = source.clone();
+                    part.id = scene.alloc_id();
+                    part.name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| format!("{} Split", source.name));
+                    part.mesh = ops::extract_submesh(&source.mesh, &sel);
+                    part.voxel_grid = None;
+                    let new_id = part.id;
+                    let new_name = part.name.clone();
+                    let new_faces = part.mesh.faces.len();
+                    scene.objects.push(part);
+                    scene.selected_object = Some(scene.objects.len() - 1);
+                    IpcResponse::success(
+                        format!("Separated {new_faces} selected face(s) into '{new_name}' (object_id={new_id})"),
+                        json!({"object_id": source.id, "created_id": new_id, "name": new_name, "faces": new_faces}),
+                    )
+                }
+                other => IpcResponse::error(format!("Unknown separate mode '{other}'. Use 'loose' or 'selected'.")),
+            }
         }
 
         "align_object" => {
